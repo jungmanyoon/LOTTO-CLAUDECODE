@@ -378,6 +378,24 @@
     33,
     44
    ]
+  },
+  "1253": {
+   "computed_at": "2026-12-05T11:46:10+00:00",
+   "in_pool": false,
+   "pool_fraction": 0.18416070599848253,
+   "pool_size": 1500000,
+   "round": 1253,
+   "scoring_method": "hybrid",
+   "target_K": 1500000,
+   "train_until": 1252,
+   "winner": [
+    6,
+    12,
+    16,
+    20,
+    32,
+    41
+   ]
   }
  },
  "version": 1
