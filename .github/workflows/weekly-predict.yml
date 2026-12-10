@@ -41,6 +41,7 @@ concurrency:
 
 permissions:
   contents: write  # 결과(예측·DB)를 repo에 commit/push 하기 위해 필요
+  actions: read    # 대량 생성(bulk) 실행 여부 조회(gh run list)에 필요
 
 jobs:
   predict:
@@ -48,6 +49,25 @@ jobs:
     timeout-minutes: 120  # 6시간 한도 대비 넉넉히(실측 사이클 ~14분 + 설치)
 
     steps:
+      # [2026-12-11] 커밋 충돌 방지 (1/2). 체크아웃 전에 이미 돌고 있는 bulk가 끝나길 기다린다.
+      # bulk가 이 작업의 체크아웃 뒤에 predictions.db를 커밋하면 마지막 push가 바이너리 충돌로
+      # 실패한다(2026-10-17, 2026-12-05 exit 128). 새로 켜지는 bulk는 이 작업을 보고 스스로 쉰다.
+      - name: 진행 중인 대량 생성이 끝날 때까지 대기 (커밋 충돌 방지)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 30); do
+            n=$(gh run list -R "$GITHUB_REPOSITORY" --workflow bulk-predict.yml \
+                  --status in_progress --json databaseId --jq 'length' || echo 0)
+            if [ "${n:-0}" -eq 0 ]; then
+              echo "실행 중인 대량 생성 없음 - 진행"
+              exit 0
+            fi
+            echo "대량 생성 실행 중(${n}건) - 20초 대기 (${i}/30)"
+            sleep 20
+          done
+          echo "::warning::대량 생성이 10분 넘게 끝나지 않아 그대로 진행합니다"
+
       - name: 코드 체크아웃
         uses: actions/checkout@v4
 
@@ -97,8 +117,20 @@ jobs:
             echo "커밋할 변경 없음(새 회차 없음 또는 실패)"
           else
             git commit -m "auto(actions): 주간 예측 갱신 [skip ci]"
-            git pull --rebase --autostash 2>/dev/null || true
-            git push
+            # [2026-12-11] 커밋 충돌 방지 (2/2). 예전에는 rebase 실패를 숨기고(2>/dev/null || true)
+            # rebase가 멈춘 상태에서 push해 exit 128로 끝났다. 이제 실패하면 rebase를 되돌리고
+            # 최대 3회 다시 시도하며, 그래도 안 되면 원인을 알 수 있는 오류를 남긴다.
+            for i in 1 2 3; do
+              if git pull --rebase --autostash && git push; then
+                echo "push 성공"
+                exit 0
+              fi
+              git rebase --abort 2>/dev/null || true
+              echo "push 경합 - 20초 뒤 다시 시도 (${i}/3)"
+              sleep 20
+            done
+            echo "::error::주간 결과 push 실패(3회). 다른 작업이 같은 파일을 먼저 커밋했을 수 있습니다"
+            exit 1
           fi
 
       - name: HF Space 재빌드 (주간 결과 + 그동안 누적된 bulk 예측 일괄 반영)

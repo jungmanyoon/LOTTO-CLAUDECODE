@@ -22,35 +22,63 @@ concurrency:
 
 permissions:
   contents: write
+  actions: read   # 주간 예측 실행 여부 조회(gh run list)에 필요
 
 jobs:
   bulk:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # [2026-12-11] 주간 예측과의 커밋 충돌 방지.
+      # 두 작업 모두 data/predictions/predictions.db(바이너리)를 커밋한다. 주간 작업이 ~20분 도는
+      # 사이 bulk가 먼저 커밋하면 주간 작업의 rebase가 바이너리 충돌로 멈추고 push가 exit 128로
+      # 실패했다(2026-10-17, 2026-12-05). 주간 작업이 실행/대기 중이면 이번 회차는 쉬고 다음 주기에 돈다.
+      - name: 주간 예측 실행 중이면 이번 회차 건너뜀 (커밋 충돌 방지)
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          busy=0
+          for st in in_progress queued pending; do
+            n=$(gh run list -R "$GITHUB_REPOSITORY" --workflow weekly-predict.yml \
+                  --status "$st" --json databaseId --jq 'length' || echo 0)
+            busy=$((busy + ${n:-0}))
+          done
+          if [ "$busy" -gt 0 ]; then
+            echo "주간 예측 실행/대기 중(${busy}건) - 이번 회차 건너뜀"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 코드 체크아웃
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/checkout@v4
         with:
           ref: main
 
       - name: Python 3.11 (+ pip 캐시)
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
 
       - name: 경량 의존성 설치 (극단풀 예측=numpy 기반, TF/ML 불필요)
+        if: steps.guard.outputs.skip != 'true'
         run: |
           python -m pip install --upgrade pip
           pip install numpy scipy pandas pyyaml requests beautifulsoup4 tqdm pytz psutil
 
       - name: 예측 5세트 생성
+        if: steps.guard.outputs.skip != 'true'
         env:
           TF_CPP_MIN_LOG_LEVEL: '3'
           LOTTO_MAX_WORKERS: '2'
         run: python src/scripts/bulk_predict_once.py
 
       - name: 누적 결과 커밋 ([skip ci] = HF 재빌드 안 유발)
+        if: steps.guard.outputs.skip != 'true'
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
