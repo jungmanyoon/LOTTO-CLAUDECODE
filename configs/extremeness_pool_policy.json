@@ -1,7 +1,7 @@
 {
   "version": 1,
-  "round": 1253,
-  "selected_at": "2026-12-05T11:49:19",
+  "round": 1254,
+  "selected_at": "2026-12-12T11:48:44",
   "policy": "walk_forward_wilson_lcb_min_k",
   "raw_target_K": 1750000,
   "effective_target_K": 1500000,
