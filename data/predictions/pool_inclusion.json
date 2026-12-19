@@ -414,6 +414,24 @@
     41,
     43
    ]
+  },
+  "1255": {
+   "computed_at": "2026-12-19T11:42:33+00:00",
+   "in_pool": true,
+   "pool_fraction": 0.18416070599848253,
+   "pool_size": 1500000,
+   "round": 1255,
+   "scoring_method": "hybrid",
+   "target_K": 1500000,
+   "train_until": 1254,
+   "winner": [
+    4,
+    14,
+    16,
+    23,
+    31,
+    45
+   ]
   }
  },
  "version": 1
