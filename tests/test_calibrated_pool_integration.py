@@ -203,30 +203,29 @@ def test_stored_calibrated_record_is_compact_but_keeps_provenance(calibrated, tm
     backup = json.loads(next((tmp_path / "store").glob("*/week_151.json")).read_text(encoding="utf-8"))
     assert [row["characteristics"] for row in stored] == [row["characteristics"] for row in backup["predictions"]]
     for original, row in zip(batch, stored):
-        raw = json.dumps(original["characteristics"], ensure_ascii=False, separators=(",", ":"))
-        kept = json.dumps(row["characteristics"], ensure_ascii=False, separators=(",", ":"))
-        assert len(kept) * 2 < len(raw)
-        full, slim = original["characteristics"]["calibrated_selection"], row["characteristics"]["calibrated_selection"]
+        before, after = original["characteristics"], row["characteristics"]
+        # 920바이트를 넘으면 SQLite 한 쪽에 4줄 대신 3줄이 들어가 DB가 27% 더 빨리 큰다.
+        assert len(json.dumps(after, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= 900
+        full, slim = before["calibrated_selection"], after["calibrated_selection"]
         for key in ("train_until", "prediction_round", "seed", "selection_mode", "candidate_count", "reservoir_count"):
             assert slim[key] == full[key]
         for key in ("train_until", "history_count", "history_sha256"):
             assert slim["models"][key] == full["models"][key]
-        assert slim["models"]["diagnostics"]["ml"]["status"] == full["models"]["diagnostics"]["ml"]["status"]
-        assert slim["models"]["diagnostics"]["bayesian"]["status"] == full["models"]["diagnostics"]["bayesian"]["status"]
-        assert set(slim["models"]["diagnostics"]) <= {"algorithm_version", "bayesian", "ml"}
         diagnostics = full["models"]["diagnostics"]
-        assert slim["models"]["diagnostics"]["algorithm_version"] == diagnostics["algorithm_version"]
-        if "sklearn_version" in diagnostics["ml"]:
-            assert slim["models"]["diagnostics"]["ml"]["sklearn_version"] == diagnostics["ml"]["sklearn_version"]
-        assert "coefficients" not in slim["models"]["diagnostics"]["ml"]
+        assert diagnostics["ml"]["status"] == "fitted"
+        assert slim["models"]["diagnostics"] == {
+            "algorithm_version": diagnostics["algorithm_version"],
+            "bayesian": {"status": diagnostics["bayesian"]["status"]},
+            "ml": {"status": "fitted", "sklearn_version": diagnostics["ml"]["sklearn_version"]},
+        }
         assert not {"score_interpretation", "blend", "tie_priority", "portfolio_probability"} & set(slim)
-        assert row["characteristics"]["historical_filter_policy"] == original["characteristics"]["historical_filter_policy"]
-        assert row["characteristics"]["prediction_seed"] == original["characteristics"]["prediction_seed"]
-        portfolio = original["characteristics"]["portfolio_probability"]
-        assert row["characteristics"]["portfolio_probability"]["probability"] == portfolio["probability"]
-        assert row["characteristics"]["portfolio_probability"]["four_plus"]["probability"] == (
-            portfolio["four_plus"]["probability"]
-        )
+        assert after["historical_filter_policy"] == before["historical_filter_policy"]
+        assert after["prediction_seed"] == before["prediction_seed"]
+        assert after["portfolio_probability"] == {
+            "ticket_count": 5,
+            "probability": before["portfolio_probability"]["probability"],
+            "four_plus": {"probability": before["portfolio_probability"]["four_plus"]["probability"]},
+        }
 
 
 def test_automatic_policy_applies_cutoff_overrides_and_mode_then_uses_cache(calibrated, monkeypatch):

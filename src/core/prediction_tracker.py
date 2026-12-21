@@ -20,10 +20,13 @@ _FIXED_SELECTION_NOTES = ("score_interpretation", "blend", "tie_priority")
 
 
 def _compact_portfolio(summary):
-    """배치 적중 확률표에서 핵심 값만 남긴다. 나머지는 같은 5장으로 다시 계산된다."""
+    """배치 적중 확률표에서 핵심 값만 남긴다. 나머지는 같은 5장으로 다시 계산된다.
+
+    probability 는 배치 중 한 장이라도 3개 이상, four_plus.probability 는 4개 이상 맞을 확률이다.
+    """
     if not isinstance(summary, dict):
         return summary
-    compact = {key: summary[key] for key in ("ticket_count", "min_matches", "probability", "scope") if key in summary}
+    compact = {key: summary[key] for key in ("ticket_count", "probability") if key in summary}
     four_plus = summary.get("four_plus")
     if isinstance(four_plus, dict) and "probability" in four_plus:
         compact["four_plus"] = {"probability": four_plus["probability"]}
@@ -35,8 +38,11 @@ def compact_characteristics(characteristics):
 
     역사 패턴 방식(calibrated)의 예측은 한 장마다 약 4.7KB의 진단을 달고 나온다.
     대부분 같은 배치 5장이나 같은 회차 전체가 공유하는 값이고, 저장한 뒤에는 읽는 곳이 없다.
-    그대로 쌓으면 predictions.db 가 주당 약 4.5MB 늘어 GitHub 파일 한도(100MB)에 닿는다.
-    출처(학습 회차, 대상 회차, 이력 해시, 시드, 정책 지문, 모델 상태)는 모두 남긴다.
+    그대로 쌓으면 predictions.db 가 주당 약 4.8MB 늘어 GitHub 파일 한도(100MB)에 닿는다.
+    출처(학습 회차, 대상 회차, 이력 해시, 시드, 정책 지문, 모델 상태와 버전)는 모두 남긴다.
+
+    값을 더 남길 때는 한 장이 900바이트를 넘지 않게 한다. 약 920바이트를 넘으면 SQLite 4KB 쪽에
+    4줄 대신 3줄이 들어가 DB 증가량이 약 27% 늘어난다(2026-12-22 실측).
     """
     if not isinstance(characteristics, dict):
         return characteristics

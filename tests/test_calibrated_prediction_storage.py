@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from src.core.prediction_tracker import PredictionTracker
+from src.core.prediction_tracker import PredictionTracker, compact_characteristics
 from src.core.result_checker import ResultChecker
 
 pytestmark = pytest.mark.unit
@@ -25,10 +25,8 @@ def test_calibrated_prediction_keeps_unknown_confidence_in_database_and_backup(t
     assert saved["predictions"][0]["characteristics"] == prediction["characteristics"]
 
 
-def test_compaction_leaves_other_characteristics_unchanged(tmp_path):
+def test_compaction_leaves_other_characteristics_unchanged():
     """옛 방식 특성과 dict 가 아닌 값은 손대지 않는다."""
-    from src.core.prediction_tracker import compact_characteristics
-
     plain = {"sum": 120, "odd_count": 3, "pattern": {"low": 2}}
     assert compact_characteristics(plain) == plain
     assert compact_characteristics({}) == {}
@@ -41,9 +39,7 @@ def test_compaction_leaves_other_characteristics_unchanged(tmp_path):
 
 
 def test_compaction_keeps_a_differing_inner_portfolio_and_updates_are_compact(tmp_path):
-    from src.core.prediction_tracker import compact_characteristics
-
-    inner = {"ticket_count": 5, "probability": 0.2, "scope": "current_batch", "method": "x", "four_plus": {"probability": 0.01, "method": "y"}}
+    inner = {"ticket_count": 5, "probability": 0.2, "method": "x", "four_plus": {"probability": 0.01, "method": "y"}}
     outer = {"ticket_count": 5, "probability": 0.1, "scope": "current_batch"}
     record = {
         "portfolio_probability": outer,
@@ -51,7 +47,7 @@ def test_compaction_keeps_a_differing_inner_portfolio_and_updates_are_compact(tm
     }
     compact = compact_characteristics(record)
     assert compact["calibrated_selection"] == {
-        "portfolio_probability": {"ticket_count": 5, "probability": 0.2, "scope": "current_batch", "four_plus": {"probability": 0.01}},
+        "portfolio_probability": {"ticket_count": 5, "probability": 0.2, "four_plus": {"probability": 0.01}},
         "train_until": 9,
     }
     assert record["calibrated_selection"]["blend"] == "note"
