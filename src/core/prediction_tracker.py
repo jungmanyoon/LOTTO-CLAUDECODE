@@ -15,6 +15,62 @@ import pytz  # 한국 시간대(KST) 처리 - 절대 제거하지 말 것!
 from src.utils.json_encoder import NumpyJSONEncoder, convert_numpy_to_python
 from src.core.prediction_eligibility import load_eligible_predictions
 
+# 저장 기록에서 빼는 고정 설명문. 같은 문장이 automatic_thresholds.rank_candidates 코드에 있다.
+_FIXED_SELECTION_NOTES = ("score_interpretation", "blend", "tie_priority")
+
+
+def _compact_portfolio(summary):
+    """배치 적중 확률표에서 핵심 값만 남긴다. 나머지는 같은 5장으로 다시 계산된다."""
+    if not isinstance(summary, dict):
+        return summary
+    compact = {key: summary[key] for key in ("ticket_count", "min_matches", "probability", "scope") if key in summary}
+    four_plus = summary.get("four_plus")
+    if isinstance(four_plus, dict) and "probability" in four_plus:
+        compact["four_plus"] = {"probability": four_plus["probability"]}
+    return compact
+
+
+def compact_characteristics(characteristics):
+    """저장용으로 예측 특성을 줄인다. 받은 dict는 바꾸지 않는다.
+
+    역사 패턴 방식(calibrated)의 예측은 한 장마다 약 4.7KB의 진단을 달고 나온다.
+    대부분 같은 배치 5장이나 같은 회차 전체가 공유하는 값이고, 저장한 뒤에는 읽는 곳이 없다.
+    그대로 쌓으면 predictions.db 가 주당 약 4.5MB 늘어 GitHub 파일 한도(100MB)에 닿는다.
+    출처(학습 회차, 대상 회차, 이력 해시, 시드, 정책 지문, 모델 상태)는 모두 남긴다.
+    """
+    if not isinstance(characteristics, dict):
+        return characteristics
+    compact = dict(characteristics)
+    if "portfolio_probability" in compact:
+        compact["portfolio_probability"] = _compact_portfolio(compact["portfolio_probability"])
+    selection = compact.get("calibrated_selection")
+    if isinstance(selection, dict):
+        selection = {key: value for key, value in selection.items() if key not in _FIXED_SELECTION_NOTES}
+        if "portfolio_probability" in selection:
+            portfolio = _compact_portfolio(selection["portfolio_probability"])
+            # 바깥 portfolio_probability 와 같으면 한 번만 남긴다.
+            if portfolio == compact.get("portfolio_probability"):
+                del selection["portfolio_probability"]
+            else:
+                selection["portfolio_probability"] = portfolio
+        models = selection.get("models")
+        if isinstance(models, dict) and isinstance(models.get("diagnostics"), dict):
+            diagnostics = models["diagnostics"]
+            # 학습 상세(계수, 설정값 약 1.5KB)는 이력 해시, 시드, 코드, 라이브러리 버전으로
+            # 다시 만들 수 있다. 학습 성공 여부를 읽는 코드가 같은 경로(diagnostics.ml.status)를
+            # 쓰므로 구조는 유지한다.
+            summary = {key: diagnostics[key] for key in ("algorithm_version",) if key in diagnostics}
+            for name in ("bayesian", "ml"):
+                part = diagnostics.get(name)
+                if isinstance(part, dict):
+                    kept = {key: part[key] for key in ("status", "sklearn_version") if key in part}
+                    if kept:
+                        summary[name] = kept
+            selection["models"] = dict(models, diagnostics=summary)
+        compact["calibrated_selection"] = selection
+    return compact
+
+
 class PredictionTracker:
     """예측 번호 관리 클래스"""
     
@@ -178,11 +234,13 @@ class PredictionTracker:
                     numbers = [int(n) for n in pred['numbers']]
                     numbers_str = ','.join(map(str, numbers))
                     # NumPy 타입을 Python 기본 타입으로 변환
-                    characteristics = convert_numpy_to_python(pred.get('characteristics', {}))
+                    characteristics = compact_characteristics(
+                        convert_numpy_to_python(pred.get('characteristics', {})))
                     characteristics_json = json.dumps(
                         characteristics,
                         cls=NumpyJSONEncoder,
-                        ensure_ascii=False
+                        ensure_ascii=False,
+                        separators=(',', ':'),
                     )
                     
                     cursor.execute("""
@@ -296,8 +354,9 @@ class PredictionTracker:
             for i, pred in enumerate(predictions, existing_count + 1 if not replace else 1):
                 # numpy 타입을 일반 타입으로 변환
                 numbers = [int(self._convert_to_json_serializable(n)) for n in pred['numbers']]
-                characteristics = self._convert_to_json_serializable(pred.get('characteristics', {}))
-                
+                characteristics = compact_characteristics(
+                    self._convert_to_json_serializable(pred.get('characteristics', {})))
+
                 json_data["predictions"].append({
                     "set": i,
                     "numbers": numbers,
@@ -464,8 +523,9 @@ class PredictionTracker:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
                 # NumPy 타입을 Python 기본 타입으로 변환
-                characteristics_converted = convert_numpy_to_python(characteristics)
-                characteristics_json = json.dumps(characteristics_converted, cls=NumpyJSONEncoder, ensure_ascii=False)
+                characteristics_converted = compact_characteristics(convert_numpy_to_python(characteristics))
+                characteristics_json = json.dumps(characteristics_converted, cls=NumpyJSONEncoder,
+                                                  ensure_ascii=False, separators=(',', ':'))
                 cursor.execute("""
                     UPDATE predictions
                     SET characteristics = ?

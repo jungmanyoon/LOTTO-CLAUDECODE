@@ -184,6 +184,51 @@ def test_production_five_ticket_diversity_and_refill(calibrated, monkeypatch):
     assert batch[0]["portfolio_probability"]["scope"] == "current_batch"
 
 
+def test_stored_calibrated_record_is_compact_but_keeps_provenance(calibrated, tmp_path):
+    """저장 기록은 줄이되 출처와 모델 상태는 남기고, 메모리 안의 예측은 그대로 둔다."""
+    import json
+
+    from src.core.prediction_tracker import PredictionTracker
+
+    calibrated.save_config(**{"five-ticket-diversity": True})
+    predictor = calibrated.create()
+    predictor.build_pool(train_until=150)
+    batch = predictor.predict(num_sets=5, seed=SEED)
+    untouched = deepcopy(batch)
+    tracker = PredictionTracker(tmp_path / "store" / "predictions.db")
+    assert tracker.save_predictions(151, batch, require_new=True)
+    assert batch == untouched
+
+    stored = tracker.get_predictions(151)
+    backup = json.loads(next((tmp_path / "store").glob("*/week_151.json")).read_text(encoding="utf-8"))
+    assert [row["characteristics"] for row in stored] == [row["characteristics"] for row in backup["predictions"]]
+    for original, row in zip(batch, stored):
+        raw = json.dumps(original["characteristics"], ensure_ascii=False, separators=(",", ":"))
+        kept = json.dumps(row["characteristics"], ensure_ascii=False, separators=(",", ":"))
+        assert len(kept) * 2 < len(raw)
+        full, slim = original["characteristics"]["calibrated_selection"], row["characteristics"]["calibrated_selection"]
+        for key in ("train_until", "prediction_round", "seed", "selection_mode", "candidate_count", "reservoir_count"):
+            assert slim[key] == full[key]
+        for key in ("train_until", "history_count", "history_sha256"):
+            assert slim["models"][key] == full["models"][key]
+        assert slim["models"]["diagnostics"]["ml"]["status"] == full["models"]["diagnostics"]["ml"]["status"]
+        assert slim["models"]["diagnostics"]["bayesian"]["status"] == full["models"]["diagnostics"]["bayesian"]["status"]
+        assert set(slim["models"]["diagnostics"]) <= {"algorithm_version", "bayesian", "ml"}
+        diagnostics = full["models"]["diagnostics"]
+        assert slim["models"]["diagnostics"]["algorithm_version"] == diagnostics["algorithm_version"]
+        if "sklearn_version" in diagnostics["ml"]:
+            assert slim["models"]["diagnostics"]["ml"]["sklearn_version"] == diagnostics["ml"]["sklearn_version"]
+        assert "coefficients" not in slim["models"]["diagnostics"]["ml"]
+        assert not {"score_interpretation", "blend", "tie_priority", "portfolio_probability"} & set(slim)
+        assert row["characteristics"]["historical_filter_policy"] == original["characteristics"]["historical_filter_policy"]
+        assert row["characteristics"]["prediction_seed"] == original["characteristics"]["prediction_seed"]
+        portfolio = original["characteristics"]["portfolio_probability"]
+        assert row["characteristics"]["portfolio_probability"]["probability"] == portfolio["probability"]
+        assert row["characteristics"]["portfolio_probability"]["four_plus"]["probability"] == (
+            portfolio["four_plus"]["probability"]
+        )
+
+
 def test_automatic_policy_applies_cutoff_overrides_and_mode_then_uses_cache(calibrated, monkeypatch):
     calls = []
 
