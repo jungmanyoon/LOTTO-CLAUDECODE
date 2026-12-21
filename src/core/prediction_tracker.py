@@ -13,6 +13,7 @@ from typing import List, Dict, Optional, Tuple
 from pathlib import Path
 import pytz  # 한국 시간대(KST) 처리 - 절대 제거하지 말 것!
 from src.utils.json_encoder import NumpyJSONEncoder, convert_numpy_to_python
+from src.core.prediction_eligibility import load_eligible_predictions
 
 class PredictionTracker:
     """예측 번호 관리 클래스"""
@@ -99,7 +100,8 @@ class PredictionTracker:
             conn.commit()
             self.logger.info(f"데이터베이스 초기화 완료: {self.db_path}")
     
-    def save_predictions(self, round_num: int, predictions: List[Dict], replace: bool = False) -> bool:
+    def save_predictions(self, round_num: int, predictions: List[Dict], replace: bool = False,
+                         *, require_new: bool = False) -> bool:
         """
         예측 5세트 저장
         
@@ -116,12 +118,15 @@ class PredictionTracker:
                     ...
                 ]
             replace: True면 기존 예측 삭제 후 저장, False면 누적 저장
+            require_new: 신규 발급 시 전체 요청이 신규인 경우에만 저장한다.
         
         Returns:
             성공 여부
         """
         try:
             with sqlite3.connect(self.db_path) as conn:
+                # Serialize the duplicate check, set numbering and the writes.
+                conn.execute("BEGIN IMMEDIATE")
                 cursor = conn.cursor()
 
                 # replace=True이면 기존 예측 삭제
@@ -155,12 +160,17 @@ class PredictionTracker:
                         continue
                     existing_combos.add(combo_key)
                     unique_predictions.append(pred)
+                if require_new and (skipped_count or not unique_predictions):
+                    raise ValueError("신규 발급 조합이 비었거나 이미 발급된 조합을 포함합니다")
                 if skipped_count:
                     self.logger.info(
                         f"{round_num}회차 중복 조합 {skipped_count}세트 저장 생략 "
                         f"(신규 {len(unique_predictions)}세트만 저장)")
                 predictions = unique_predictions
 
+                # Explicit offset avoids relying on old SQLite defaults (UTC) or
+                # the host's local timezone. Existing historical rows are retained.
+                prediction_date = datetime.now(pytz.timezone('Asia/Seoul')).isoformat(timespec='seconds')
                 # 예측 저장
                 for idx, pred in enumerate(predictions):
                     set_number = start_set_number + idx
@@ -177,15 +187,16 @@ class PredictionTracker:
                     
                     cursor.execute("""
                         INSERT INTO predictions 
-                        (round, set_number, numbers, confidence, source, characteristics)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        (round, set_number, numbers, confidence, source, characteristics, prediction_date)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                     """, (
                         round_num,
                         set_number,
                         numbers_str,
-                        float(pred.get('confidence', 0.5)),
+                        None if pred.get('confidence') is None else float(pred['confidence']),
                         pred.get('source', 'Unknown'),
-                        characteristics_json
+                        characteristics_json,
+                        prediction_date
                     ))
                 
                 # weekly_performance 레코드 생성/갱신
@@ -198,9 +209,10 @@ class PredictionTracker:
                     INSERT INTO weekly_performance (round, prediction_count)
                     VALUES (?, ?)
                     ON CONFLICT(round) DO UPDATE SET
+                        checked = CASE WHEN ? THEN 0 ELSE weekly_performance.checked END,
                         prediction_count = excluded.prediction_count,
                         updated_at = CURRENT_TIMESTAMP
-                """, (round_num, actual_count))
+                """, (round_num, actual_count, bool(predictions or replace)))
                 
                 conn.commit()
                 
@@ -289,7 +301,7 @@ class PredictionTracker:
                 json_data["predictions"].append({
                     "set": i,
                     "numbers": numbers,
-                    "confidence": float(pred.get('confidence', 0.5)),
+                    "confidence": None if pred.get('confidence') is None else float(pred['confidence']),
                     "source": pred.get('source', 'Unknown'),
                     "characteristics": characteristics
                 })
@@ -353,7 +365,7 @@ class PredictionTracker:
                 
         except Exception as e:
             self.logger.error(f"예측 조회 실패: {e}")
-            return []
+            raise  # 빈 목록으로 돌려주면 '예측 없음'으로 보여 대조 실패가 가려진다
     
     def get_issued_combos(self, round_num: int) -> List[Tuple[int, ...]]:
         """특정 회차에 이미 발행한 조합만 경량 조회 (전역 커버용).
@@ -362,7 +374,7 @@ class PredictionTracker:
         무겁다. 전역 커버는 '어떤 조합을 이미 냈는가'만 알면 되므로 번호만 읽는다.
 
         Returns:
-            정렬된 6-튜플 리스트. 조회 실패 시 빈 리스트(예측 생성을 막지 않는다).
+            정렬된 6-튜플 리스트. 조회 실패는 중복 발급 방지를 위해 호출자에게 전달한다.
         """
         try:
             with sqlite3.connect(self.db_path) as conn:
@@ -377,8 +389,8 @@ class PredictionTracker:
                     continue
             return combos
         except Exception as e:
-            self.logger.warning(f"기발행 조합 조회 실패({e}) - 전역 커버 없이 진행")
-            return []
+            self.logger.error(f"기발행 조합 조회 실패: {e}")
+            raise
 
     def get_unchecked_rounds(self) -> List[int]:
         """
@@ -404,7 +416,7 @@ class PredictionTracker:
                 return [row[0] for row in cursor.fetchall()]
         except Exception as e:
             self.logger.error(f"미확인 회차 목록 조회 실패: {e}")
-            return []
+            raise  # 빈 목록으로 돌려주면 '대조할 것 없음'으로 보여 실패가 가려진다
 
     def get_latest_unchecked(self) -> Optional[Dict]:
         """
@@ -474,75 +486,45 @@ class PredictionTracker:
         Returns:
             성과 요약 정보
         """
+        return self._eligible_performance_summary(recent_rounds)
+
+    def _load_eligible_results(self) -> Dict:
+        """Read official draw dates next to the standard predictions directory."""
+        lotto_path = self.db_path.parent.parent / 'lotto_numbers.db'
+        with sqlite3.connect(lotto_path.resolve().as_uri() + '?mode=ro', uri=True) as conn:
+            dates = dict(conn.execute('SELECT round, draw_date FROM lotto_numbers'))
+        return load_eligible_predictions(self.db_path, dates, evaluated_only=True)
+
+    def _eligible_performance_summary(self, recent_rounds: int) -> Dict:
+        empty = {
+            'total_rounds': 0, 'total_predictions': 0, 'total_wins': 0, 'win_rate': 0,
+            'rank_distribution': {f'{rank}등': 0 for rank in range(1, 6)},
+            'total_prize': 0, 'avg_accuracy': 0, 'excluded_predictions': 0,
+        }
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                
-                # 최근 성과 조회
-                # [지속학습 감사 2026-07-04 P1] 집계 쿼리의 ORDER BY/LIMIT은 (1행짜리) 집계 결과에
-                # 적용될 뿐 입력 행을 제한하지 않아, 분자(당첨 합계)는 '전체' 회차인데 분모
-                # (예측 세트 수)만 최근 N회로 제한돼 win_rate가 수 배 부풀려지던 SQL 버그 수정 -
-                # 분자도 동일한 최근 N회 서브쿼리로 제한(분자/분모 회차 집합 일치).
-                cursor.execute("""
-                    SELECT
-                        COUNT(DISTINCT round) as total_rounds,
-                        SUM(rank_1_count) as total_rank_1,
-                        SUM(rank_2_count) as total_rank_2,
-                        SUM(rank_3_count) as total_rank_3,
-                        SUM(rank_4_count) as total_rank_4,
-                        SUM(rank_5_count) as total_rank_5,
-                        SUM(total_prize) as total_prize,
-                        AVG(accuracy_rate) as avg_accuracy
-                    FROM weekly_performance
-                    WHERE checked = 1 AND round IN (
-                        SELECT round FROM weekly_performance WHERE checked = 1
-                        ORDER BY round DESC LIMIT ?
-                    )
-                """, (recent_rounds,))
-                
-                row = cursor.fetchone()
-                if row:
-                    total_wins = (row[1] or 0) + (row[2] or 0) + (row[3] or 0) + (row[4] or 0) + (row[5] or 0)
-                    # 실제 저장된 예측 세트 수 집계 (과거 '회차당 5세트' 하드코딩은
-                    # 누적 저장으로 회차당 세트 수가 제각각이라 분모가 왜곡됐음)
-                    cursor.execute("""
-                        SELECT COUNT(*) FROM predictions
-                        WHERE round IN (
-                            SELECT round FROM weekly_performance WHERE checked = 1
-                            ORDER BY round DESC LIMIT ?
-                        )
-                    """, (recent_rounds,))
-                    total_predictions = cursor.fetchone()[0] or 0
-                    
-                    return {
-                        'total_rounds': row[0],
-                        'total_predictions': total_predictions,
-                        'total_wins': total_wins,
-                        'win_rate': total_wins / total_predictions if total_predictions > 0 else 0,
-                        'rank_distribution': {
-                            '1등': row[1] or 0,
-                            '2등': row[2] or 0,
-                            '3등': row[3] or 0,
-                            '4등': row[4] or 0,
-                            '5등': row[5] or 0
-                        },
-                        'total_prize': row[6] or 0,
-                        'avg_accuracy': row[7] or 0
-                    }
-                
-                return {
-                    'total_rounds': 0,
-                    'total_predictions': 0,
-                    'total_wins': 0,
-                    'win_rate': 0,
-                    'rank_distribution': {},
-                    'total_prize': 0,
-                    'avg_accuracy': 0
-                }
-                
-        except Exception as e:
-            self.logger.error(f"성과 요약 조회 실패: {e}")
-            return {}
+            eligibility = self._load_eligible_results()
+            records = eligibility['eligible']
+            recent = set(sorted({r['round'] for r in records}, reverse=True)[:max(0, recent_rounds)])
+            records = [r for r in records if r['round'] in recent]
+            ranks = empty['rank_distribution'].copy()
+            matches_by_round = {}
+            for record in records:
+                label = f"{record['rank']}등"
+                if label in ranks:
+                    ranks[label] += 1
+                matches_by_round.setdefault(record['round'], []).append(record['match_count'] or 0)
+            wins = sum(ranks.values())
+            return {
+                'total_rounds': len(recent), 'total_predictions': len(records), 'total_wins': wins,
+                'win_rate': wins / len(records) if records else 0,
+                'rank_distribution': ranks,
+                'total_prize': sum(r['prize_amount'] or 0 for r in records),
+                'avg_accuracy': sum(sum(v) / len(v) for v in matches_by_round.values()) / len(recent) if recent else 0,
+                'excluded_predictions': sum(r['round'] in recent for r in eligibility['excluded']),
+            }
+        except Exception as exc:
+            self.logger.error(f'검증 가능한 성과 요약 조회 실패: {exc}')
+            return empty
 
     def get_recent_trend(self, recent_rounds: int = 20) -> Dict:
         """회차별 실측 성적 추이 요약 (지속학습 가시화 2026-07-04).
@@ -553,20 +535,15 @@ class PredictionTracker:
         """
         try:
             from math import comb
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                # [정직성] 세트 수는 prediction_count 컬럼(기본 5)이 아니라 predictions 테이블의
-                # '실제' 저장 세트 수를 쓴다 - 대시보드 버튼 누적 등으로 회차당 세트가 5를 크게
-                # 넘을 수 있고(실측 ~65/회차 사례), 세트가 많을수록 무작위 기대도 커져야
-                # 공정한 비교가 된다(과소 기대 = 가짜 우위 표시 방지).
-                cursor.execute("""
-                    SELECT w.round, w.best_match, w.best_rank,
-                           (SELECT COUNT(*) FROM predictions p WHERE p.round = w.round) AS sets
-                    FROM weekly_performance w
-                    WHERE w.checked = 1
-                    ORDER BY w.round DESC LIMIT ?
-                """, (recent_rounds,))
-                rows = cursor.fetchall()
+            eligibility = self._load_eligible_results()
+            grouped = {}
+            for record in eligibility['eligible']:
+                grouped.setdefault(record['round'], []).append(record)
+            rows = []
+            for rnd in sorted(grouped, reverse=True)[:max(0, recent_rounds)]:
+                records = grouped[rnd]
+                best_rank = min((r['rank'] for r in records if r['rank']), default=0)
+                rows.append((rnd, max(r['match_count'] or 0 for r in records), best_rank, len(records)))
             if not rows:
                 return {'rounds_checked': 0}
 
@@ -580,6 +557,7 @@ class PredictionTracker:
             n = len(rows)
             return {
                 'rounds_checked': n,
+                'excluded_predictions': len(eligibility['excluded']),
                 'rank_hit_rounds': rank_hits,
                 'rank_hit_rate': rank_hits / n,
                 'random_expect': sum(expects) / n,

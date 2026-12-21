@@ -17,8 +17,8 @@ class MatchFilter(BaseFilter):
             raise ValueError("'max_match' 값이 필요합니다.")
             
         max_match = self.criteria['max_match']
-        if not isinstance(max_match, int) or max_match < 0 or max_match > 6:
-            raise ValueError("'max_match'는 0에서 6 사이의 정수여야 합니다.")
+        if isinstance(max_match, bool) or not isinstance(max_match, int) or max_match < 0 or max_match > 7:
+            raise ValueError("'max_match'는 0에서 7 사이의 정수여야 합니다. 7은 제외 안 함입니다.")
         
         # 확률 분포 정보가 있으면 로그 출력
         if 'distribution' in self.criteria:
@@ -39,6 +39,8 @@ class MatchFilter(BaseFilter):
             List[str]: 필터링된 조합 목록
         """
         try:
+            if self.criteria['max_match'] == 7:
+                return combinations
             # 백테스팅 모드: round_num이 지정된 경우 해당 회차 이전 번호만 사용
             if round_num and round_num > 0:
                 # 시계열을 고려하여 해당 회차 이전의 당첨번호만 가져오기
@@ -68,11 +70,11 @@ class MatchFilter(BaseFilter):
 
             max_match = self.criteria['max_match']
 
-            # 조기 분기: max_match >= 6 이면 "6개 모두 일치(완전 일치)"한 조합만 제외 대상이다.
+            # 조기 분기: max_match == 6 이면 "6개 모두 일치(완전 일치)"한 조합만 제외 대상이다.
             # 이때는 8.14M x 당첨번호 전수 numpy 루프가 불필요하므로, 과거 당첨번호와의
             # 완전 일치 여부만 set 멤버십으로 단축 처리한다(수십초 -> 1초 미만).
             # NOTE: max_match < 6 일 때는 기존 numpy 청크 처리 경로를 그대로 사용한다(동작 보존).
-            if max_match >= 6:
+            if max_match == 6:
                 return self._exclude_exact_matches(combinations, converted_winning)
 
             winning_arrays = np.array(converted_winning, dtype=np.int8)
@@ -105,7 +107,7 @@ class MatchFilter(BaseFilter):
     @staticmethod
     def _exclude_exact_matches(combinations: List[str],
                                converted_winning: List[List[int]]) -> List[str]:
-        """max_match >= 6 전용 단축 경로: 과거 당첨번호와 6개 모두 일치하는 조합만 제외
+        """max_match == 6 전용 단축 경로: 과거 당첨번호와 6개 모두 일치하는 조합만 제외
 
         기존 numpy 경로(max_match=6)는 각 조합이 임의의 당첨번호와 공유하는 번호 수의
         최대값이 6(=완전 일치)인 경우만 제외한다. 로또 번호는 6개 모두 서로 다르므로

@@ -81,7 +81,9 @@ def probe(round_num: int, timeout: int = 15):
     lst = (resp.json().get('data') or {}).get('list') or []
     if not lst:
         return None
-    item = lst[0]
+    item = next((row for row in lst if row.get('ltEpsd') == round_num), None)
+    if item is None:
+        raise ValueError(f"요청한 {round_num}회차와 다른 응답")
     nums = [item.get(f'tm{i}WnNo') for i in range(1, 7)]
     if any(n is None for n in nums) or item.get('bnsWnNo') is None:
         return None
@@ -165,8 +167,8 @@ def main() -> int:
             consecutive_errors += 1
             log.warning(f"{attempts}번째 조회 실패({type(e).__name__}: {e}) - 연속 {consecutive_errors}회")
             # 네트워크 일시 장애와 지속 장애를 구분한다. 지속되면 진짜 오류로 드러낸다.
-            if consecutive_errors >= 10:
-                log.error("조회가 10회 연속 실패했습니다. 네트워크 또는 API 변경을 의심하세요.")
+            if args.once or consecutive_errors >= 10 or time.monotonic() >= deadline:
+                log.error("공식 회차 조회 실패. 네트워크 및 API 응답을 확인하세요.")
                 _emit('updated', 'false')
                 _emit('error', 'api_unreachable')
                 return 1
@@ -193,7 +195,7 @@ def main() -> int:
         time.sleep(args.interval)
 
     # 게시 확인됨 -> 실제 수집(밀린 회차가 여러 개일 수 있으므로 전체 동기화 경로를 쓴다)
-    from src.data_collector import DataCollector
+    from src.data_collector import DataCollector, DrawSyncError
 
     # lotto_numbers_db 를 넘겨야 1~5등 당첨자수/판매액 통계도 함께 저장된다.
     # 이 통계가 없으면 화면 성적표에서 그 회차가 통째로 빠진다(비교 상대가 없어서).
@@ -204,10 +206,16 @@ def main() -> int:
     # DatabaseManager 가 이미 올바른 경로로 만들어 둔 인스턴스를 그대로 쓴다(경로 중복 정의 제거).
     collector = DataCollector(db_manager=db, lotto_numbers_db=db.lotto_db)
 
-    collector.fetch_lotto_data()
+    try:
+        collector.fetch_lotto_data_or_raise()
+    except DrawSyncError as exc:
+        log.error("수집이 끝나지 않았습니다. %s", exc)
+        _emit('updated', 'false')
+        _emit('error', 'save_failed')
+        return 1
 
     after = db.get_last_round()
-    if not after or int(after) < target:
+    if not after or int(after) < target or not db.get_numbers_by_round(target):
         log.error(f"게시는 확인됐는데 DB 저장이 안 됐습니다 (DB 최종 {after}, 기대 {target}). "
                   f"저장 경로를 확인하세요.")
         _emit('updated', 'false')

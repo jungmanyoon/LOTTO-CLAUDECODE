@@ -504,6 +504,8 @@ class TestPerformance:
         # 여러 회차 수집 시뮬레이션
         success_count = 0
         for round_num in range(1, 11):
+            # A response for another draw must never be saved under this round.
+            mock_response.text = sample_html_response.replace('1150회', f'{round_num}회')
             if data_collector.collect_round_data(round_num, max_retries=1):
                 success_count += 1
 

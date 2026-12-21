@@ -14,7 +14,7 @@ import os
 class EnsemblePerformanceMonitor:
     """ENSEMBLE 모델 성능 모니터링"""
     
-    def __init__(self):
+    def __init__(self, log_file: str = 'results/ensemble_performance.json'):
         """모니터링 시스템 초기화"""
         self.performance_history = deque(maxlen=100)  # 최근 100회 예측 추적
         self.exceptional_predictions = []  # 4개 이상 일치한 우수 예측
@@ -31,7 +31,7 @@ class EnsemblePerformanceMonitor:
         }
         
         # 로그 파일 경로
-        self.log_file = 'results/ensemble_performance.json'
+        self.log_file = os.fspath(log_file)
         self.load_history()
 
         # [dashboard-monitoring-3] 주기적 영속화: record_prediction가 in-memory 누적만 하고
@@ -56,6 +56,13 @@ class EnsemblePerformanceMonitor:
         Returns:
             성능 지표
         """
+        # Predictions may contain NumPy integer scalars. Normalize before they
+        # reach the history, best prediction and matched-number lists.
+        prediction = [int(n) if isinstance(n, np.integer) else n for n in prediction]
+        actual = [int(n) if isinstance(n, np.integer) else n for n in actual]
+        if isinstance(round_num, np.integer):
+            round_num = int(round_num)
+
         # 일치 개수 계산
         pred_set = set(prediction)
         actual_set = set(actual)
@@ -92,11 +99,11 @@ class EnsemblePerformanceMonitor:
         # [dashboard-monitoring-3] 주기적 디스크 영속화 (N개마다)
         self._records_since_flush += 1
         if self._records_since_flush >= self._flush_interval:
-            self._records_since_flush = 0
             try:
                 self.save_history()
+                self._records_since_flush = 0
             except Exception as e:
-                logging.debug(f"[EnsembleMonitor] 주기적 히스토리 저장 실패: {e}")
+                logging.warning(f"[EnsembleMonitor] 주기적 히스토리 저장 실패: {e}")
 
         return {
             'match_count': match_count,
@@ -224,7 +231,7 @@ class EnsemblePerformanceMonitor:
             'exceptional_predictions': self.exceptional_predictions
         }
 
-        os.makedirs(os.path.dirname(self.log_file), exist_ok=True)
+        os.makedirs(os.path.dirname(self.log_file) or ".", exist_ok=True)
         # [원자적 쓰기 2026-06-03] 데몬 스레드가 쓰는 도중 프로세스 종료/SIGINT로 끊기면 절단된 JSON이
         # 남아 다음 실행의 load_history()가 파싱 실패(ERROR 'Expecting value: line N column M')했다.
         # 임시파일에 먼저 쓴 뒤 os.replace로 원자적 교체하여 부분 작성 파일이 노출되지 않게 한다
@@ -240,7 +247,14 @@ class EnsemblePerformanceMonitor:
             try:
                 with open(self.log_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                    self.statistics = data.get('statistics', self.statistics)
+                    statistics = data.get('statistics', self.statistics)
+                    # JSON object keys are strings. Restore the integer keys
+                    # used by _update_statistics before accepting new records.
+                    distribution = statistics.get('match_distribution', {})
+                    statistics['match_distribution'] = {
+                        i: distribution.get(str(i), distribution.get(i, 0)) for i in range(7)
+                    }
+                    self.statistics = statistics
                     history = data.get('performance_history', [])
                     for record in history[-100:]:  # 최근 100개만 로드
                         self.performance_history.append(record)

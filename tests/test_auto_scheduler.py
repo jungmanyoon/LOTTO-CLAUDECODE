@@ -27,6 +27,26 @@ import tempfile
 import yaml
 
 
+@pytest.fixture(autouse=True)
+def block_live_scheduler_io(monkeypatch):
+    """Unit tests must never fetch official draws or spawn production main.py.
+
+    Individual HTTP/subprocess tests install their own local mocks over these
+    guards. In particular, start() performs an immediate poll even when the
+    scheduler's background job queue was mocked.
+    """
+    import requests
+
+    monkeypatch.setattr(
+        'src.automation.auto_scheduler.requests.get',
+        Mock(side_effect=requests.ConnectionError('Live HTTP is disabled in scheduler unit tests')),
+    )
+    monkeypatch.setattr(
+        'src.automation.auto_scheduler.subprocess.run',
+        Mock(side_effect=RuntimeError('Production subprocesses are disabled in scheduler unit tests')),
+    )
+
+
 @pytest.fixture
 def mock_db_manager():
     """Mock DatabaseManager for testing"""
@@ -233,6 +253,10 @@ class TestCallbackRegistration:
 class TestSchedulerLifecycle:
     """스케줄러 생명주기 테스트"""
 
+    @pytest.fixture(autouse=True)
+    def suppress_immediate_poll(self, scheduler, monkeypatch):
+        monkeypatch.setattr(scheduler, '_check_new_round', Mock(return_value=False))
+
     def test_start_scheduler(self, scheduler):
         """스케줄러 시작 테스트"""
         with patch.object(scheduler, '_check_new_round') as mock_check:
@@ -314,7 +338,8 @@ class TestNewRoundDetection:
         mock_db_manager.get_last_round.return_value = 1000
 
         with patch.object(scheduler, '_fetch_latest_round_from_web', return_value=1001):
-            with patch.object(scheduler, '_fetch_and_save_new_round', return_value=True):
+            with patch.object(scheduler, '_fetch_and_save_new_round', return_value=True), \
+                 patch.object(scheduler, '_trigger_update_chain', return_value=True):
                 result = scheduler._check_new_round()
 
                 assert result is True
@@ -326,7 +351,8 @@ class TestNewRoundDetection:
         scheduler.register_callback('new_round_detected', mock_callback)
 
         with patch.object(scheduler, '_fetch_latest_round_from_web', return_value=1001):
-            with patch.object(scheduler, '_fetch_and_save_new_round', return_value=True):
+            with patch.object(scheduler, '_fetch_and_save_new_round', return_value=True), \
+                 patch.object(scheduler, '_trigger_update_chain', return_value=True):
                 scheduler._check_new_round()
 
                 mock_callback.assert_called_once_with(1001)
@@ -338,7 +364,8 @@ class TestNewRoundDetection:
         scheduler.register_callback('refilter_required', mock_callback)
 
         with patch.object(scheduler, '_fetch_latest_round_from_web', return_value=1001):
-            with patch.object(scheduler, '_fetch_and_save_new_round', return_value=True):
+            with patch.object(scheduler, '_fetch_and_save_new_round', return_value=True), \
+                 patch.object(scheduler, '_trigger_update_chain', return_value=True):
                 scheduler._check_new_round()
 
                 mock_callback.assert_called_once_with('new_round', 1001)
@@ -403,7 +430,7 @@ class TestWebDataFetching:
 
     def test_fetch_latest_round_network_error(self, scheduler, caplog):
         """[버그수정 2026-06-27] 네트워크 단절(RequestException)은 WARNING으로 톤다운하고
-        추정 회차로 오프라인 폴백한다(ERROR 과경보 금지)."""
+        확인되지 않은 회차를 반환하지 않는다."""
         import logging as _logging
         import requests as _requests
 
@@ -412,8 +439,7 @@ class TestWebDataFetching:
             with caplog.at_level(_logging.WARNING):
                 result = scheduler._fetch_latest_round_from_web()
 
-        # 네트워크 단절 시 legacy도 같은 단절 -> 추정 회차(int)로 오프라인 폴백
-        assert isinstance(result, int)
+        assert result is None
         # ERROR가 아니라 WARNING으로만 기록되어야 한다(과경보 금지)
         assert not any(r.levelno >= _logging.ERROR for r in caplog.records)
         assert any('네트워크' in r.getMessage() for r in caplog.records)
@@ -436,6 +462,7 @@ class TestWebDataFetching:
 
     def test_fetch_and_save_new_round_success(self, scheduler):
         """새 회차 데이터 저장 성공"""
+        scheduler.db_manager.get_numbers_by_round.return_value = (1001, "1,2,3,4,5,6", "2022-02-05")
         with patch('src.automation.auto_scheduler.subprocess.run') as mock_run:
             mock_run.return_value.returncode = 0
 
@@ -486,7 +513,8 @@ class TestAutomatedTasks:
         with patch.object(scheduler, '_cleanup_old_cache'):
             with patch.object(scheduler, '_optimize_databases'):
                 with patch.object(scheduler, '_update_filter_criteria'):
-                    with patch.object(scheduler, '_retrain_models'):
+                    with patch.object(scheduler, '_retrain_models'), \
+                         patch.object(scheduler, '_refresh_extremeness_k'):
                         scheduler._run_weekly_optimization()
 
                         assert scheduler.job_status['weekly_optimization']['success'] > 0
@@ -642,12 +670,14 @@ class TestCleanupOperations:
 class TestUpdateChain:
     """자동 업데이트 체인 테스트"""
 
-    def test_trigger_update_chain_success(self, scheduler):
+    def test_trigger_update_chain_success(self, scheduler, monkeypatch):
         """자동 업데이트 체인 성공"""
+        monkeypatch.setenv('LOTTO_POOL_MODE', 'score')
         with patch.object(scheduler, '_trigger_pattern_reanalysis'):
             with patch.object(scheduler, '_trigger_filter_update'):
                 with patch.object(scheduler, '_invalidate_ml_cache'):
-                    with patch.object(scheduler, '_update_system_state'):
+                    with patch.object(scheduler, '_update_system_state'), \
+                         patch.object(scheduler, '_refresh_extremeness_k'):
                         scheduler._trigger_update_chain(1001)
 
                         # 모든 단계가 호출되었는지 확인
@@ -683,7 +713,7 @@ class TestUpdateChain:
 
         with patch('src.core.integrated_filter_manager.IntegratedFilterManager') as mock_ifm:  # locally imported in function
             mock_filter_mgr = Mock()
-            mock_filter_mgr.update_filters_weekly.return_value = {'updated_filters': 5}
+            mock_filter_mgr.update_filters_weekly.return_value = {'updated_filters': 5, 'pool_regenerated': True}
             mock_ifm.return_value = mock_filter_mgr
 
             # yaml.safe_load를 직접 mock하여 파일 읽기 우회
@@ -713,6 +743,7 @@ class TestUpdateChain:
 
     def test_update_system_state(self, scheduler):
         """시스템 상태 업데이트"""
+        scheduler.db_manager.get_last_round.return_value = 1001
         with patch('src.core.system_state_manager.SystemStateManager') as mock_ssm:  # locally imported in function
             mock_state_mgr = Mock()
             mock_ssm.return_value = mock_state_mgr
@@ -720,7 +751,8 @@ class TestUpdateChain:
             scheduler._update_system_state(1001)
 
             # 시스템 상태 업데이트 호출 확인
-            mock_state_mgr.update_state.assert_called_once()
+            mock_state_mgr.observe_database_round.assert_called_once_with(1001)
+            mock_state_mgr.update_state.assert_called_once_with(1001, components=['pattern', 'filter'])
 
 
 class TestDatabaseCallbacks:
@@ -757,7 +789,8 @@ class TestStatusReporting:
 
     def test_get_status_scheduler_running(self, scheduler):
         """스케줄러 실행 상태"""
-        scheduler.start()
+        with patch.object(scheduler, '_check_new_round', return_value=False):
+            scheduler.start()
         time.sleep(0.1)
 
         status = scheduler.get_status()

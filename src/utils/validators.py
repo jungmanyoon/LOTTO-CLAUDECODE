@@ -72,8 +72,8 @@ class LottoValidator:
             if 'max_match' not in criteria:
                 raise ValueError("'max_match' 값이 필요합니다.")
             max_match = criteria['max_match']
-            if not isinstance(max_match, int) or max_match < 0 or max_match > 6:
-                raise ValueError("'max_match'는 0에서 6 사이의 정수여야 합니다.")
+            if isinstance(max_match, bool) or not isinstance(max_match, int) or max_match < 0 or max_match > 7:
+                raise ValueError("'max_match'는 0에서 7 사이의 정수여야 합니다. 7은 제외 안 함입니다.")
                 
         elif filter_type == LottoConstants.FilterTypes.ODD_EVEN:
             if 'excluded_patterns' not in criteria:

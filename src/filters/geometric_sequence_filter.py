@@ -93,8 +93,8 @@ class GeometricSequenceFilter(BaseFilter):
         n = len(numbers)
         max_length = 0
 
-        for i in range(n-2):
-            for j in range(i+1, n-1):
+        for i in range(n - 1):
+            for j in range(i + 1, n):
                 if numbers[i] == 0:  # 0은 등비수열에서 제외
                     continue
                     

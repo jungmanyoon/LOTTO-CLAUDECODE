@@ -379,7 +379,7 @@ class MonteCarloSimulator:
             # 진행 상황 로그
             if current_simulations % 1000 == 0:
                 elapsed = time.time() - start_time
-                rate = current_simulations / elapsed
+                rate = current_simulations / max(elapsed, 1e-3)
                 logging.info(f"진행: {current_simulations:,}/{n_simulations:,} ({rate:.0f} sim/s)")
         
         # 최종 결과 생성
@@ -394,7 +394,7 @@ class MonteCarloSimulator:
         
         elapsed = time.time() - start_time
         logging.info(f"시뮬레이션 완료: {current_simulations:,}회, {elapsed:.1f}초 "
-                    f"({current_simulations/elapsed:.0f} sim/s), 최고 점수: {all_results[0][1]:.2f}")
+                    f"({current_simulations/max(elapsed, 1e-3):.0f} sim/s), 최고 점수: {all_results[0][1]:.2f}")
         
         return all_results
     

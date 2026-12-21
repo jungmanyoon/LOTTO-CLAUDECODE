@@ -4,22 +4,101 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Tests](https://img.shields.io/badge/tests-70%25%2B%20coverage-green.svg)](tests/)
 
-역대 당첨번호 기록을 분석해, 8,145,060개 조합 중 **역사적으로 거의 나온 적 없는 극단 패턴을 제외**하고 남은 약 150만 조합에서 서로 겹치지 않게 번호를 뽑는 시스템입니다.
+역대 당첨번호에서 **개별 희귀 조건과 새로운 결합 조건을 자동 탐색·검증**하고,
+8,145,060개 조합에 채택한 제외 조건을 적용합니다. 통과한 표본에 선택된 순위 방식을 적용하며,
+새 당첨 회차·과거 데이터 정정·설정 변경 때 정책과 후보 풀을 다시 검증합니다.
 
 > **당첨 확률을 높이지 않습니다.** 로또는 매 회차 독립 추첨이며 1등 확률은 1장당 1/8,145,060으로, 이 시스템이 내는 번호도 동일합니다.
-> 이 시스템이 하는 일은 "같은 장수로 서로 덜 겹치게 배분하는 것"입니다. 실측 성적은 대시보드에 무작위 대비 몇 배인지 그대로 공개합니다(현재 표본 부족으로 무작위와 통계적으로 구분되지 않음).
+> 개별 조합의 예측 우위는 입증되지 않았습니다. 희귀 조건 검증은 과거 자료에 대한 선별이며 미래 보장은 아닙니다.
+> 같은 5게임의 분산에 따른 묶음 당첨확률은 정확히 계산하고, 실제 당첨률과 구분합니다.
+
+### 새 회차 자동 필터 검증
+
+기본 운영 방식은 `historical_filters`입니다. 메인·대시보드·대량 생성이 같은 정책을 확인합니다.
+기본 정책은 `occurrence_exclusion`과 **자동 임계값 최적화**입니다. 공통 0~50%를 0.1% 간격으로
+비교하고, 기존 19계열과 확장 43계열의 개별값도 탐색합니다. 이전 60회에서 후보를 만들고
+뒤 30회에서 고른 뒤, 실제 필터와 Bayesian·AI·균등 선택 중 채택된 순위 방식으로 번호를 생성합니다.
+각 과거 회차의 통계와 모델은 해당 회차 이전 자료로만 계산합니다. 미출현 조건도 실제로 제외합니다.
+사용자가 드문 회차의 탈락을 감수하는 방식으로, 우월성 검증 실패를 이유로 전체 필터를 끄지 않습니다.
+조건별 제거량과 중복을 뺀 합집합 제거량, 순차 재현에서 놓친 회차를 별도로 기록합니다.
+
+```bash
+# 고정된 자료로 8,145,060개 전수 대조 (새 출력 폴더 사용)
+python -m src.scripts.audit_occurrence_exclusion --snapshot reports/bulk_replay_1000_20260905/replay/draws.snapshot.json --config configs/historical_filter_policy.yaml --train-until 1236 --output-dir reports/my_occurrence_audit
+```
+
+[설정 파일](configs/historical_filter_policy.yaml)에서 `automatic-thresholds: false`로 설정하면
+`occurrence-cutoff-percent`와 `occurrence-family-overrides`에 지정한 값을 고정 사용합니다.
+[자동 임계값·학습 순서·1,000장 검증 방법](docs/AUTOMATIC_THRESHOLDS.md)을 참고하세요.
+[2026-09-05~06 실제 30,000세트 결과와 전체 로그](reports/automatic_thresholds_20260905/RESULTS.md):
+이전 고정 0% 경로의 전체 당첨 678건 대비 이번 818건. 4등 이상은 61→53건으로 줄었으며,
+임계값은 탐색 후 공통 0%가 선택되었습니다. 미래 당첨 확률 개선이 입증된 결과는 아닙니다.
+[추가 임계값 2,008개 비교 결과](reports/threshold_sweep_20260906/report/index.html)와
+[빠른 반복 검증 실행 방법](docs/THRESHOLD_SWEEP.md): 1207~1236회를 공통 0~50% 및 개별 설정으로 재검사했습니다.
+같은 AI 방식에서 0.5%는 총 835건·4등 이상 57건, 4.4%는 총 861건·4등 이상 43건이었습니다.
+4.4%는 실제 6개 당첨조합을 30회 중 21회 제외했습니다. 사후 최고 성적으로 운영값을 자동 교체하지 않았습니다.
+[필터 순서·공동 탈락률·새 선택 방법 비교](docs/BALANCED_METHOD_COMPARISON.md)는
+62계열의 개별 임계값, 트리·조합 패턴 순위, 필터 통과 후 세트 중복 조절을 세 구간에서 재현합니다.
+각 구간의 이전 60회 튜닝·30회 선택과 다음 30회 평가를 구분하며, 운영 채택 조건을 결과 확인 전에 고정합니다.
+[실제 90회 비교 결과](reports/balanced_methods_20260906/RESULTS.md): 새 자동 선택은 기존과 같은
+2,078건·4등 이상 133건으로 우위가 확인되지 않았고 운영 설정을 유지했습니다.
+동일 필터에서 ML·베이지안·트리·조합 패턴·균등·혼합과 세트 중복 조절의 12가지 결과도 제공합니다.
+[전체 필터 공동 탐색·후보 학습 비교](docs/ALL_FILTER_STUDY.md)는 모든 계열의 조건과 새 시간 특징을
+공동 탐색하고, 동일 필터에서 기존 8가지 방식 및 필터 생존 후보를 학습한 모델을 비교합니다.
+[최근 통계 구간과 필터별 선택 검증](docs/ROLLING_FILTERS.md)은 30·60·90·120·200회 발생 통계를
+각각 계산하고, 직전 예측에서 보존을 확인한 필터·기간 설정을 결합합니다.
+매치 등 특성은 당시 전체 이력을 참조하며, 최근 구간의 발생률과 다음 회차 보존율을 구분합니다.
+[전체 이력 무손실 비교 기준](docs/ZERO_LOSS_FILTERS.md)도 별도로 확인할 수 있습니다.
+[95%·90% 공동 보존 목표 비교](docs/JOINT_PRESERVATION_TARGETS.md)는 모든 필터의 합집합 손실을
+최근 다섯 구간에서 제한하고, 후보 제거 상한 유무에 따른 실제 다음 회차 보존과 전수 제외량을 비교합니다.
+[조건부 발생률·선택 후 확인 검증](docs/CONDITIONAL_PRESERVATION.md)은 실제 문맥 관측 횟수와
+불확실성을 반영하고, 20,000개 선택 표본과 10,000개 확인 표본을 분리해 후보 제거량을 측정합니다.
+
+[조건별 전수 제외·공동 손실 조사](docs/LITERAL_FILTER_TRADEOFFS.md)는 연속수 ≥6·≥5·≥4를 독립 선택으로
+추가해 매치·홀짝과 함께 2,048개 설정을 모두 비교합니다. [실제 결과](reports/literal_filter_tradeoffs_20260906/REPORT.md)와
+[전체 1,846조건 단독 제거량](reports/literal_filter_tradeoffs_20260906/all_conditions_exact.csv)을 확인할 수 있습니다.
+
+[제외 조건을 직접 선택하는 검증](docs/DISCRETE_CONDITION_COMPARISON.md)은 매치 4상태와 홀짝 128상태를
+직접 비교하고, 다른 필터의 구체적 조건도 추가·해제합니다. ExtraTrees·GaussianNB를 포함한 8개 방식의
+동일 필터 비교와 모델별 필터 선택을 구분하며, 회차당 1,000세트와 기존 결과의 출처 해시를 유지합니다.
+[실제 직접 조건 비교 결과](reports/discrete_conditions_20260906/REPORT.md): 주 자동 선택은 5등 이상
+2,070건·4등 이상 132건으로 기존 2,078건·133건보다 개선되지 않았습니다. 같은 필터에서 ML은
+2,230건·133건, GaussianNB는 2,141건·164건으로 목표별 차이가 있었으며 운영 설정은 교체하지 않았습니다.
+0회는 미래 확률 0의 뜻이 아니며, 연속 조건의 관측 기회가 0인 경우 발생률은 `null`로 구분합니다.
+원본 범위형 필터는 과거 범위 바깥을 제외하며, 범위 안의 미출현 실수값을 전부 제외하지 않습니다.
+이전 `joint_occurrence`는 명시적으로 선택할 수 있는 별도 비교 방식입니다.
+기존 1%/5% 손실 한도는 명시적으로 `strategy: screened_rarity`를 선택한 경우에만 사용합니다.
+최종 풀을 강제로 150만 개로 줄이는 옛 점수 방식은 `LOTTO_POOL_MODE=score`로 선택할 수 있습니다.
+수정 내용과 제외 정의는 [발생률 제외 정책 문서](docs/OCCURRENCE_EXCLUSION.md)를 참고하세요.
+
+### 실측 성능 감사
+
+```bash
+python -m src.scripts.audit_prediction_performance --simulations 20000
+```
+
+당첨 DB와 예측 DB를 읽기 전용으로 열어 **판매 마감(추첨일 20:00 KST) 전 생성된 유효 조합**만
+다시 대조합니다. 5등과 5등 이상을 구분하며, 같은 회차의 번호 겹침을 유지한 무작위 추첨과 비교합니다.
+결과는 `reports/prediction_performance_audit.json`에 저장합니다. 입력 경로는 `--predictions-db`,
+`--lotto-db`, 보고서 경로는 `--output`, 재현용 시드는 `--seed`로 지정할 수 있습니다.
+시간대가 불명확한 과거 기록은 성능 집계에서 제외하고, 신규 예측에는 `+09:00`을 명시해 저장합니다.
+
+최종 선택기는 기발행 조합을 직접 제외하고, 후보를 먼저 샘플링해 큰 풀 전체의 객체 복사를 줄입니다.
+`LOTTO_GLOBAL_COVER=0`은 트리플 분산 점수만 끄며 동일 조합 재발행 방지는 유지합니다.
+트리플 커버리지는 분산 지표이고 게임당 당첨확률은 아닙니다.
+[2026-09-05 원인 분석·검증 보고서](docs/PREDICTION_PERFORMANCE_20260905.md)를 참고하세요.
 
 ## 🚀 Quick Start
 
 ```bash
-# 전체 시스템 1회 실행 후 종료 (~4분, F5)
-python main.py              # 1사이클(데이터/필터/ML/백테스팅/예측) 수행 후 종료. Dashboard: http://127.0.0.1:5001(daemon)
+# 한 사이클 실행 후 종료
+python main.py --once
 
 # 상주 모드 (계속 켜두기)
-python main.py --24h        # 새 회차 감지 + 예약 예측 + 무한 백그라운드 최적화 (Ctrl+C로 종료)
+python main.py              # 대시보드 http://127.0.0.1:5001 및 새 회차 감지 유지
 
 # 테스트 실행
-python -m pytest tests/     # 70%+ 커버리지
+python -m pytest tests/     # 커버리지 70% 기준 적용
 
 # 캐시/모델 오류 해결
 python src/scripts/clear_model_cache.py
@@ -42,7 +121,7 @@ python src/scripts/clear_model_cache.py
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-**핵심 데이터 흐름**: 데이터 수집 → 필터링 (8.14M→300K) → ML 예측 → 최종 선택 → 대시보드
+**핵심 데이터 흐름**: 데이터 수집 → 과거 발생률 갱신 → 지정한 미출현·희귀 조건으로 전체 후보 제외 → 점수·분산 선택 → 실제 손실·당첨 성적 기록
 
 📖 **상세 아키텍처**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
@@ -118,19 +197,23 @@ python main.py
 ### 기본 실행
 
 ```bash
-python main.py          # 1사이클 실행 후 종료(~4분) → Dashboard: http://127.0.0.1:5001 (daemon)
-python main.py --24h    # 상주 모드: 계속 켜두고 새 회차 감지/예약 예측/무한 최적화
+python main.py                      # 기본 상주 모드
+python main.py --once               # 한 사이클
+python main.py --fetch-only --once  # 공식 추첨 결과 수집과 상태 갱신
 ```
 
-> plain `python main.py`는 한 사이클을 수행한 뒤 **자체 종료**합니다. 대시보드와 백그라운드 최적화는
-> daemon 스레드라 프로세스 종료와 함께 멈춥니다. 계속 켜두려면 `--24h`를 사용하세요.
+기본 실행은 대시보드와 스케줄러를 유지합니다. 프로젝트의 토요일 20시 한국 시간 마감 규칙에
+걸리거나 공식 회차 동기화에 실패하면, 스케줄러가 살아 있는 동안 다음 확인을 기다립니다.
+단발 실행은 오류를 종료 코드로 알립니다. 수집 성공과 패턴·필터·ML 완료는 따로 기록합니다.
+중간에 빠진 회차도 수집하며, 이력이 불완전하면 예측 저장을 막습니다.
 
-실행 시 자동으로(1사이클):
-- ✅ 데이터 수집 및 업데이트
-- ✅ 16개 필터 적용
-- ✅ 5개 ML 모델 예측
-- ✅ 백그라운드 최적화 (Optuna, 사이클 동안 / 상주는 --24h)
-- ✅ 웹 대시보드 시작 (daemon)
+주간 작업은 예측 단계가 성공한 뒤 필수 DB와 예측 결과를 등록합니다. ML 신호와 점수 정책은
+파일이 있을 때만 추가합니다. 점수 정책 독자는 정책 내부에 포함된 곡선과 해시를 확인합니다.
+구형 정책에서 검증할 수 없는 별도 곡선은 표시하지 않습니다. 구형 앙상블의 새 저장본은
+`ensemble_snapshot.pkl` 하나에 모델·스케일러·학습 회차를 함께 담습니다. 점수 모드의
+`filtered_ensemble_snapshot.pkl`에는 번호 매핑도 함께 저장합니다. 기존 분리 파일은
+새 저장본이 없을 때 읽습니다. 필수 모델이 빠졌거나 기존 풀 저장본을 읽을 수 없으면
+재학습이 필요합니다. 대시보드의 Optuna DB 조회는 가장 최근 시도가 있는 풀 실험으로 한정합니다.
 
 ### 명령행 옵션
 
@@ -223,6 +306,12 @@ ML 포함률: ~8.5% (목표: 15% with 완화된 임계값)
 
 ## 🧪 테스트
 
+백테스트는 운영 자료와 분리한 복사본에서 실행하세요. 앙상블 모니터는 기본적으로
+`results/ensemble_performance.json`에 50건마다 기록하며, 쓰기에 실패하면 다음 기록에서 재시도합니다.
+독립 검증에는 `EnsemblePerformanceMonitor(log_file=...)`에 별도 경로를 지정할 수 있습니다.
+10회차 통합 시험은 모니터·통계 DB·결과 JSON·상태 파일·모델 캐시를 시험별 임시 경로에 둡니다.
+이 성적은 과거 회차를 재생한 진단값입니다.
+
 ```bash
 # 전체 테스트 실행
 python -m pytest tests/
@@ -309,9 +398,10 @@ python src/scripts/kill_db_locks.py
 | 파일 | 용도 |
 |------|------|
 | `config.yaml` | 시스템 설정 (워커, 배치 크기, 메모리) |
-| `configs/adaptive_filter_config.yaml` | **필터 설정 (Single Source of Truth)** |
+| `configs/historical_filter_policy.yaml` | 현재 운영 정책·발생률 임계값 |
+| `configs/adaptive_filter_config.yaml` | 이전 개별 필터 경로 설정 |
 
-⚠️ **중요**: 필터 기준값 변경은 반드시 `adaptive_filter_config.yaml`에서 하세요!
+현재 발생률 제외 기준은 `historical_filter_policy.yaml`에서 변경합니다.
 
 ## 📝 라이선스
 

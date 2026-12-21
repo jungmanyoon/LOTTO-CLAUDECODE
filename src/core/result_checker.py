@@ -10,6 +10,7 @@ import logging
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 from pathlib import Path
+from src.core.prediction_eligibility import load_eligible_predictions
 
 class ResultChecker:
     """당첨 결과 확인 클래스"""
@@ -32,7 +33,7 @@ class ResultChecker:
         
         Args:
             round_num: 확인할 회차 번호
-            
+
         Returns:
             전체 대조 결과
         """
@@ -48,6 +49,27 @@ class ResultChecker:
             if not actual_data:
                 self.logger.info(f"{round_num}회차 당첨번호가 아직 발표되지 않았습니다.")
                 return {'status': 'waiting', 'round': round_num, 'prediction_count': len(predictions)}
+
+            eligibility = load_eligible_predictions(
+                self.prediction_tracker.db_path, {round_num: actual_data[2]}, round_num=round_num
+            )
+            predictions = eligibility['eligible']
+            excluded_count = len(eligibility['excluded']) + len(eligibility['pending'])
+            if excluded_count:
+                self.logger.info(f"{round_num}회차 판매 마감 후 또는 발행시각 불명 예측 {excluded_count}개 성과 제외")
+            if not predictions:
+                if not eligibility['pending']:
+                    # Final exclusions are not losing tickets. Unknown draw dates
+                    # stay pending so a later correction can still be evaluated.
+                    with sqlite3.connect(self.prediction_tracker.db_path) as conn:
+                        conn.execute(
+                            "UPDATE weekly_performance SET checked=1, updated_at=CURRENT_TIMESTAMP WHERE round=?",
+                            (round_num,),
+                        )
+                return {
+                    'status': 'no_eligible_predictions', 'round': round_num,
+                    'total_predictions': 0, 'excluded_predictions': excluded_count,
+                }
             
             # 당첨번호 파싱
             numbers_str = actual_data[1]
@@ -69,6 +91,9 @@ class ResultChecker:
                 # 조회 실패 시에만 기존 폴백 유지(가짜 생성 아님, 데이터 부재 시 0)
                 self.logger.debug(f"[F22] 보너스 보강 조회 실패, 폴백 사용: {_e}")
                 bonus_number = all_numbers[6] if len(all_numbers) > 6 else 0
+            if not bonus_number or not 1 <= bonus_number <= 45 or bonus_number in actual_numbers:
+                self.logger.warning("%s회차 보너스 미확정, 대조 보류", round_num)
+                return {'status': 'waiting', 'round': round_num, 'prediction_count': len(predictions)}
             
             self.logger.info(f"\n{'='*60}")
             self.logger.info(f"[STAT] {round_num}회차 전체 예측 대조 시작")
@@ -119,9 +144,6 @@ class ResultChecker:
                     self.logger.info(f"  {rank_emoji.get(rank, '')} 세트 {pred['set_number']}: "
                                    f"{sorted(pred['numbers'])} → {match_count}개 일치, {rank}등 당첨!")
                 
-                # DB에 결과 저장 (이미 저장된 것은 스킵)
-                self._save_result_to_db(round_num, pred['id'], actual_numbers, 
-                                       bonus_number, match_count, bonus_match, rank, prize)
             
             # 통계 요약
             total_wins = sum(rank_distribution.values())
@@ -153,8 +175,8 @@ class ResultChecker:
             # 주간 성과 업데이트
             best_rank = min([r for r in rank_distribution if rank_distribution[r] > 0], default=0)
             best_match = max([m for m in match_distribution if match_distribution[m] > 0], default=0)
-            self._update_weekly_performance(round_num, best_rank, rank_distribution,
-                                           total_prize, avg_matches, best_match)
+            self._commit_results(round_num, actual_numbers, bonus_number, results, len(predictions) + excluded_count,
+                                 best_rank, rank_distribution, total_prize, avg_matches, best_match)
 
             # [지속학습 감사 2026-07-04 P2] JSON 백업(week_*.json)에도 대조 결과 반영.
             # 과거 _update_json_result는 호출처 0인 죽은 메서드라 백업 파일의 result.checked가
@@ -176,6 +198,7 @@ class ResultChecker:
                 'actual_numbers': actual_numbers,
                 'bonus_number': bonus_number,
                 'total_predictions': len(predictions),
+                'excluded_predictions': excluded_count,
                 'total_wins': total_wins,
                 'win_rate': win_rate,
                 'rank_distribution': rank_distribution,
@@ -187,10 +210,10 @@ class ResultChecker:
             }
             
         except Exception as e:
-            self.logger.error(f"전체 예측 대조 실패: {e}")
+            self.logger.error(f"{round_num}회차 예측 대조 실패: {e}")
             import traceback
             self.logger.error(traceback.format_exc())
-            return {'status': 'error', 'message': str(e)}
+            return {'status': 'error', 'round': round_num, 'message': str(e)}
     
     def check_new_results(self) -> Dict:
         """
@@ -208,14 +231,18 @@ class ResultChecker:
                 return {'status': 'no_predictions'}
 
             last_result = {'status': 'no_predictions'}
+            first_error = None
             for round_num in unchecked_rounds:
                 result = self.check_all_predictions_for_round(round_num)
+                if result.get("status") == "error":
+                    first_error = first_error or result
+                    continue
                 # 당첨번호 미발표(waiting) 회차는 다음 실행 때 재시도
                 if result.get('status') != 'waiting':
                     last_result = result
                 elif last_result.get('status') == 'no_predictions':
                     last_result = result
-            return last_result
+            return first_error or last_result
 
         except Exception as e:
             self.logger.error(f"결과 확인 실패: {e}")
@@ -266,86 +293,51 @@ class ResultChecker:
         }
         return prize_map.get(rank, 0)
     
-    def _save_result_to_db(self, round_num: int, prediction_id: int, 
-                           actual_numbers: List[int], bonus_number: int,
-                           match_count: int, bonus_match: bool, 
-                           rank: int, prize: int):
-        """데이터베이스에 결과 저장"""
-        try:
-            with sqlite3.connect(self.prediction_tracker.db_path) as conn:
-                cursor = conn.cursor()
-                
-                # 중복 방지: 동일 (round, prediction_id) 결과가 이미 있으면 스킵.
-                # (주석은 '중복 스킵'이었으나 실제로는 무조건 INSERT라 재실행 시 결과가 중복 누적되던 문제 수정)
-                cursor.execute(
-                    "SELECT 1 FROM prediction_results WHERE round = ? AND prediction_id = ? LIMIT 1",
-                    (round_num, prediction_id)
+    def _commit_results(self, round_num, numbers, bonus, results, expected_count,
+                        best_rank, ranks, prize, average, best_match):
+        """Persist all eligible grades and the completion flag in one transaction."""
+        with sqlite3.connect(self.prediction_tracker.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            count = conn.execute("SELECT COUNT(*) FROM predictions WHERE round=?", (round_num,)).fetchone()[0]
+            if count != expected_count:
+                raise RuntimeError("대조 중 예측 목록이 변경되어 다시 확인해야 합니다")
+            actual = ",".join(map(str, numbers))
+            for item in results:
+                key = (round_num, item["prediction_id"])
+                existing = conn.execute(
+                    "SELECT actual_numbers, bonus_number FROM prediction_results WHERE round=? AND prediction_id=? "
+                    "ORDER BY id DESC LIMIT 1", key,
+                ).fetchone()
+                if existing == (actual, bonus):
+                    continue
+                conn.execute(
+                    """INSERT INTO prediction_results
+                    (round,prediction_id,actual_numbers,bonus_number,match_count,bonus_match,rank,prize_amount)
+                    VALUES (?,?,?,?,?,?,?,?)""",
+                    (*key, actual, bonus, item["match_count"], int(item["bonus_match"]), item["rank"], item["prize"]),
                 )
-                if cursor.fetchone():
-                    self.logger.debug(f"결과 중복 스킵: round={round_num}, prediction_id={prediction_id}")
-                    return
+            conn.execute(
+                "INSERT OR IGNORE INTO weekly_performance (round, prediction_count) VALUES (?,?)", (round_num, count)
+            )
+            updated = conn.execute(
+                """UPDATE weekly_performance SET checked=1, best_match=?, best_rank=?,
+                   rank_1_count=?, rank_2_count=?, rank_3_count=?, rank_4_count=?, rank_5_count=?,
+                   total_prize=?, accuracy_rate=?, updated_at=CURRENT_TIMESTAMP WHERE round=?""",
+                (best_match, best_rank, *(ranks[i] for i in range(1, 6)), prize, average, round_num),
+            )
+            if updated.rowcount != 1:
+                raise RuntimeError("대조 완료 상태 저장 실패")
 
-                numbers_str = ','.join(map(str, actual_numbers))
-                cursor.execute("""
-                    INSERT INTO prediction_results
-                    (round, prediction_id, actual_numbers, bonus_number,
-                     match_count, bonus_match, rank, prize_amount)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, (round_num, prediction_id, numbers_str, bonus_number,
-                     match_count, 1 if bonus_match else 0, rank, prize))
-                
-                conn.commit()
-                
-        except Exception as e:
-            self.logger.error(f"결과 저장 실패: {e}")
-    
-    def _update_weekly_performance(self, round_num: int, best_rank: int,
-                                  rank_counts: Dict, total_prize: int,
-                                  accuracy_rate: float, best_match: int = None):
-        """주간 성과 업데이트
-
-        best_match: 실제 최고 일치 개수. 과거에는 best_rank에서 역산해
-        3개 미만 일치(미당첨)면 무조건 0으로 기록되는 왜곡이 있었다.
-        """
-        try:
-            with sqlite3.connect(self.prediction_tracker.db_path) as conn:
-                cursor = conn.cursor()
-
-                if best_match is None:
-                    # 하위호환 폴백: best_rank 역산 (3개 미만 일치는 0)
-                    best_match = {1: 6, 2: 5, 3: 5, 4: 4, 5: 3}.get(best_rank, 0)
-                
-                cursor.execute("""
-                    UPDATE weekly_performance
-                    SET checked = 1,
-                        best_match = ?,
-                        best_rank = ?,
-                        rank_1_count = ?,
-                        rank_2_count = ?,
-                        rank_3_count = ?,
-                        rank_4_count = ?,
-                        rank_5_count = ?,
-                        total_prize = ?,
-                        accuracy_rate = ?,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE round = ?
-                """, (best_match, best_rank,
-                     rank_counts.get(1, 0), rank_counts.get(2, 0),
-                     rank_counts.get(3, 0), rank_counts.get(4, 0),
-                     rank_counts.get(5, 0), total_prize, accuracy_rate,
-                     round_num))
-                
-                conn.commit()
-                
-        except Exception as e:
-            self.logger.error(f"주간 성과 업데이트 실패: {e}")
-    
     def _update_json_result(self, round_num: int, actual_numbers: List[int],
                            bonus_number: int, results: List[Dict]):
         """JSON 파일 결과 업데이트"""
         try:
-            year = datetime.now().year
-            json_path = self.prediction_tracker.db_path.parent / str(year) / f"week_{round_num}.json"
+            paths = list(self.prediction_tracker.db_path.parent.glob(f"[0-9][0-9][0-9][0-9]/week_{round_num}.json"))
+            if len(paths) != 1:
+                if paths:
+                    self.logger.warning("같은 회차의 연도별 백업이 여러 개입니다. JSON 대조 기록 보류")
+                return
+            json_path = paths[0]
             
             if json_path.exists():
                 with open(json_path, 'r', encoding='utf-8') as f:
@@ -413,11 +405,12 @@ class ResultChecker:
                 prize = result['prize']
                 source = result['source']
                 confidence = result['confidence']
+                confidence_text = f'{confidence:.1%}' if confidence is not None else '미제공'
                 
                 rank_emoji = {1: "[BEST]", 2: "[2nd]", 3: "[3rd]", 4: "[STAR]", 5: "[O]"}
                 report.append(f"{rank_emoji.get(rank, '')} [{set_num}세트] {numbers}")
                 report.append(f"   -> {match_count}개 일치, {rank}등 당첨! [PRIZE] {prize:,}원")
-                report.append(f"   → 출처: {source} (신뢰도: {confidence:.1%})")
+                report.append(f"   → 출처: {source} (신뢰도: {confidence_text})")
                 report.append("")
         
         # 통계 요약

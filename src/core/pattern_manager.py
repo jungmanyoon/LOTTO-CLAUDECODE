@@ -195,7 +195,7 @@ class PatternManager:
     def _get_data_hash(self, winning_numbers: List[str]) -> str:
         """데이터 해시값 생성 (캐시 키로 사용)"""
         import hashlib
-        data_str = '|'.join(sorted(winning_numbers))
+        data_str = 'ordered-v2|' + '|'.join(winning_numbers)
         return hashlib.md5(data_str.encode()).hexdigest()
 
     def analyze_patterns(self, round_num: int = None) -> bool:
@@ -212,7 +212,10 @@ class PatternManager:
                 logging.error("분석할 회차 정보를 찾을 수 없습니다.")
                 return False
 
-            winning_numbers = self.winning_numbers
+            # An in-memory snapshot can include later draws or predate a new draw.
+            winning_numbers = [
+                numbers for rnd, numbers, _ in sorted(self.db_manager.get_all_numbers()) if rnd <= round_num
+            ]
             if not winning_numbers:
                 logging.error("분석할 당첨 번호가 없습니다.")
                 return False
@@ -224,8 +227,7 @@ class PatternManager:
             cached_patterns = self._get_cached_patterns(data_hash)
             if data_hash == self._last_data_hash and cached_patterns is not None:
                 logging.info(f"[O] 캐시된 패턴 분석 결과 사용 (hash: {data_hash[:8]}...)")
-                self.db_manager.save_pattern_analysis(round_num, cached_patterns)
-                return True
+                return bool(self.db_manager.save_pattern_analysis(round_num, cached_patterns))
 
             logging.info(f"[O] 분석 대상: {round_num}회차")
             logging.info(f"[O] 분석할 데이터: {len(winning_numbers)}개 회차")
@@ -270,6 +272,8 @@ class PatternManager:
             try:
                 logging.info("  - dispersion 패턴 분석 중...")
                 patterns['dispersion'] = self._analyze_dispersion_patterns(winning_numbers)
+                if patterns['dispersion'] is None:
+                    raise ValueError("분산도 계산에 실패했습니다")
                 successful_patterns.append('dispersion')
             except Exception as e:
                 logging.error(f"    [X] dispersion 패턴 분석 실패: {str(e)}")
@@ -282,6 +286,7 @@ class PatternManager:
             
             if failed_patterns:
                 logging.info(f"  - 실패한 패턴: {', '.join(failed_patterns)}")
+                return False
 
             if any(patterns.values()):
                 # ============================================================
@@ -292,8 +297,11 @@ class PatternManager:
                 cache_stats = self.get_cache_stats()
                 logging.info(f"[O] 패턴 분석 결과 캐시 저장 (hash: {data_hash[:8]}..., 항목: {cache_stats['total_entries']}/{cache_stats['max_entries']})")
 
-                self.db_manager.save_pattern_analysis(round_num, patterns)
+                if not self.db_manager.save_pattern_analysis(round_num, patterns):
+                    logging.error("[패턴 분석] 저장 실패")
+                    return False
                 self._log_pattern_analysis(patterns)
+                logging.info("[패턴 분석] 저장 완료. 값별 제외 내역은 풀 생성 시 [패턴 장부]에 표시됩니다")
                 return True
             else:
                 logging.error("모든 패턴 분석이 실패했습니다.")
@@ -371,7 +379,7 @@ class PatternManager:
                         all_results.append(result)
                     except Exception as e:
                         logging.error(f"리스트 항목 분산도 계산 오류: {str(e)}, 데이터: {numbers_str}")
-                        continue
+                        return None
             else:
                 logging.error(f"지원되지 않는 입력 타입: {type(winning_numbers)}")
                 return None
@@ -549,7 +557,7 @@ class PatternManager:
                 
         except Exception as e:
             logging.error(f"홀짝 패턴 분석 중 오류 발생: {str(e)}")
-            return {}
+            raise
 
     def _analyze_consecutive_patterns(self, winning_numbers: List[str]) -> Dict[int, float]:
         """연속 번호 패턴 분석
@@ -703,7 +711,7 @@ class PatternManager:
 
         except Exception as e:
             logging.error(f"고정 간격 패턴 분석 중 오류 발생: {str(e)}")
-            return {}
+            raise
             
         return result
 
@@ -739,45 +747,49 @@ class PatternManager:
         }
         
     def _log_pattern_analysis(self, patterns: Dict) -> None:
-        """패턴 분석 결과 출력"""
-        logging.info("\n1. 번호 일치 패턴 분포:")
+        """패턴 분석 결과 출력 (DEBUG).
+
+        번호 일치는 과거 회차끼리의 모든 쌍을 분모로 한 비율이라 제외 판단에 쓰는 회차 기준과 다르다.
+        실제 제외 내역은 풀 생성 시 [패턴 장부]가 값별로 INFO에 표시한다.
+        """
+        logging.debug("\n1. 번호 일치 패턴 분포:")
         # FIX: 'number_match' → 'match' (패턴 저장 키와 일치)
         for k, v in patterns['match'].items():
-            logging.info(f"   {k}개 일치: {v:.2f}%")
+            logging.debug(f"   {k}개 일치: {v:.2f}%")
             
-        logging.info("\n2. 홀짝 분포:")
+        logging.debug("\n2. 홀짝 분포:")
         if 'odd_even' in patterns:
             odd_even_stats = patterns['odd_even']
             
             # 홀수 분포 출력
-            logging.info("\n   [홀수 분포]")
+            logging.debug("\n   [홀수 분포]")
             for count, ratio in sorted(odd_even_stats.get('odd', {}).items()):
                 if count > 0:  # 1개 이상만 출력
-                    logging.info(f"   - {count}개: {ratio:.2f}%")
+                    logging.debug(f"   - {count}개: {ratio:.2f}%")
             
             # 짝수 분포 출력
-            logging.info("\n   [짝수 분포]")
+            logging.debug("\n   [짝수 분포]")
             for count, ratio in sorted(odd_even_stats.get('even', {}).items()):
                 if count > 0:  # 1개 이상만 출력
-                    logging.info(f"   - {count}개: {ratio:.2f}%")
+                    logging.debug(f"   - {count}개: {ratio:.2f}%")
                     
             # 가장 많이 나온 패턴 표시
             odd_max = max(odd_even_stats.get('odd', {}).items(), key=lambda x: x[1], default=(0, 0))
             even_max = max(odd_even_stats.get('even', {}).items(), key=lambda x: x[1], default=(0, 0))
             
-            logging.info("\n   [분석 결과]")
-            logging.info(f"   - 가장 많은 홀수 패턴: {odd_max[0]}개 ({odd_max[1]:.2f}%)")
-            logging.info(f"   - 가장 많은 짝수 패턴: {even_max[0]}개 ({even_max[1]:.2f}%)")            
+            logging.debug("\n   [분석 결과]")
+            logging.debug(f"   - 가장 많은 홀수 패턴: {odd_max[0]}개 ({odd_max[1]:.2f}%)")
+            logging.debug(f"   - 가장 많은 짝수 패턴: {even_max[0]}개 ({even_max[1]:.2f}%)")            
             
-        logging.info("\n3. 연속 번호 패턴:")
+        logging.debug("\n3. 연속 번호 패턴:")
         for k, v in patterns['consecutive'].items():
-            logging.info(f"   {k}개 연속: {v:.2f}%")
+            logging.debug(f"   {k}개 연속: {v:.2f}%")
             
-        logging.info("\n4. 번호 합계 분포:")
+        logging.debug("\n4. 번호 합계 분포:")
         for range_str, v in patterns['sum_range'].items():
-            logging.info(f"   {range_str}: {v:.2f}%")
+            logging.debug(f"   {range_str}: {v:.2f}%")
         
-        logging.info("\n5. 고정 간격 패턴 분포:")
+        logging.debug("\n5. 고정 간격 패턴 분포:")
         pattern_types = {
             'all_steps': '6개 모두',
             'partial_steps': '5개 연속',
@@ -786,7 +798,7 @@ class PatternManager:
         }
         
         for pattern_key, pattern_name in pattern_types.items():
-            logging.info(f"   [{pattern_name} 고정 간격]")
+            logging.debug(f"   [{pattern_name} 고정 간격]")
             pattern_data = patterns['fixed_step'].get(pattern_key, {})
             
             for step in range(2, 9):
@@ -797,29 +809,29 @@ class PatternManager:
                     for i in range(1, min(6, 46-5*step))
                 ][:3]
                 example_str = " 또는 ".join(examples) + "..."
-                logging.info(f"   {key}: {value:.4f}% (예: {example_str})")      
+                logging.debug(f"   {key}: {value:.4f}% (예: {example_str})")      
                 
-        logging.info("\n6. 끝자리 패턴 분포:")
+        logging.debug("\n6. 끝자리 패턴 분포:")
         if patterns['last_digit']:
             for i in range(1, 7):
                 key = f"{i}_same_last_digits"
                 value = patterns['last_digit'].get(key, 0)
-                logging.info(f"   {i}개 동일 끝자리: {value:.2f}%")
+                logging.debug(f"   {i}개 동일 끝자리: {value:.2f}%")
         else:
-            logging.info("   끝자리 패턴 분석에 실패했습니다.")
+            logging.debug("   끝자리 패턴 분석에 실패했습니다.")
 
-        logging.info("\n7. 최대 간격 패턴 분포:")
+        logging.debug("\n7. 최대 간격 패턴 분포:")
         if patterns.get('max_gap'):
             sorted_gaps = sorted(
                 [(int(k.split('_')[1]), v) for k, v in patterns['max_gap'].items()],
                 key=lambda x: x[0]
             )
             for gap, percentage in sorted_gaps:
-                logging.info(f"   간격 {gap}칸: {percentage:.2f}%")
+                logging.debug(f"   간격 {gap}칸: {percentage:.2f}%")
         else:
-            logging.info("   최대 간격 패턴 분석에 실패했습니다.")
+            logging.debug("   최대 간격 패턴 분석에 실패했습니다.")
         
-        logging.info("\n8. 구간별 번호 분포:")
+        logging.debug("\n8. 구간별 번호 분포:")
         if patterns.get('section_distribution'):
             for section, counts in patterns['section_distribution'].items():
                 section_name = {
@@ -827,30 +839,30 @@ class PatternManager:
                     'section2': '16-30 구간',
                     'section3': '31-45 구간'
                 }.get(section, section)
-                logging.info(f"   [{section_name}]")
+                logging.debug(f"   [{section_name}]")
                 for count, percentage in counts.items():
-                    logging.info(f"   {count}개 번호: {percentage:.2f}%")
+                    logging.debug(f"   {count}개 번호: {percentage:.2f}%")
         else:
-            logging.info("   구간별 분포 패턴 분석에 실패했습니다.")
+            logging.debug("   구간별 분포 패턴 분석에 실패했습니다.")
         
-        logging.info("\n9. 번호 평균값 분포:")
+        logging.debug("\n9. 번호 평균값 분포:")
         if patterns.get('number_average'):
             for range_str, percentage in patterns['number_average'].items():
-                logging.info(f"   {range_str}: {percentage:.2f}%")
+                logging.debug(f"   {range_str}: {percentage:.2f}%")
         else:
-            logging.info("   평균값 패턴 분석에 실패했습니다.")            
+            logging.debug("   평균값 패턴 분석에 실패했습니다.")            
 
-        logging.info("\n10. 배수 패턴 분포:")
+        logging.debug("\n10. 배수 패턴 분포:")
         if patterns.get('multiple_patterns'):
             for base, counts in patterns['multiple_patterns'].items():
-                logging.info(f"   [{base}의 배수]")
+                logging.debug(f"   [{base}의 배수]")
                 for count, percentage in counts.items():
-                    logging.info(f"   {count}개: {percentage:.2f}%")
+                    logging.debug(f"   {count}개: {percentage:.2f}%")
         else:
-            logging.info("   배수 패턴 분석에 실패했습니다.")
+            logging.debug("   배수 패턴 분석에 실패했습니다.")
 
         # 11. 10구간 분석 결과 추가
-        logging.info("\n11. 10구간 분석 결과:")
+        logging.debug("\n11. 10구간 분석 결과:")
         if patterns.get('ten_section'):
             sections = {
                 'section_1': '[구간 1-10]',
@@ -861,52 +873,52 @@ class PatternManager:
             }
             for section, name in sections.items():
                 data = patterns['ten_section'].get(section, {})
-                logging.info(f"   {name}")
+                logging.debug(f"   {name}")
                 total_numbers = sum(count * pct/100 for count, pct in data.items())
                 max_pattern = max(data.items(), key=lambda x: x[1], default=(0, 0))
-                logging.info(f"   * 평균 출현 개수: {total_numbers:.2f}개")
-                logging.info(f"   * 가장 많이 나온 패턴: {max_pattern[0]}개 ({max_pattern[1]:.2f}%)")
-                logging.info("   * 상세 분포:")
+                logging.debug(f"   * 평균 출현 개수: {total_numbers:.2f}개")
+                logging.debug(f"   * 가장 많이 나온 패턴: {max_pattern[0]}개 ({max_pattern[1]:.2f}%)")
+                logging.debug("   * 상세 분포:")
                 for count in range(7):
                     if count in data:
-                        logging.info(f"   - {count}개: {data[count]:.2f}%")
+                        logging.debug(f"   - {count}개: {data[count]:.2f}%")
 
         # 12. 등차수열 패턴 결과 추가
-        logging.info("\n12. 등차수열 패턴 분석 결과:")
+        logging.debug("\n12. 등차수열 패턴 분석 결과:")
         if patterns.get('arithmetic_sequence'):
-            logging.info("   연속된 숫자의 차이가 일정한 패턴")
+            logging.debug("   연속된 숫자의 차이가 일정한 패턴")
             for length in range(3, 7):
                 percentage = patterns['arithmetic_sequence'].get(length, 0.0)
-                logging.info(f"   * {length}개 연속 등차수열: {percentage:.2f}%")
+                logging.debug(f"   * {length}개 연속 등차수열: {percentage:.2f}%")
                 if length == 3:
-                    logging.info("   - 예시: 2,12,22 또는 5,15,25")
+                    logging.debug("   - 예시: 2,12,22 또는 5,15,25")
                 elif length == 4:
-                    logging.info("   - 예시: 1,11,21,31 또는 5,15,25,35")
+                    logging.debug("   - 예시: 1,11,21,31 또는 5,15,25,35")
                 elif length == 5:
-                    logging.info("   - 예시: 3,9,15,21,27 또는 2,12,22,32,42")
+                    logging.debug("   - 예시: 3,9,15,21,27 또는 2,12,22,32,42")
                 elif length == 6:
-                    logging.info("   - 예시: 2,7,12,17,22,27 또는 1,10,19,28,37")
+                    logging.debug("   - 예시: 2,7,12,17,22,27 또는 1,10,19,28,37")
 
         # 13. 등비수열 패턴 분석 결과 추가
-        logging.info("\n13. 등비수열 패턴 분석 결과:")
+        logging.debug("\n13. 등비수열 패턴 분석 결과:")
         if patterns.get('geometric_sequence'):
-            logging.info("   연속된 숫자의 비율이 일정한 패턴")
+            logging.debug("   연속된 숫자의 비율이 일정한 패턴")
             for length in range(3, 7):
                 percentage = patterns['geometric_sequence'].get(length, 0.0)
-                logging.info(f"   * {length}개 연속 등비수열: {percentage:.2f}%")
+                logging.debug(f"   * {length}개 연속 등비수열: {percentage:.2f}%")
                 if length == 3:
-                    logging.info("   - 예시: 2,4,8 또는 3,9,27")
+                    logging.debug("   - 예시: 2,4,8 또는 3,9,27")
                 elif length == 4:
-                    logging.info("   - 예시: 2,4,8,16 또는 3,9,27")
+                    logging.debug("   - 예시: 2,4,8,16 또는 3,9,27")
                 elif length == 5:
-                    logging.info("   - 예시: 1,2,4,8,16 또는 2,6,18")
+                    logging.debug("   - 예시: 1,2,4,8,16 또는 2,6,18")
                 elif length == 6:
-                    logging.info("   - 예시: 1,2,4,8,16,32 또는 1,3,9,27")
+                    logging.debug("   - 예시: 1,2,4,8,16,32 또는 1,3,9,27")
                     
         # 14. 홀짝 교차 패턴 결과 추가
-        logging.info("\n14. 홀짝 교차 패턴 분석 결과:")
+        logging.debug("\n14. 홀짝 교차 패턴 분석 결과:")
         if patterns.get('alternating_odd_even'):
-            logging.info("   홀수와 짝수가 교대로 나타나는 패턴")
+            logging.debug("   홀수와 짝수가 교대로 나타나는 패턴")
             pattern_names = {
                 'perfect_alternating': '완벽한 교차',
                 'one_break': '1번 깨짐',
@@ -915,18 +927,18 @@ class PatternManager:
             }
             for pattern, name in pattern_names.items():
                 percentage = patterns['alternating_odd_even'].get(pattern, 0.0)
-                logging.info(f"   * {name}: {percentage:.2f}%")
+                logging.debug(f"   * {name}: {percentage:.2f}%")
             
             # 예시 추가
-            logging.info("   - 완벽한 교차 예시: 2,3,4,5,8,9 (짝-홀-짝-홀-짝-홀)")
-            logging.info("   - 1번 깨짐 예시: 3,4,5,6,7,10 (홀-짝-홀-짝-홀-짝에서 5,6이 패턴을 깸)")
+            logging.debug("   - 완벽한 교차 예시: 2,3,4,5,8,9 (짝-홀-짝-홀-짝-홀)")
+            logging.debug("   - 1번 깨짐 예시: 3,4,5,6,7,10 (홀-짝-홀-짝-홀-짝에서 5,6이 패턴을 깸)")
         else:
-            logging.info("   홀짝 교차 패턴 분석에 실패했습니다.")
+            logging.debug("   홀짝 교차 패턴 분석에 실패했습니다.")
             
         # 15. 합계 배수 패턴 결과 추가
-        logging.info("\n15. 합계 배수 패턴 분석 결과:")
+        logging.debug("\n15. 합계 배수 패턴 분석 결과:")
         if patterns.get('sum_multiple'):
-            logging.info("   당첨 번호 합계가 특정 수의 배수인 패턴")
+            logging.debug("   당첨 번호 합계가 특정 수의 배수인 패턴")
             
             # 배수별 비율 정렬해서 출력
             sorted_multiples = sorted(
@@ -935,33 +947,33 @@ class PatternManager:
             )
             
             for base, percentage in sorted_multiples:
-                logging.info(f"   * {base}의 배수: {percentage:.2f}%")
+                logging.debug(f"   * {base}의 배수: {percentage:.2f}%")
                 
             # 가장 빈도가 높은 배수 찾기
             if sorted_multiples:
                 max_multiple = max(sorted_multiples, key=lambda x: x[1])
-                logging.info(f"   * 가장 많이 나타난 배수: {max_multiple[0]}의 배수 ({max_multiple[1]:.2f}%)")
+                logging.debug(f"   * 가장 많이 나타난 배수: {max_multiple[0]}의 배수 ({max_multiple[1]:.2f}%)")
         else:
-            logging.info("   합계 배수 패턴 분석에 실패했습니다.")
+            logging.debug("   합계 배수 패턴 분석에 실패했습니다.")
 
         # 16. 분산도 패턴 분석 결과 추가
-        logging.info("\n16. 분산도 패턴 분석 결과:")
+        logging.debug("\n16. 분산도 패턴 분석 결과:")
         if patterns.get('dispersion'):
-            logging.info("   번호들의 분산도 분포")
+            logging.debug("   번호들의 분산도 분포")
             if 'patterns' in patterns['dispersion']:
                 dispersion_patterns = patterns['dispersion']['patterns']
-                logging.info(f"   * 낮은 분산도 (집중형): {dispersion_patterns.get('low', 0):.2f}%")
-                logging.info(f"   * 중간 분산도 (균형형): {dispersion_patterns.get('medium', 0):.2f}%")
-                logging.info(f"   * 높은 분산도 (분산형): {dispersion_patterns.get('high', 0):.2f}%")
+                logging.debug(f"   * 낮은 분산도 (집중형): {dispersion_patterns.get('low', 0):.2f}%")
+                logging.debug(f"   * 중간 분산도 (균형형): {dispersion_patterns.get('medium', 0):.2f}%")
+                logging.debug(f"   * 높은 분산도 (분산형): {dispersion_patterns.get('high', 0):.2f}%")
             
             # 평균 분산도 통계 출력
             if 'avg_std_dev' in patterns['dispersion']:
-                logging.info(f"   * 평균 표준편차: {patterns['dispersion']['avg_std_dev']:.2f}")
-                logging.info(f"   * 평균 분산: {patterns['dispersion']['avg_variance']:.2f}")
-                logging.info(f"   * 평균 최소 간격: {patterns['dispersion']['avg_min_gap']:.2f}")
-                logging.info(f"   * 평균 최대 간격: {patterns['dispersion']['avg_max_gap']:.2f}")
+                logging.debug(f"   * 평균 표준편차: {patterns['dispersion']['avg_std_dev']:.2f}")
+                logging.debug(f"   * 평균 분산: {patterns['dispersion']['avg_variance']:.2f}")
+                logging.debug(f"   * 평균 최소 간격: {patterns['dispersion']['avg_min_gap']:.2f}")
+                logging.debug(f"   * 평균 최대 간격: {patterns['dispersion']['avg_max_gap']:.2f}")
         else:
-            logging.info("   분산도 패턴 분석에 실패했습니다.")
+            logging.debug("   분산도 패턴 분석에 실패했습니다.")
 
     def _analyze_max_gap_patterns(self, winning_numbers: List[str]) -> Dict[str, float]:
         """최대 간격 패턴 분석
@@ -994,7 +1006,7 @@ class PatternManager:
                 
         except Exception as e:
             logging.error(f"최대 간격 패턴 분석 중 오류 발생: {str(e)}")
-            return {}
+            raise
     
     def _analyze_section_patterns(self, winning_numbers: List[str]) -> Dict[str, Dict[int, float]]:
         """구간별 번호 분포 패턴 분석"""
@@ -1085,7 +1097,7 @@ class PatternManager:
             
         except Exception as e:
             logging.error(f"배수 패턴 분석 중 오류 발생: {str(e)}")
-            return {}
+            raise
 
     # 신규: 10구간 분석
     def _analyze_ten_section_patterns(self, winning_numbers: List[str]) -> Dict[str, Dict[int, float]]:
@@ -1247,7 +1259,7 @@ class PatternManager:
                 
         except Exception as e:
             logging.error(f"홀짝 교차 패턴 분석 중 오류 발생: {str(e)}")
-            return {}
+            raise
 
     # 추가: 합계 배수 패턴 분석
     def _analyze_sum_multiple_patterns(self, winning_numbers: List[str]) -> Dict[str, float]:
@@ -1282,4 +1294,4 @@ class PatternManager:
                 
         except Exception as e:
             logging.error(f"합계 배수 패턴 분석 중 오류 발생: {str(e)}")
-            return {}
+            raise

@@ -34,8 +34,7 @@ class TestBacktestingFix(unittest.TestCase):
         self.mock_filter_validator = Mock(spec=FilterValidator)
 
         # 싱글톤 인스턴스 정리 (기존 인스턴스가 있으면 제거)
-        if hasattr(OptimizedBacktestingFramework, '_instances'):
-            OptimizedBacktestingFramework._instances.clear()
+        OptimizedBacktestingFramework._instances.pop(OptimizedBacktestingFramework, None)
 
         # OptimizedBacktestingFramework 인스턴스 생성
         self.framework = OptimizedBacktestingFramework(db_manager=self.mock_db_manager)
@@ -63,7 +62,7 @@ class TestBacktestingFix(unittest.TestCase):
 
         # 검증
         self.assertFalse(result, "필터를 통과하지 못하는 예측에 대해 False를 반환해야 함")
-        self.mock_filter_validator.validate_winning_numbers.assert_called_once_with(test_round, test_prediction)
+        self.mock_filter_validator.validate_winning_numbers.assert_called_once_with(test_round, test_prediction, persist=False)
 
         print(f"[PASS] 필터 실패 예측 {test_prediction}에 대해 False 반환됨")
 
@@ -86,7 +85,7 @@ class TestBacktestingFix(unittest.TestCase):
 
         # 검증
         self.assertTrue(result, "필터를 통과하는 예측에 대해 True를 반환해야 함")
-        self.mock_filter_validator.validate_winning_numbers.assert_called_once_with(test_round, test_prediction)
+        self.mock_filter_validator.validate_winning_numbers.assert_called_once_with(test_round, test_prediction, persist=False)
 
         print(f"[PASS] 필터 통과 예측 {test_prediction}에 대해 True 반환됨")
 
@@ -114,7 +113,8 @@ class TestBacktestingFix(unittest.TestCase):
         print("\n=== 테스트 4: 100% 통과율 버그 수정 검증 ===")
 
         # 다양한 검증 결과 설정 (일부는 통과, 일부는 실패)
-        def mock_validation_side_effect(round_num, prediction):
+        def mock_validation_side_effect(round_num, prediction, *, persist):
+            self.assertIs(persist, False)
             # 예측의 합에 따라 다른 결과 반환 (현실적인 시뮬레이션)
             prediction_sum = sum(prediction)
             if prediction_sum < 80 or prediction_sum > 200:  # 극단적인 합계
@@ -139,7 +139,7 @@ class TestBacktestingFix(unittest.TestCase):
         test_predictions = [
             [1, 2, 3, 4, 5, 6],      # 연속 번호 - 실패 예상
             [5, 10, 15, 20, 25, 30], # 정상 - 통과 예상
-            [1, 5, 10, 15, 20, 45],  # 합계 96 - 실패 예상 (너무 작음)
+            [1, 5, 10, 15, 20, 45],  # 합계 96, 연속 번호 없음
             [35, 36, 40, 41, 42, 45], # 연속 번호 - 실패 예상
             [7, 14, 21, 28, 35, 42], # 정상 - 통과 예상
             [40, 41, 42, 43, 44, 45] # 극단값 + 연속 - 실패 예상
@@ -154,6 +154,7 @@ class TestBacktestingFix(unittest.TestCase):
             print(f"  예측 {prediction}: {status}")
 
         # 검증: 100% 통과율이 아니어야 함
+        self.assertEqual(results, [False, True, True, False, True, False])
         pass_rate = sum(results) / len(results) * 100
         self.assertLess(pass_rate, 100, "모든 예측이 통과해서는 안됨 (버그 수정 확인)")
         self.assertGreater(pass_rate, 0, "모든 예측이 실패해서도 안됨")
@@ -161,50 +162,21 @@ class TestBacktestingFix(unittest.TestCase):
         print(f"[PASS] 필터 통과율 {pass_rate:.1f}% (100%가 아님을 확인)")
 
     def test_integration_with_real_filter_validator(self):
-        """실제 FilterValidator와의 통합 테스트 (가능한 경우)"""
-        print("\n=== 테스트 5: 실제 컴포넌트 통합 테스트 ===")
-
-        try:
-            # 실제 컴포넌트로 통합 테스트 시도
-            real_db_manager = DatabaseManager()
-            real_filter_manager = FilterManager(real_db_manager)
-            real_filter_validator = FilterValidator(real_filter_manager, real_db_manager)
-
-            # 실제 컴포넌트로 새 프레임워크 인스턴스 생성
-            # 싱글톤 인스턴스 정리
-            if hasattr(OptimizedBacktestingFramework, '_instances'):
-                OptimizedBacktestingFramework._instances.clear()
-
-            real_framework = OptimizedBacktestingFramework(db_manager=real_db_manager)
-            real_framework.filter_validator = real_filter_validator
-
-            # 실제 테스트
-            test_predictions = [
-                [1, 2, 3, 4, 5, 6],      # 연속 번호 많음 - 실패 예상
-                [7, 14, 21, 28, 35, 42]  # 정상 분포 - 통과 가능성 높음
+        """체크 함수의 예외나 무조건 통과를 실제 검증기와 대조한다."""
+        db = DatabaseManager()
+        validator = FilterValidator(FilterManager(db), db)
+        OptimizedBacktestingFramework._instances.pop(OptimizedBacktestingFramework, None)
+        framework = OptimizedBacktestingFramework(db_manager=db)
+        framework.filter_validator = validator
+        predictions = [[1, 2, 3, 4, 5, 6], [7, 14, 21, 28, 35, 42]]
+        results = [framework._check_prediction_in_filtered_pool(pick, 1100) for pick in predictions]
+        self.assertLess(sum(results), len(predictions), "실제 필터에서도 100% 통과해서는 안됨")
+        if not framework._round_has_db_pool(1100):
+            expected = [
+                validator.validate_winning_numbers(1100, pick, persist=False)["passed_all_filters"]
+                for pick in predictions
             ]
-
-            results = []
-            for prediction in test_predictions:
-                try:
-                    result = real_framework._check_prediction_in_filtered_pool(prediction, 1100)
-                    results.append(result)
-                    status = "통과" if result else "실패"
-                    print(f"  실제 필터 테스트 {prediction}: {status}")
-                except Exception as e:
-                    print(f"  실제 필터 테스트 {prediction}: 에러 ({e})")
-                    results.append(False)
-
-            # 모든 예측이 통과하지 않는지 확인 (버그 수정 검증)
-            if len(results) > 0:
-                pass_rate = sum(results) / len(results) * 100
-                self.assertLess(pass_rate, 100, "실제 필터에서도 100% 통과해서는 안됨")
-                print(f"[PASS] 실제 필터 통과율 {pass_rate:.1f}%")
-
-        except Exception as e:
-            print(f"[WARN] 실제 컴포넌트 테스트 건너뜀: {e}")
-            # 실제 컴포넌트가 없어도 테스트는 통과
-            pass
+            self.assertEqual(results, expected)
 
     def test_method_signature_compatibility(self):
         """메소드 시그니처가 올바른지 확인"""
@@ -222,8 +194,9 @@ class TestBacktestingFix(unittest.TestCase):
     def tearDown(self):
         """테스트 정리"""
         # 싱글톤 인스턴스 정리
-        if hasattr(OptimizedBacktestingFramework, '_instances'):
-            OptimizedBacktestingFramework._instances = {}
+        # Rebinding here shadows SingletonMeta._instances for every later test.
+        OptimizedBacktestingFramework._instances.pop(OptimizedBacktestingFramework, None)
+        self.assertIs(OptimizedBacktestingFramework._instances, type(OptimizedBacktestingFramework)._instances)
 
 
 def run_comprehensive_test():

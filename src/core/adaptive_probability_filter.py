@@ -9,6 +9,13 @@ from dataclasses import dataclass
 import numpy as np
 import threading
 from src.core.threshold_manager import get_threshold_manager
+from src.core.historical_match import (
+    analyze_historical_matches,
+    cumulative_match_percentages,
+    log_match_analysis,
+    normalize_tickets,
+    select_match_threshold,
+)
 
 @dataclass
 class FilterThreshold:
@@ -17,6 +24,19 @@ class FilterThreshold:
     pattern_description: str
     occurrence_rate: float  # 실제 출현율 (%)
     should_exclude: bool   # 제외 여부
+
+def _upper_tail_cap(distribution, threshold, minimum):
+    """Only remove a contiguous upper tail within the total percentage budget."""
+    cap, mass = 6, 0.0
+    for count in range(6, minimum, -1):
+        if count not in distribution:
+            break
+        mass += distribution[count]
+        if mass > threshold:
+            break
+        cap = count - 1
+    return cap
+
 
 class AdaptiveProbabilityFilter:
     """
@@ -120,13 +140,20 @@ class AdaptiveProbabilityFilter:
         logging.debug("[패턴 재로드] DEPRECATED - 패턴 재분석 불필요 (임계값만 변경됨)")
         # 패턴 재분석하지 않음 - 기존 패턴 유지
 
-    def analyze_patterns(self, winning_numbers: List[str]) -> Dict[str, Dict]:
+    def analyze_patterns(self, winning_numbers: List[str], round_ids=None) -> Dict[str, Dict]:
         """
         과거 당첨번호에서 각 패턴의 실제 출현율 분석
         
         Returns:
             패턴별 출현율 통계
         """
+        # Validate six-number rows before any analyzer consumes them. Explicit
+        # round IDs are used by Match to establish the direction of time.
+        tickets = normalize_tickets(winning_numbers)
+        if not len(tickets):
+            raise ValueError("At least one historical draw is required for pattern analysis")
+        winning_numbers = [','.join(map(str, ticket)) for ticket in tickets]
+        match_statistics = self._analyze_match(winning_numbers, round_ids=round_ids)
         stats = {
             'odd_even': self._analyze_odd_even(winning_numbers),
             'consecutive': self._analyze_consecutive(winning_numbers),
@@ -138,7 +165,7 @@ class AdaptiveProbabilityFilter:
             'average': self._analyze_average(winning_numbers),
             'multiple': self._analyze_multiple(winning_numbers),
             'ten_section': self._analyze_ten_section(winning_numbers),
-            'match': self._analyze_match(winning_numbers),
+            'match': match_statistics,
             'prime_composite': self._analyze_prime_composite(winning_numbers),
             'arithmetic_sequence': self._analyze_arithmetic_sequence(winning_numbers),
             'geometric_sequence': self._analyze_geometric_sequence(winning_numbers),
@@ -346,26 +373,27 @@ class AdaptiveProbabilityFilter:
             'reason': f"상위 {self.probability_threshold}% 제외"
         }
         
-        # 7. match 필터 - 확률 기반 제외
+        # 7. Match rejects >=k, so its cutoff must use the cumulative occurrence
+        # of that SAME event among chronological target draws.
         match_dist = self.pattern_statistics.get('match', {})
-        max_match = 6  # 기본값
-
-        # threshold 이하인 패턴 모두 찾기 (원래 로직 복구)
-        excluded_matches = []
-        for match_count in [3, 4, 5, 6]:
-            if match_count in match_dist and match_dist[match_count] <= self.probability_threshold:
-                excluded_matches.append(match_count)
-                logging.info(f"[Match 필터] {match_count}개 일치 패턴이 {match_dist[match_count]:.2f}% (임계값 {self.probability_threshold}% 이하)이므로 제외 대상")
-
-        # 제외할 패턴 중 가장 작은 값으로 max_match 설정
-        if excluded_matches:
-            max_match = min(excluded_matches)
-            logging.info(f"[Match 필터] 최종 max_match = {max_match} (>={max_match}개 일치 제외)")
+        cumulative_match_dist = cumulative_match_percentages(match_dist)
+        max_match = select_match_threshold(match_dist, self.probability_threshold)
+        for match_count in range(3, 7):
+            logging.info(
+                "[Match 필터] 과거와 %d개 이상 일치한 회차 비율 %.6f%% (출현율 임계값 %.6f%%)",
+                match_count, cumulative_match_dist[match_count], self.probability_threshold,
+            )
+        if max_match == 7:
+            logging.info("[Match 필터] 조건을 충족하는 제외 기준 없음: max_match=7, 매치 제외 안 함")
+        else:
+            logging.info("[Match 필터] max_match=%d: 과거 어느 회차와 %d개 이상 일치하면 제외", max_match, max_match)
 
         criteria['match'] = {
             'max_match': max_match,
             'distribution': match_dist,
-            'reason': f"{self.probability_threshold}% 이하 일치 패턴 제외"
+            'cumulative_distribution': cumulative_match_dist,
+            'occurrence_basis': 'chronological_maximum_all_draws',
+            'reason': f"전체 회차 대비 누적 출현율 {self.probability_threshold}% 이하의 과거 일치 조건"
         }
         
         # 8. 끝자리 필터 - 1.5% 이하 패턴 제외
@@ -563,41 +591,25 @@ class AdaptiveProbabilityFilter:
         # [v5 FIX #1] threshold 상한 1.0%로 클램프 (당첨번호 과잉 제외 방지)
         outlier_threshold = min(self.probability_threshold, 1.0)
         outlier_dist = self.pattern_statistics.get('outlier_detection', {})
-        max_outliers = 6  # 기본값 (모든 이상치 허용)
-
-        # threshold 이하인 패턴 찾기 (높은 이상치 개수부터 검사)
-        for outlier_count in [6, 5, 4, 3, 2, 1]:
-            if outlier_count in outlier_dist and outlier_dist[outlier_count] <= outlier_threshold:
-                # 이 개수 이상 이상치는 제외
-                max_outliers = outlier_count - 1
-                logging.info(f"[이상치 필터] {outlier_count}개 이상치 패턴이 {outlier_dist[outlier_count]:.2f}% (임계값 {self.probability_threshold}% 이하)이므로 제외")
-                break
+        max_outliers = _upper_tail_cap(outlier_dist, outlier_threshold, minimum=0)
 
         criteria['outlier_detection'] = {
             'max_outliers': max_outliers,
             'iqr_multiplier': 1.0,  # 고정값
             'distribution': outlier_dist,
-            'reason': f"{self.probability_threshold}% 이하 이상치 패턴 제외"
+            'reason': f"상위 누적 {outlier_threshold}% 이내 이상치 패턴 제외"
         }
 
         # 17. 사분면 균형 필터 (BalancedQuadrant) - 1% 이하 패턴 제외
         # [v5 FIX #1] threshold 상한 1.0%로 클램프 (당첨번호 과잉 제외 방지)
         quadrant_threshold = min(self.probability_threshold, 1.0)
         quadrant_dist = self.pattern_statistics.get('balanced_quadrant', {})
-        max_per_quadrant = 6  # 기본값 (모든 분포 허용)
-
-        # threshold 이하인 패턴 찾기 (높은 몰림부터 검사)
-        for quadrant_count in [6, 5, 4, 3, 2]:
-            if quadrant_count in quadrant_dist and quadrant_dist[quadrant_count] <= quadrant_threshold:
-                # 이 개수 이상 몰림은 제외
-                max_per_quadrant = quadrant_count - 1
-                logging.info(f"[사분면 필터] 한 사분면 {quadrant_count}개 몰림 패턴이 {quadrant_dist[quadrant_count]:.2f}% (임계값 {self.probability_threshold}% 이하)이므로 제외")
-                break
+        max_per_quadrant = _upper_tail_cap(quadrant_dist, quadrant_threshold, minimum=2)
 
         criteria['balanced_quadrant'] = {
             'max_per_quadrant': max_per_quadrant,
             'distribution': quadrant_dist,
-            'reason': f"{self.probability_threshold}% 이하 사분면 몰림 패턴 제외"
+            'reason': f"상위 누적 {quadrant_threshold}% 이내 사분면 몰림 패턴 제외"
         }
 
         # [HOT] YAML 폴백: 확률 계산이 불가능한 필터에 대해 YAML 값 사용
@@ -827,36 +839,13 @@ class AdaptiveProbabilityFilter:
         
         return avg_percentage
     
-    def _analyze_match(self, winning_numbers: List[str]) -> Dict:
-        """매치 패턴 분석 - 랜덤 조합 vs 과거 당첨번호 시뮬레이션 (MatchFilter와 동일 방식)"""
-        import random
-        # 고정 시드 RNG: 실행마다 match 필터 기준(max_match)이 달라지는 비결정성 제거(재현성 확보)
-        rng = random.Random(42)
-
-        # 과거 당첨번호를 set 리스트로 변환
-        winning_sets = [set(map(int, nums_str.split(','))) for nums_str in winning_numbers]
-
-        if not winning_sets:
-            return {i: 0.0 for i in range(7)}
-
-        # 랜덤 조합을 생성하여 과거 당첨번호와 최대 일치 수 시뮬레이션 (고정 시드로 결정적)
-        num_simulations = 1000
-        match_distribution = {i: 0 for i in range(7)}  # 0개~6개 일치
-
-        for _ in range(num_simulations):
-            sample = set(rng.sample(range(1, 46), 6))
-            # 모든 과거 당첨번호와 비교하여 최대 일치 수 산출
-            max_match = max(len(sample & win_set) for win_set in winning_sets)
-            match_distribution[max_match] = match_distribution.get(max_match, 0) + 1
-
-        # 백분율로 변환
-        match_percentage = {k: (v / num_simulations) * 100 for k, v in match_distribution.items()}
-
-        logging.info(f"[매치 패턴 분석] 랜덤 {num_simulations}개 vs 당첨번호 {len(winning_sets)}개 시뮬레이션")
-        for match_count, percentage in sorted(match_percentage.items()):
-            logging.info(f"  최대 {match_count}개 일치: {percentage:.2f}%")
-
-        return match_percentage
+    def _analyze_match(self, winning_numbers: List[str], round_ids=None) -> Dict:
+        """Analyze each winning draw against strictly earlier winning draws."""
+        self.match_analysis = analyze_historical_matches(winning_numbers, round_ids=round_ids)
+        log_match_analysis(self.match_analysis)
+        # Keep the public numeric-key distribution shape. The first draw is not
+        # placed into the zero-match category because it has no previous draw.
+        return self.match_analysis.percentages("exact_max", "all")
     
     def _analyze_prime_composite(self, winning_numbers: List[str]) -> Dict:
         """소수/합성수 패턴 분석"""
@@ -888,8 +877,8 @@ class AdaptiveProbabilityFilter:
             max_seq_len = 0
             
             # 모든 가능한 시작점과 공차 검사
-            for i in range(len(numbers) - 2):
-                for j in range(i + 1, len(numbers) - 1):
+            for i in range(len(numbers) - 1):
+                for j in range(i + 1, len(numbers)):
                     diff = numbers[j] - numbers[i]
                     seq_len = 2
                     
@@ -1084,6 +1073,22 @@ class AdaptiveProbabilityFilter:
             logging.error(f"필터 기준값 로드 실패: {e}")
             return None
 
+    def get_history_for_analysis(self, through_round=None):
+        """Read numbers with genuine round IDs and apply an inclusive cutoff."""
+        loader = getattr(self.db_manager, 'get_all_numbers', None)
+        if callable(loader):
+            rows = loader()
+            if through_round is not None:
+                rows = [row for row in rows if row[0] <= through_round]
+            rows = sorted(rows, key=lambda row: row[0])
+            return [row[1] for row in rows], [row[0] for row in rows]
+        if through_round is not None:
+            before = getattr(self.db_manager, 'get_winning_numbers_before', None)
+            if not callable(before):
+                raise ValueError("A dated history reader is required to enforce the analysis cutoff")
+            return before(through_round + 1), None
+        return self.db_manager.get_all_winning_numbers(), None
+
     def apply_filters(self, latest_round: int, mode: str = 'full', force: bool = False):
         """
         필터링 적용 (FilterManager와의 호환성)
@@ -1099,10 +1104,10 @@ class AdaptiveProbabilityFilter:
             # 과거 당첨번호 분석
             # [v5 FIX #2] [:200] 제거: ORDER BY round ASC라 '가장 오래된 200회'(약 20년전)를
             # 분석하던 버그. 핵심 전략(전체 1214회 역사 패턴)상 전체 당첨번호로 분석해야 정확/안정적.
-            winning_numbers = self.db_manager.get_all_winning_numbers()
+            winning_numbers, round_ids = self.get_history_for_analysis(latest_round)
             
             # 패턴 분석
-            self.analyze_patterns(winning_numbers)
+            self.analyze_patterns(winning_numbers, round_ids=round_ids)
             
             # 동적 기준 생성
             criteria = self.generate_dynamic_criteria()

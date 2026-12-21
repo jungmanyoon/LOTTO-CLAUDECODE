@@ -28,6 +28,10 @@ sys.path.insert(0, str(project_root))
 def _make_predictions_db(path: str, rounds: dict) -> None:
     """회차별 (대조 장수, 3개 이상 적중 건수)로 prediction_results 를 채운다."""
     with sqlite3.connect(path) as conn:
+        conn.execute("""CREATE TABLE predictions (
+            id INTEGER PRIMARY KEY, round INTEGER, prediction_date TEXT,
+            set_number INTEGER, numbers TEXT, confidence REAL, source TEXT, characteristics TEXT
+        )""")
         conn.execute("""
             CREATE TABLE prediction_results (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -44,15 +48,24 @@ def _make_predictions_db(path: str, rounds: dict) -> None:
         """)
         for rnd, (checked, hits) in rounds.items():
             for i in range(checked):
+                prediction_id = conn.execute(
+                    """INSERT INTO predictions (round, prediction_date, set_number, numbers)
+                    VALUES (?, '2026-07-01T12:00:00+09:00', ?, '1,2,3,10,11,12')""", (rnd, i + 1)
+                ).lastrowid
                 conn.execute(
-                    "INSERT INTO prediction_results (round, actual_numbers, match_count) VALUES (?, ?, ?)",
-                    (rnd, '1,2,3,4,5,6', 3 if i < hits else 1),
+                    """INSERT INTO prediction_results (round, prediction_id, actual_numbers, match_count)
+                    VALUES (?, ?, ?, ?)""",
+                    (rnd, prediction_id, '1,2,3,4,5,6', 3 if i < hits else 1),
                 )
 
 
 def _make_lotto_db(path: str, stats: dict) -> None:
     """회차별 (총 판매액, 3개 이상 당첨 건수)로 lotto_statistics 를 채운다."""
     with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE lotto_numbers (round INTEGER PRIMARY KEY, draw_date TEXT)')
+        conn.executemany('INSERT INTO lotto_numbers VALUES (?, ?)', [
+            (1235, '2026-08-01'), (1236, '2026-08-08'),
+        ])
         conn.execute("""
             CREATE TABLE lotto_statistics (
                 round INTEGER PRIMARY KEY,
@@ -80,6 +93,20 @@ def dashboard(tmp_path):
     dash.predictions_db_path = str(tmp_path / "predictions.db")
     dash.lotto_db_path = str(tmp_path / "lotto_numbers.db")
     return dash
+
+
+def test_dashboard_cluster_interval_and_descriptive_comparison(dashboard, tmp_path, monkeypatch):
+    Path(dashboard.predictions_db_path).touch()
+    rows = [
+        {"round": rnd, "match_count": 3 if index < hits else 0}
+        for rnd, count, hits in [(1, 100, 5), (2, 500, 12), (3, 1000, 20)]
+        for index in range(count)
+    ]
+    monkeypatch.setattr(dashboard, "_get_eligible_results", lambda: {"eligible": rows, "excluded": []})
+    score = dashboard.get_honest_scorecard()["cumulative"]
+    assert (score["ci_high"] + score["ci_low"]) / 2 == pytest.approx(score["ratio3"], abs=0.011)
+    comparison = dashboard._verdict([{"our_per100": 4 + i % 2, "real_per100": 1} for i in range(100)])
+    assert comparison["status"] == "unknown" and comparison["need_rounds"] is None
 
 
 @pytest.mark.unit

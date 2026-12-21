@@ -3,9 +3,14 @@
 
 네트워크와 운영 DB를 쓰지 않는다. 동행복권 조회와 GitHub 호출은 가짜로 바꾼다.
 """
+import ast
 import sqlite3
 from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from src.automation import draw_clock
@@ -279,14 +284,15 @@ def test_dispatch_reports_http_failure():
 class _FakeDB:
     def __init__(self, last, rows=None):
         self.last = last
-        self.rows = rows or {}
+        self.rows = rows if rows is not None else {last: "9,18,24,38,43,44"}
+        self.dates = {}
         self.inserted = []
 
     def get_last_round(self):
         return self.last
 
     def get_numbers_by_round(self, r):
-        return (r, self.rows[r], "2026-09-26") if r in self.rows else None
+        return (r, self.rows[r], self.dates.get(r, "2026-09-26")) if r in self.rows else None
 
     def insert_lotto_numbers_with_bonus(self, r, numbers, bonus, date):
         self.inserted.append((r, numbers, bonus, date))
@@ -336,7 +342,112 @@ def test_apply_rejects_invalid_numbers(monkeypatch, apply_mod, numbers, bonus):
     assert fake.inserted == []
 
 
+@pytest.mark.parametrize("draw_date", ["2026-10-10", "2026-09-26", "2026-10-02", ""])
+def test_apply_rejects_a_draw_date_that_is_not_one_week_later(monkeypatch, apply_mod, draw_date):
+    fake = _FakeDB(1243)
+    assert _run_apply(monkeypatch, apply_mod, fake, ARGS_1244 + ["--draw-date", draw_date]) == 1
+    assert fake.inserted == []
+
+
+def test_apply_rejects_when_the_previous_draw_date_is_unreadable(monkeypatch, apply_mod):
+    fake = _FakeDB(1243)
+    fake.dates[1243] = None
+    assert _run_apply(monkeypatch, apply_mod, fake, ARGS_1244 + ["--draw-date", "2026-10-03"]) == 1
+    assert fake.inserted == []
+
+
 # ---------------------------------------------------------------- 결과 보고
+@pytest.mark.parametrize("status, after, raises", [
+    ({"status": "error", "message": "database is locked"}, [1244], True),
+    ({"status": "waiting"}, [1244], False),  # 보너스 미확정: 다음 실행에서 다시 대조한다
+    ({"status": "checked"}, [], False),
+])
+def test_weekly_report_raises_only_when_the_check_itself_failed(monkeypatch, tmp_path, status, after, raises):
+    from types import SimpleNamespace
+
+    from src.automation import weekly_report as report
+
+    pending = iter([[1243, 1244], after])
+    tracker = SimpleNamespace(db_path=tmp_path / "p.db", get_unchecked_rounds=lambda: next(pending))
+    monkeypatch.setattr("src.core.prediction_tracker.PredictionTracker", lambda: tracker)
+    monkeypatch.setattr("src.core.result_checker.ResultChecker",
+                        lambda *a: SimpleNamespace(check_new_results=lambda: status))
+    summarized = []
+    monkeypatch.setattr(report, "round_summary", lambda p, d, r: summarized.append(r) or {"tickets": 0})
+    db = SimpleNamespace(get_last_round=lambda: 1244, lotto_db=SimpleNamespace(db_path="unused.db"))
+    if raises:
+        with pytest.raises(report.ResultCheckError, match="1244.*locked"):
+            report.run_weekly_report(db, check_pool=False)
+    else:
+        assert report.run_weekly_report(db, check_pool=False)["status"] == "reported"
+    assert summarized == ([1243] if after else [1243, 1244])  # 끝난 회차는 오류가 있어도 보고한다
+
+
+def _tracker_db(tmp_path, characteristics="{}"):
+    from src.core.prediction_tracker import PredictionTracker
+
+    tracker = PredictionTracker(str(tmp_path / "p.db"))
+    with sqlite3.connect(tracker.db_path) as conn:
+        conn.execute("INSERT INTO predictions (round, set_number, numbers, confidence, source, characteristics) "
+                     "VALUES (1244, 1, '1,2,3,4,5,6', 0.5, 't', ?)", (characteristics,))
+    return tracker
+
+
+@pytest.mark.parametrize("stage", ["tracker", "last_round", "unchecked", "checker", "recheck"])
+def test_any_failure_while_checking_is_a_check_error(monkeypatch, tmp_path, stage):
+    """대조 단계의 어느 지점에서 잠기더라도 성공으로 보이지 않는다."""
+    from src.automation import weekly_report as report
+
+    locked = sqlite3.OperationalError("database is locked")
+    unchecked = {"unchecked": Mock(side_effect=locked), "recheck": Mock(side_effect=[[1244], locked])}
+    tracker = SimpleNamespace(db_path=tmp_path / "p.db",
+                              get_unchecked_rounds=unchecked.get(stage, Mock(return_value=[1244])))
+    monkeypatch.setattr("src.core.prediction_tracker.PredictionTracker",
+                        Mock(side_effect=locked if stage == "tracker" else None, return_value=tracker))
+    monkeypatch.setattr("src.core.result_checker.ResultChecker",
+                        Mock(side_effect=locked if stage == "checker" else None))
+    db = SimpleNamespace(get_last_round=Mock(side_effect=locked if stage == "last_round" else None, return_value=1244),
+                         lotto_db=SimpleNamespace(db_path="unused.db"))
+    with pytest.raises(report.ResultCheckError, match="locked"):
+        report.run_weekly_report(db, check_pool=False)
+
+
+@pytest.mark.parametrize("broken", ["table", "json"])
+def test_weekly_report_does_not_hide_unreadable_predictions(monkeypatch, tmp_path, broken):
+    """예측을 읽지 못한 것을 '대조할 것 없음'으로 넘기지 않는다."""
+    from src.automation import weekly_report as report
+
+    tracker = _tracker_db(tmp_path, "{깨진 값" if broken == "json" else "{}")
+    if broken == "table":
+        with sqlite3.connect(tracker.db_path) as conn:
+            conn.execute("DROP TABLE weekly_performance")
+    monkeypatch.setattr("src.core.prediction_tracker.PredictionTracker", lambda: tracker)
+    db = SimpleNamespace(get_last_round=lambda: 1244, lotto_db=SimpleNamespace(db_path="unused.db"))
+    with pytest.raises(report.ResultCheckError):
+        report.run_weekly_report(db, check_pool=False)
+
+
+@pytest.mark.parametrize("broken", ["round_summary", "inclusion_summary", "_log_report"])
+@pytest.mark.parametrize("check_failed", [True, False])
+def test_report_failure_never_masks_a_check_error(monkeypatch, tmp_path, broken, check_failed):
+    from src.automation import weekly_report as report
+
+    pending = iter([[1243, 1244], [1244]])
+    tracker = SimpleNamespace(db_path=tmp_path / "p.db", get_unchecked_rounds=lambda: next(pending))
+    monkeypatch.setattr("src.core.prediction_tracker.PredictionTracker", lambda: tracker)
+    monkeypatch.setattr("src.core.result_checker.ResultChecker", lambda *a: SimpleNamespace(
+        check_new_results=lambda: {"status": "error", "message": "locked"} if check_failed else {"status": "checked"}))
+    monkeypatch.setattr(report, "round_summary", lambda *a: {"tickets": 5})
+    monkeypatch.setattr(report, "load_inclusion", lambda path: {})
+    monkeypatch.setattr(report, "inclusion_summary", lambda records: {})
+    monkeypatch.setattr(report, "_log_report", lambda *a: None)
+    monkeypatch.setattr(report, broken, Mock(side_effect=TypeError("보고 실패")))
+    db = SimpleNamespace(get_last_round=lambda: 1244, lotto_db=SimpleNamespace(db_path="unused.db"))
+    with pytest.raises(report.ResultCheckError if check_failed else TypeError,
+                       match="locked" if check_failed else "보고 실패"):
+        report.run_weekly_report(db, check_pool=False)
+
+
 def test_inclusion_roundtrip_and_summary(tmp_path):
     path = str(tmp_path / "pool_inclusion.json")
     data = load_inclusion(path)
@@ -365,14 +476,13 @@ def test_round_summary_counts_ranks(tmp_path):
 def test_bulk_predict_skips_after_sales_close(monkeypatch, capsys):
     from src.scripts import bulk_predict_once
 
-    monkeypatch.setattr("src.core.db_manager.DatabaseManager", lambda: _FakeDB(1243))
-    close = datetime(2026, 10, 3, 20, 0, tzinfo=KST)
-    monkeypatch.setattr("src.automation.draw_clock.sales_closed_for", lambda r, *a, **k: (True, close))
+    # 1243회(2026-09-26)가 마지막이면 1244회 판매는 2026-10-03 20:00에 끝났다.
+    monkeypatch.setattr("src.core.db_manager.DatabaseManager", lambda: _FakeDB(1243, {1243: "9,18,24,38,43,44"}))
 
     def must_not_build(*args, **kwargs):
         raise AssertionError("판매 마감 뒤에는 풀을 만들지 않아야 합니다")
 
-    monkeypatch.setattr("src.core.extremeness_pool_predictor.ExtremenessPoolPredictor.build_pool", must_not_build)
+    monkeypatch.setattr("src.core.pool_prediction_factory.get_pool_predictor", must_not_build)
     bulk_predict_once.main()
     assert "판매 마감" in capsys.readouterr().out
 
@@ -390,14 +500,148 @@ def test_draw_watch_status_api_reports_next_draw(monkeypatch):
 def test_generate_predictions_refuses_after_sales_close(monkeypatch):
     from src.scripts import enhanced_dashboard_v2 as dash
 
-    close = datetime(2026, 10, 3, 20, 0, tzinfo=KST)
-    monkeypatch.setattr("src.automation.draw_clock.sales_closed_for", lambda r, *a, **k: (True, close))
-    client = dash.app.test_client()
-    dash.app.config["WTF_CSRF_ENABLED"] = False
-    resp = client.post("/api/generate-predictions", json={})
+    def must_not_build(*args, **kwargs):
+        raise AssertionError("판매 마감 뒤에는 풀을 만들지 않아야 합니다")
+
+    monkeypatch.setattr("src.core.db_manager.DatabaseManager", lambda: _FakeDB(1243, {1243: "9,18,24,38,43,44"}))
+    monkeypatch.setattr("src.core.pool_prediction_factory.get_pool_predictor", must_not_build)
+    monkeypatch.setitem(dash.app.config, "WTF_CSRF_ENABLED", False)
+    resp = dash.app.test_client().post("/api/generate-predictions", json={})
     assert resp.status_code in (409, 401, 403)
     if resp.status_code == 409:
         assert "마감" in resp.get_json()["error"]
+
+
+# ---------------------------------------------------------------- 넘겨받은 당첨번호로 이어서 진행
+BEFORE_CLOSE = datetime(2026, 10, 3, 19, 59, tzinfo=KST)
+AFTER_CLOSE = datetime(2026, 10, 3, 20, 0, tzinfo=KST)
+
+
+@pytest.mark.parametrize("last, dispatched, now, expected", [
+    (1243, "1243", BEFORE_CLOSE, True),
+    (1243, "1243", AFTER_CLOSE, False),   # 다음 회차 판매도 끝났으면 낡은 이력이다
+    (1242, "1243", BEFORE_CLOSE, False),  # 선반영이 안 됐다
+    (1243, "", BEFORE_CLOSE, False),      # 예약 실행
+    (1243, None, BEFORE_CLOSE, False),
+])
+def test_dispatched_round_is_current(last, dispatched, now, expected):
+    from src.core.prediction_guard import dispatched_round_is_current
+
+    db = _FakeDB(last, {last: "9,18,24,38,43,44"})
+    assert dispatched_round_is_current(db, dispatched, now=now) is expected
+
+
+def test_dispatched_round_with_missing_history_is_rejected():
+    from src.core.prediction_guard import dispatched_round_is_current
+
+    db = _FakeDB(1243, {1243: "9,18,24,38,43,44"})
+    db.has_complete_draw_history = lambda cutoff: False
+    assert dispatched_round_is_current(db, "1243", now=BEFORE_CLOSE) is False
+
+
+@pytest.mark.parametrize("fetch_only, current, continues", [
+    (False, True, True), (False, False, False), (True, True, False),
+])
+def test_main_continues_only_with_a_verified_dispatched_round(monkeypatch, fetch_only, current, continues):
+    """main.py의 수집 구간만 떼어 실행한다. 수집 실패는 넘겨받은 최신 회차가 있을 때만 넘어간다."""
+    from src.data_collector import DrawSyncError
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8-sig"))
+    block = next(n for n in ast.walk(tree) if isinstance(n, ast.Try)
+                 and ast.unparse(n.body[0]) == "collector.fetch_lotto_data_or_raise()")
+    monkeypatch.setattr("src.core.prediction_guard.dispatched_round_is_current", lambda db, value: current)
+    env = {
+        "collector": Mock(fetch_lotto_data_or_raise=Mock(side_effect=DrawSyncError("접속 실패"))),
+        "DrawSyncError": DrawSyncError, "args": SimpleNamespace(fetch_only=fetch_only),
+        "db_manager": object(), "os": SimpleNamespace(environ={}), "logging": Mock(),
+    }
+    code = compile(ast.Module(body=[block], type_ignores=[]), "main.py", "exec")
+    if continues:
+        exec(code, env)
+        env["logging"].warning.assert_called_once()
+    else:
+        with pytest.raises(DrawSyncError):
+            exec(code, env)
+
+
+@pytest.mark.parametrize("once", [True, False])
+def test_main_once_fails_when_results_could_not_be_checked(once):
+    """1회 실행(서버)은 대조 오류를 종료 코드로 드러내고, 상주 실행은 기록하고 이어 간다."""
+    from src.automation.weekly_report import ResultCheckError
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8-sig"))
+    block = next(n for n in ast.walk(tree) if isinstance(n, ast.Try)
+                 and ast.unparse(n.body[0]) == "run_weekly_report(db_manager)")
+    env = {
+        "run_weekly_report": Mock(side_effect=ResultCheckError("1256회 대조 오류")), "db_manager": object(),
+        "ResultCheckError": ResultCheckError, "args": SimpleNamespace(once=once), "logging": Mock(),
+    }
+    code = compile(ast.Module(body=[block], type_ignores=[]), "main.py", "exec")
+    if once:
+        with pytest.raises(ResultCheckError):
+            exec(code, env)
+    else:
+        exec(code, env)
+    env["logging"].error.assert_called_once()
+
+
+def test_names_used_by_the_collection_block_are_bound_first():
+    """main() 안에서 나중에 import 하는 이름은 함수 전체에서 지역 변수가 되어, 먼저 쓰면 터진다."""
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8-sig"))
+    main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    block = next(n for n in ast.walk(main) if isinstance(n, ast.Try)
+                 and ast.unparse(n.body[0]) == "collector.fetch_lotto_data_or_raise()")
+    first_bound = {}
+    for node in ast.walk(main):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [(a.asname or a.name).split(".")[0] for a in node.names]
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names = [node.id]
+        else:
+            continue
+        for name in names:
+            first_bound[name] = min(node.lineno, first_bound.get(name, node.lineno))
+    for node in ast.walk(block):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in first_bound:
+            assert first_bound[node.id] <= node.lineno, node.id
+
+
+def test_weekly_checkout_takes_main_after_waiting_for_bulk():
+    import yaml
+
+    text = (Path(__file__).resolve().parents[1] / ".github/workflows/weekly-predict.yml").read_text(encoding="utf-8")
+    steps = next(iter(yaml.safe_load(text)["jobs"].values()))["steps"]
+    names = [step["name"] for step in steps]
+    checkout = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/checkout"))
+    assert any("대기" in name for name in names[:checkout])
+    assert steps[checkout]["with"]["ref"] == "main"
+
+
+def test_weekly_workflow_passes_the_dispatched_round_to_main():
+    text = (Path(__file__).resolve().parents[1] / ".github/workflows/weekly-predict.yml").read_text("utf-8")
+    step = text[text.index("- name: 예측 사이클 1회 실행"):text.index("python main.py --once")]
+    assert "LOTTO_DISPATCHED_ROUND: ${{ github.event.inputs.round }}" in step
+
+
+@pytest.mark.parametrize("mode", ["historical_filters", "score"])
+def test_pool_inclusion_uses_the_production_pool(monkeypatch, mode):
+    from src.automation import weekly_report
+
+    seen = []
+    pool = np.array([[1, 2, 3, 4, 5, 6], [9, 18, 24, 38, 43, 44]], dtype=np.uint8)
+
+    class _Pool:
+        target_K, scoring_method, _pool_combos = 2, "hybrid", pool
+
+        def build_pool(self, train_until):
+            seen.append(train_until)
+            return len(pool)
+
+    monkeypatch.setenv("LOTTO_POOL_MODE", mode)
+    monkeypatch.setattr("src.core.pool_prediction_factory.get_pool_predictor", lambda db: _Pool())
+    entry = weekly_report.pool_inclusion(_FakeDB(1243, {1243: "9,18,24,38,43,44", 1242: "1,2,3,4,5,7"}), 1243)
+    assert entry["in_pool"] is True and entry["pool_mode"] == mode and seen == [1242]
+    assert weekly_report.pool_inclusion(_FakeDB(1243, {1242: "1,2,3,4,5,7"}), 1242)["in_pool"] is False
 
 
 def test_status_timestamps_are_kst():

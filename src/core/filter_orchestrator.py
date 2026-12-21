@@ -10,7 +10,6 @@ Author: Claude Code Refactoring
 Date: 2025-12-08
 """
 
-import gc
 import logging
 import os
 import sys
@@ -21,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple, Callable
 from tqdm import tqdm
 
 from .filter_interfaces import IFilterOrchestrator
+from ..utils.constants import LottoConstants
 
 
 class FilterOrchestrator(IFilterOrchestrator):
@@ -158,10 +158,9 @@ class FilterOrchestrator(IFilterOrchestrator):
             # 디버그 로그 간소화
             logging.info(f"필터링 시작: 회차 {latest_round}, 모드 {update_mode}")
 
-            # 전체 업데이트 모드나 강제 필터링인 경우 필터링 데이터 초기화
+            # 완료 전 기존 결과를 지우지 않는다. 새 결과는 저장 성공 시에만 교체한다.
             if update_mode == 'full' or force:
                 logging.info("전체 필터링 모드로 실행합니다.")
-                self._reset_filtered_data()
 
             # 증분식 필터링 + 중간 결과 저장 모드
             if update_mode == 'incremental_with_save':
@@ -230,66 +229,13 @@ class FilterOrchestrator(IFilterOrchestrator):
             return False
 
     def apply_filters_streaming(self, latest_round: int) -> bool:
-        """스트림 기반 필터 적용 (메모리 효율적)
+        """Compatibility entry point using complete input and verified final storage.
 
-        Args:
-            latest_round: 최신 회차
-
-        Returns:
-            성공 여부
+        The legacy filter interface still needs a complete list. Per-batch writes
+        to the old filter_db callback cannot certify a complete final snapshot.
         """
-        try:
-            logging.info(f"스트림 기반 필터링 시작 (회차 {latest_round})")
-
-            # 필터 파이프라인 생성
-            filter_pipeline = []
-            ordered_filters = self.get_optimized_filter_order()
-
-            for filter_name, filter_instance in ordered_filters:
-                filter_func = self._convert_filter_to_numpy(filter_name, filter_instance, latest_round)
-                if filter_func:
-                    filter_pipeline.append(filter_func)
-
-            # 결과 저장 콜백
-            def save_callback(passed_combinations):
-                try:
-                    with self.db_manager.filter_db._create_connection() as conn:
-                        cursor = conn.cursor()
-                        for combo in passed_combinations:
-                            combo_str = ','.join(map(str, combo))
-                            cursor.execute(
-                                "INSERT OR IGNORE INTO filtered_combinations (combination, round_num) VALUES (?, ?)",
-                                (combo_str, latest_round)
-                            )
-                        conn.commit()
-                except Exception as e:
-                    logging.error(f"결과 저장 중 오류: {e}")
-
-            # 스트림 처리 실행
-            if hasattr(self, 'stream_processor') and self.stream_processor:
-                stats = self.stream_processor.apply_filters_streaming(
-                    filters=filter_pipeline,
-                    save_callback=save_callback
-                )
-
-                total_processed = stats.get('total_processed', 0)
-                if total_processed > 0:
-                    exclusion_rate = stats['total_excluded'] / total_processed * 100
-                else:
-                    exclusion_rate = 0.0
-                logging.info(
-                    f"스트림 필터링 완료: {stats.get('total_passed', 0):,}개 통과 "
-                    f"(제외율: {exclusion_rate:.2f}%)"
-                )
-            else:
-                logging.warning("[FilterOrchestrator] stream_processor가 없습니다. 일반 필터링으로 전환합니다.")
-                return self.apply_filters(latest_round, update_mode='full', force=True)
-
-            return True
-
-        except Exception as e:
-            logging.error(f"스트림 필터링 중 오류: {e}")
-            return False
+        logging.info("스트림 요청: 원본 배치 로드와 메모리 제한을 적용하는 공통 필터 경로로 실행합니다.")
+        return self.apply_filters(latest_round, update_mode='full', force=True)
 
     def _check_need_filtering(
         self,
@@ -316,12 +262,17 @@ class FilterOrchestrator(IFilterOrchestrator):
             logging.info("이전에 필터링된 회차 정보가 없어 필터링을 실행합니다.")
             return True
 
-        return (
+        need_filtering = (
             update_mode == 'full' or
             force_filter or
             last_filtered_round < latest_round or
-            current_filter_version > db_filter_version
+            current_filter_version != db_filter_version
         )
+        if not need_filtering:
+            # The legacy metadata contains a fixed code version, not a criteria/history
+            # fingerprint. It cannot prove that a same-round threshold is unchanged.
+            logging.info("기존 결과에 필터 기준 지문이 없어 전체 원본으로 다시 검증합니다.")
+        return True
 
     def _check_previous_filtering_results(self, round_num: int) -> bool:
         """이전 필터링 결과가 있는지 확인
@@ -334,7 +285,7 @@ class FilterOrchestrator(IFilterOrchestrator):
             if hasattr(self.db_manager, 'combinations_db') and self.db_manager.combinations_db is not None:
                 count = self.db_manager.combinations_db.get_filtered_combinations_count(round_num)
                 if count > 0:
-                    logging.debug(f"[캐시 확인] 회차 {round_num}의 필터링 결과 {count:,}개 존재 → 재필터링 불필요")
+                    logging.debug(f"[스냅샷 확인] 회차 {round_num}의 필터링 결과 {count:,}개 존재")
                     return True
             return False
         except Exception as e:
@@ -365,101 +316,68 @@ class FilterOrchestrator(IFilterOrchestrator):
             return False
 
     def _load_combinations(self, latest_round: int, update_mode: str, force: bool) -> List[str]:
-        """조합 로드"""
-        try:
-            if update_mode == 'full' or force:
-                total_count = self.db_manager.combinations_db.count_all_combinations()
-                if total_count == 0:
-                    logging.error("데이터베이스에 조합이 없습니다.")
-                    return []
-
-                logging.debug(f"전체 조합 수: {total_count:,}개")
-                process_limit = total_count
-                logging.info(f"전체 {process_limit:,}개 조합을 처리합니다.")
-
-                return self._load_combinations_batch(process_limit)
-
-            else:
-                # 스트림 방식으로 조합 처리
-                return self._load_combinations_stream()
-
-        except Exception as e:
-            logging.error(f"조합 로드 중 오류: {e}")
-            return []
+        """Load the full universe for every mode so relaxed filters can restore tickets."""
+        logging.info(
+            "필터 입력: 전체 원본 %s개 조합 (회차 %s, 요청 모드 %s)",
+            f"{LottoConstants.TOTAL_COMBINATIONS:,}", latest_round, update_mode,
+        )
+        return self._load_combinations_batch(LottoConstants.TOTAL_COMBINATIONS)
 
     def _load_combinations_batch(self, process_limit: int) -> List[str]:
-        """배치로 조합 로드"""
-        combinations = []
-        batch_size = min(100000, process_limit)
-        offset = 0
+        """A process limit cannot silently redefine the production candidate universe."""
+        if process_limit != LottoConstants.TOTAL_COMBINATIONS:
+            raise ValueError("Filtering requires the complete 6/45 universe")
+        return self._load_combinations_stream()
 
-        try:
-            with self.db_manager.combinations_db._create_connection() as conn:
-                cursor = conn.cursor()
-                mode = self.db_manager.combinations_db._get_storage_mode()
+    def _check_load_resources(self) -> None:
+        if self.stop_requested:
+            raise RuntimeError("Combination loading cancelled; partial input will not be saved")
+        if self.filter_cache.check_memory_pressure():
+            raise MemoryError("Combination memory limit exceeded; partial input will not be saved")
 
-                while offset < process_limit and len(combinations) < process_limit:
-                    current_batch_size = min(batch_size, process_limit - offset)
-
-                    if mode == 'optimized':
-                        query = f"SELECT combination_blob FROM base_combinations_optimized LIMIT {current_batch_size} OFFSET {offset}"
-                    else:
-                        query = f"SELECT combination FROM base_combinations LIMIT {current_batch_size} OFFSET {offset}"
-
-                    cursor.execute(query)
-                    result = cursor.fetchall()
-
-                    if not result:
-                        break
-
-                    for row in result:
-                        try:
-                            if mode == 'optimized':
-                                from ..utils.validators import LottoValidator
-                                bitmap = LottoValidator.bytes_to_bitmap(row[0])
-                                numbers = LottoValidator.decode_combination(bitmap)
-                                combinations.append(LottoValidator.combination_to_str(numbers))
-                            else:
-                                combinations.append(row[0])
-                        except Exception as e:
-                            logging.error(f"조합 변환 중 오류 발생: {e}")
-
-                    offset += current_batch_size
-
-                    if offset % 1000000 == 0:
-                        logging.debug(f"진행 상황: {offset:,}/{process_limit:,}개 로드 완료")
-
-                logging.debug(f"로드 완료: 총 {len(combinations):,}개 조합")
-
-        except Exception as e:
-            logging.error(f"배치 조합 로드 중 오류: {e}")
-
-        return combinations
+    @staticmethod
+    def _prepare_filter_run(filter_instance) -> None:
+        """Old round-only filter caches cannot survive a criteria change."""
+        clear_cache = getattr(filter_instance, "clear_cache", None)
+        if callable(clear_cache):
+            clear_cache()
+        if hasattr(filter_instance, "_apply_failed"):
+            filter_instance._apply_failed = False
 
     def _load_combinations_stream(self) -> List[str]:
-        """스트림 방식으로 조합 로드"""
+        """Load bounded batches; fail instead of returning an incomplete list.
+
+        Legacy filters require a list. The configured process memory limit is
+        checked before/after each batch, and a limit failure aborts the run.
+        """
         combinations = []
-        combinations_generator = self.db_manager.combinations_db.get_filtered_combinations_generator(batch_size=50000)
+        combinations_generator = self.db_manager.combinations_db.get_unfiltered_combinations_generator(batch_size=50000)
         batch_count = 0
-
-        for batch in combinations_generator:
-            combinations.extend(batch)
-            batch_count += 1
-
-            # 메모리 사용량 체크
-            if self.filter_cache.check_memory_pressure():
-                logging.warning(f"메모리 제한 도달, 처리 중단")
-                break
-
-            # 주기적 가비지 컬렉션
-            if batch_count % 5 == 0:
-                gc.collect()
-
-            if batch_count % 10 == 0:
-                memory_mb = self.filter_cache.get_memory_usage()
-                logging.info(f"배치 처리 진행: {len(combinations):,}개 로드됨 (메모리: {memory_mb:.1f}MB)")
-
-        logging.info(f"스트림 방식 조합 로드 완료: {len(combinations):,}개")
+        try:
+            self._check_load_resources()
+            for batch in combinations_generator:
+                self._check_load_resources()
+                combinations.extend(batch)
+                self._check_load_resources()
+                batch_count += 1
+                if len(combinations) > LottoConstants.TOTAL_COMBINATIONS:
+                    raise RuntimeError("Combination input exceeds the 6/45 universe")
+                if batch_count % 10 == 0:
+                    memory_mb = self.filter_cache.get_memory_usage()
+                    logging.info(f"원본 조합 로드: {len(combinations):,}개 (메모리: {memory_mb:.1f}MB)")
+            if len(combinations) != LottoConstants.TOTAL_COMBINATIONS:
+                raise RuntimeError(
+                    f"Incomplete combination input: expected {LottoConstants.TOTAL_COMBINATIONS}, "
+                    f"read {len(combinations)}"
+                )
+        except Exception:
+            combinations.clear()
+            raise
+        finally:
+            close = getattr(combinations_generator, "close", None)
+            if close:
+                close()
+        logging.info(f"원본 조합 로드 완료: {len(combinations):,}개")
         return combinations
 
     def _apply_all_filters(
@@ -477,6 +395,8 @@ class FilterOrchestrator(IFilterOrchestrator):
         _tqdm_disable = _threading.current_thread() is not _threading.main_thread()
         with tqdm(total=len(ordered_filters), desc="필터 적용 중", unit="필터", file=sys.stdout, disable=_tqdm_disable) as pbar:
             for filter_name, filter_instance in ordered_filters:
+                self._check_load_resources()
+                self._prepare_filter_run(filter_instance)
                 # 종료 요청 시 즉시 중단 (긴 필터링이 강제 완주되는 것을 방지)
                 if self.stop_requested:
                     logging.info("[FilterOrchestrator] 종료 요청 수신 - 필터링 중단")
@@ -490,9 +410,11 @@ class FilterOrchestrator(IFilterOrchestrator):
                 )
 
                 # 필터 적용 실패 체크
-                if filtered_combinations is None:
+                if filtered_combinations is None or getattr(filter_instance, "_apply_failed", False) is True:
                     logging.error(f"{filter_name} 필터 적용 실패, 필터링 중단")
                     return None
+
+                self._check_load_resources()
 
                 # 현재 메모리 사용량 체크
                 current_memory = self.filter_cache.get_memory_usage()
@@ -535,6 +457,7 @@ class FilterOrchestrator(IFilterOrchestrator):
                         f"[DB 저장] 경고: 저장된 수({saved_count:,})가 "
                         f"입력된 수({len(filtered_combinations):,})와 다릅니다!"
                     )
+                    return False
                 else:
                     logging.info(f"[O] DB 저장 검증 성공")
                 return True
@@ -569,7 +492,7 @@ class FilterOrchestrator(IFilterOrchestrator):
         logging.info(f"- 최종 조합: {final_count:,}개 ({final_count/initial_count:.2%})")
         logging.info(f"- 제외된 조합: {initial_count - final_count:,}개")
         logging.info(f"- 처리 시간: {elapsed_time:.2f}초")
-        logging.info(f"- 처리 속도: {initial_count / elapsed_time:,.0f} 조합/초")
+        logging.info(f"- 처리 속도: {initial_count / max(elapsed_time, 1e-3):,.0f} 조합/초")
         logging.info(f"- 메모리 사용량: {memory_usage:.2f} MB")
         logging.info(f"- 현재 메모리: {end_memory:.2f} MB")
         logging.info("=" * 60 + "\n")
@@ -579,15 +502,12 @@ class FilterOrchestrator(IFilterOrchestrator):
         try:
             cache_key = f"incremental_{round_num}"
 
-            # Thread-Safe 캐시 확인
-            cached = self.filter_cache.get_cached_result(cache_key)
-            if cached:
-                last_filter_index, remaining_combinations = cached
-                logging.info(f"이전 결과에서 계속: {len(remaining_combinations):,}개 조합")
-            else:
-                last_filter_index = 0
-                remaining_combinations = self.db_manager.combinations_db.get_all_combinations()
-                logging.info(f"증분식 필터링 시작: {len(remaining_combinations):,}개 조합")
+            # Round-only checkpoints cannot establish unchanged criteria. A relaxed
+            # threshold must start from the original universe, including old exclusions.
+            self.filter_cache.clear_cache(cache_key)
+            last_filter_index = 0
+            remaining_combinations = self._load_combinations(round_num, "incremental_with_save", False)
+            logging.info(f"증분식 필터링 시작: {len(remaining_combinations):,}개 원본 조합")
 
             # 최적화된 필터 순서 가져오기
             sorted_filters = self.get_optimized_filter_order()
@@ -603,6 +523,8 @@ class FilterOrchestrator(IFilterOrchestrator):
                 disable=_tqdm_disable
             ) as pbar:
                 for i, (filter_name, filter_instance) in enumerate(sorted_filters[last_filter_index:], last_filter_index):
+                    self._check_load_resources()
+                    self._prepare_filter_run(filter_instance)
                     # 필터 적용
                     filtered_combinations = self.filter_core.apply_single_filter(
                         filter_name=filter_name,
@@ -617,9 +539,11 @@ class FilterOrchestrator(IFilterOrchestrator):
                     )
                     pbar.update(1)
 
-                    if filtered_combinations is None:
+                    if filtered_combinations is None or getattr(filter_instance, "_apply_failed", False) is True:
                         logging.error(f"{filter_name} 필터 적용 실패")
                         return False
+
+                    self._check_load_resources()
 
                     # 중간 결과 저장
                     excluded = set(remaining_combinations) - set(filtered_combinations)
@@ -632,8 +556,8 @@ class FilterOrchestrator(IFilterOrchestrator):
                         logging.warning("모든 조합이 필터링되었습니다.")
                         return False
 
-                    # 캐시 업데이트
-                    self.filter_cache.set_cached_result(cache_key, i + 1, remaining_combinations)
+            if not self._save_final_results(round_num, remaining_combinations):
+                return False
 
             # 필터 버전 업데이트
             if self.meta_manager:

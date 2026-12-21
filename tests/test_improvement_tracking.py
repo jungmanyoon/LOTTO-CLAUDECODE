@@ -3,6 +3,9 @@ import os
 import logging
 import json
 import shutil
+from datetime import datetime
+from pathlib import Path
+import yaml
 from unittest.mock import MagicMock
 
 # Add src to path
@@ -13,17 +16,24 @@ from src.optimization.improved_auto_improvement_manager import ImprovedAutoImpro
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-def test_improvement_tracking():
+def test_improvement_tracking(tmp_path, monkeypatch):
     print("Testing Improvement Tracking...")
-    
-    # Clean up previous state
-    state_file = "data/improved_auto_improvement_state.json"
-    if os.path.exists(state_file):
-        os.remove(state_file)
-        print("Removed existing state file.")
+    from src.core.continuous_improvement_engine import PerformanceMetrics, PerformanceTracker
 
-    # Mock DB Manager
-    mock_db = MagicMock()
+    # A performance drop invokes a real rollback, including a YAML backup.
+    # Give that path its own settings, history, state and best performance row.
+    (tmp_path / "data").mkdir()
+    (tmp_path / "configs").mkdir()
+    config = tmp_path / "configs/adaptive_filter_config.yaml"
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "configs" / config.name, config)
+    original = yaml.safe_load(config.read_text(encoding="utf8"))
+    monkeypatch.chdir(tmp_path)
+    tracker = PerformanceTracker(db_path="data/optimization.db")
+    tracker.save_performance_result(PerformanceMetrics(
+        avg_matches=1.2, best_match=4, accuracy_3plus=15.0, ml_inclusion_rate=0.12,
+        combination_count=300000, threshold=1.23, ml_bypass_filters=8, ml_weight=0.4,
+        filter_pass_rate=82.35, timestamp=datetime(2026, 1, 1),
+    ), round_number=1186)
     
     # Initialize Manager
     manager = ImprovedAutoImprovementManager()
@@ -57,7 +67,12 @@ def test_improvement_tracking():
             }
         }
     }
-    manager.track_backtest_improved(results_lower)
+    info = manager.track_backtest_improved(results_lower)
+    assert info["rollback_executed"] is True
+    assert yaml.safe_load(config.read_text(encoding="utf8"))["global_probability_threshold"] == 1.23
+    backups = list(config.parent.glob("adaptive_filter_config_backup_*.yaml"))
+    assert len(backups) == 1
+    assert yaml.safe_load(backups[0].read_text(encoding="utf8")) == original
     
     # Verify state
     state = manager._load_state()
@@ -127,4 +142,8 @@ def test_legacy_manager_rollback_symmetry(tmp_path):
 
 
 if __name__ == "__main__":
-    test_improvement_tracking()
+    from tempfile import TemporaryDirectory
+    from pytest import MonkeyPatch
+
+    with TemporaryDirectory(prefix="improvement-test-") as scratch, MonkeyPatch.context() as changes:
+        test_improvement_tracking(Path(scratch), changes)

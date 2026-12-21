@@ -2010,7 +2010,8 @@ def parse_args():
     parser.add_argument('--skip-backtest', action='store_true', help='백테스팅 단계 건너뛰기')
     
     # ML/AI 관련 옵션
-    parser.add_argument('--skip-ml', action='store_true', help='ML/AI 분석 건너뛰기')
+    parser.add_argument('--skip-ml', action='store_true',
+                        help='ML/AI 분석 건너뛰기 (자동 임계값·calibrated 선택 정책과 함께 사용 불가)')
     parser.add_argument('--ml-only', action='store_true', help='ML/AI 분석만 수행')
     parser.add_argument('--lstm', action='store_true', default=True, help='LSTM 시계열 예측 사용')
     parser.add_argument('--no-lstm', dest='lstm', action='store_false', help='LSTM 사용 안함')
@@ -2237,6 +2238,26 @@ def run_24h_automation(db_manager, config_manager, args, auto_repair_system=None
     test_mode = args.automation_test if hasattr(args, 'automation_test') else False
     controller.start(db_manager, config_manager, test_mode)
 
+def _uses_causal_pool(args):
+    """Read the prediction route before any fitting; reject contradictory skip flags."""
+    if args.fetch_only or os.environ.get('LOTTO_USE_EXTREMENESS_POOL', '1') == '0':
+        return False
+    from src.core.pool_prediction_factory import get_pool_mode
+    if get_pool_mode() != 'historical_filters':
+        return False
+    from src.core.historical_filter_policy import HistoricalFilterPolicy
+    settings = HistoricalFilterPolicy(None)._config()
+    calibrated = settings.get('candidate-selection', 'legacy') == 'calibrated'
+    if args.skip_ml and (calibrated or settings.get('automatic-thresholds', False)):
+        raise ValueError(
+            "--skip-ml은 자동 임계값/ML·베이지안 선택 정책과 함께 사용할 수 없습니다. "
+            "현재 정책으로 예측하려면 --skip-ml을 제거하세요. 학습을 모두 건너뛰려면 "
+            "configs/historical_filter_policy.yaml의 automatic-thresholds를 false, "
+            "candidate-selection을 legacy로 설정해야 하며 이는 별도의 예측 방식입니다."
+        )
+    return calibrated
+
+
 def main():
     # 스마트 학습 시스템 전역 변수 (종료 시 정리를 위해)
     global unified_optimizer_global, continuous_improvement_global, optimization_stop_flag, auto_scheduler_global
@@ -2321,6 +2342,7 @@ def main():
     
     # 명령줄 인수 파싱
     args = parse_args()
+    _causal_pool_mode = _uses_causal_pool(args)
 
     # ========================================
     # 최적화 체크포인트 시스템 처리 (DEPRECATED - 코드 제거됨)
@@ -2381,8 +2403,8 @@ def main():
         # 존중한다. 기존엔 무조건 skip_ml=False/모든모델=True로 덮어써 --skip-ml이 무력화됐음
         # (predict-only인데도 ensemble이 7.9M 학습 생성 → 병목). 명시 비활성 시 강제 활성 금지.
         if not args.skip_ml and not args.predict_only:
-            args.skip_backtest = False  # 백테스팅도 자동 활성화
-            args.ml_only = False  # 전체 프로세스 실행 (ML만 하지 않음)
+            if args.ml_only:
+                args.skip_backtest = True
             # 모든 ML 모델 활성화
             args.lstm = True
             args.ensemble = True
@@ -2600,25 +2622,12 @@ def main():
 
                 if state_mgr.check_sync_needed(latest_round):
                     logging.warning("[시작 동기화] 동기화 필요 - 자동 업데이트 시작...")
-
-                    # 통합 필터 관리자로 자동 업데이트 실행
-                    logging.info("[시작 동기화] 설정 로드 중...")
-
-                    # ThresholdManager에서 threshold 가져오기 (BUG-002 수정)
-                    from src.core.threshold_manager import get_threshold_manager
-                    threshold_manager = get_threshold_manager()
-                    threshold = threshold_manager.get_threshold()
-
-                    from src.core.integrated_filter_manager import IntegratedFilterManager
-                    filter_mgr = IntegratedFilterManager(db_manager, threshold)
-
-                    # 자동 업데이트 실행
-                    filter_mgr.on_new_round_added(latest_round)
-
-                    # 시스템 상태 업데이트
-                    state_mgr.update_state(latest_round, components=['all', 'pattern', 'filter', 'ml'])
-
-                    logging.info("[시작 동기화] [O] 자동 업데이트 완료")
+                    if not state_mgr.observe_database_round(latest_round):
+                        raise RuntimeError("실제 DB 회차 상태 저장 실패")
+                    # Fetch-only must collect data without running prediction work.
+                    # Data collection can change the cutoff. Fit only against the
+                    # final snapshot, then publish component completion below.
+                    logging.info("[시작 동기화] 정책 갱신은 수집 후 최종 예측에서 수행합니다.")
                 else:
                     logging.info("[시작 동기화] [O] 시스템 동기화 상태 양호")
 
@@ -2642,8 +2651,11 @@ def main():
             # [Phase 3] 통합 최적화기 초기화
             # ========================================
             try:
-                unified_optimizer_global = UnifiedOptimizer(db_manager)
-                logging.info("[UnifiedOptimizer] 통합 최적화기 초기화 완료 (백그라운드 시작은 필터링 완료 후)")
+                if _causal_pool_mode:
+                    logging.info("[자동 최적화] 시간 순서로 임계값과 후보 선택 방식을 검증하는 공유 정책 사용")
+                else:
+                    unified_optimizer_global = UnifiedOptimizer(db_manager)
+                    logging.info("[UnifiedOptimizer] 통합 최적화기 초기화 완료 (백그라운드 시작은 필터링 완료 후)")
             except Exception as e:
                 logging.warning(f"[UnifiedOptimizer] 초기화 실패 (계속 진행): {e}")
                 unified_optimizer_global = None
@@ -2683,6 +2695,8 @@ def main():
                     logging.info(f"  - 시스템 상태: {status['status']}")
                     logging.info(f"  - 자동 최적화: 매일 21:00 (토요일은 20:30)")
                     logging.info(f"  - 개선 기준: 조금이라도 개선되면 즉시 적용")
+                elif _causal_pool_mode:
+                    logging.info("[자동 개선] 공유 이력 정책이 임계값·선택 모델을 갱신합니다. 구 가중치 최적화는 실행하지 않습니다.")
                 else:
                     logging.info("[CONTINUOUS IMPROVEMENT] 자동 스케줄러 비활성화 (UnifiedOptimizer 단일 진입점)")
                     # [2026-06-14 honesty] 활성 최적화는 극단성 풀 가중치(pool 모드)다. threshold/criteria는 레거시.
@@ -2697,7 +2711,7 @@ def main():
 
                 # 초기 백테스팅 실행 (옵션)
                 # NOTE: 활성 최적화는 PoolOptimizer(pool 모드, Optuna TPE). 구버전 Grid Search/CMA-ES threshold는 폐기.
-                if not args.skip_backtest:
+                if not args.skip_backtest and not _causal_pool_mode:
                     logging.info("[CONTINUOUS IMPROVEMENT] 백그라운드 최적화 준비됨 (실제 시작은 UnifiedOptimizer가 담당)")
                     logging.info("   - [O] Optuna TPE 기반 Bayesian 최적화 (pool 모드: 극단성 풀 가중치 탐색)")
                     logging.info("   - [O] 누적 학습: 최적화 시도를 10번씩 쌓아가며 점점 똑똑해짐 (0->10->20->30...회)")
@@ -2787,7 +2801,10 @@ def main():
         #  + target_K 정책이 담당한다. -> 인스턴스화하지 않아 하위 모든 'if auto_adjustment:' 블록을 스킵.
         auto_adjustment = None
         logging.info("\n[자동 조정] 비활성(레거시): 옛 확률필터 컷오프 전용 -> 최종 5세트(극단성 풀) 예측과 무관")
-        logging.info("  - 실제 활성 최적화: PoolOptimizer(극단성 풀 가중치) + target_K 정책")
+        if _causal_pool_mode:
+            logging.info("  - 현재 경로: 이력 정책의 자동 임계값 검증 -> 생존 후보 -> 과거 데이터 ML·베이지안 평가")
+        else:
+            logging.info("  - 실제 활성 최적화: PoolOptimizer(극단성 풀 가중치) + target_K 정책")
         
         # 데이터 수집 (선택적 건너뛰기)
         if not args.skip_fetch:
@@ -2796,7 +2813,20 @@ def main():
             # 이 통계가 없으면 화면 성적표에서 그 회차가 통째로 빠진다(비교 상대가 없어서).
             collector = DataCollector(db_manager=db_manager, meta_manager=meta_manager,
                                       lotto_numbers_db=db_manager.lotto_db)
-            collector.fetch_lotto_data()
+            # A network/write failure must fail --fetch-only subprocesses too;
+            # otherwise AutoScheduler reports a successful sync of stale data.
+            # main() 끝의 예외 처리에서도 같은 이름을 불러오므로 여기서 먼저 묶어 둔다(UnboundLocalError 방지).
+            from src.data_collector import DrawSyncError
+            try:
+                collector.fetch_lotto_data_or_raise()
+            except DrawSyncError as _fetch_error:
+                # GitHub 서버에서 동행복권 접속이 막힌 날에도, 추첨 감시가 검증해 넘긴 당첨번호가
+                # 이미 DB에 최신으로 들어 있으면 재분석을 이어간다. 그 밖의 수집 실패는 그대로 드러낸다.
+                from src.core.prediction_guard import dispatched_round_is_current
+                if args.fetch_only or not dispatched_round_is_current(
+                        db_manager, os.environ.get('LOTTO_DISPATCHED_ROUND')):
+                    raise
+                logging.warning(f"[데이터 수집] 직접 수집 실패, 추첨 감시가 넘긴 당첨번호로 계속합니다: {_fetch_error}")
 
             # [2026-08-08] 공식 통계 누락 자동 복구.
             # 당첨번호는 폴링 워크플로우가 먼저 넣는 경우가 많은데, 그때 통계가 빠지면
@@ -2822,14 +2852,9 @@ def main():
                 if _latest2 and _ssm.check_sync_needed(_latest2):
                     # [버그수정 2026-06-27] 새 회차 감지 -> 자동 갱신 시작은 정상 이벤트이므로 INFO (WARNING은 오판 유발)
                     logging.info(f"[수집후 동기화] 새 회차 감지 -> 상태/필터기준 갱신: {_latest2}회차")
-                    try:
-                        from src.core.integrated_filter_manager import IntegratedFilterManager as _IFM
-                        from src.core.threshold_manager import get_threshold_manager as _gtm
-                        _IFM(db_manager, _gtm().get_threshold()).on_new_round_added(_latest2)
-                    except Exception as _fe:
-                        logging.error(f"[수집후 동기화] 필터기준 갱신 실패: {_fe}")
-                    _ssm.update_state(_latest2, components=['all', 'pattern', 'filter', 'ml'])
-                    logging.info(f"[수집후 동기화] [O] 상태 갱신 완료: {_latest2}회차")
+                    if not _ssm.observe_database_round(_latest2):
+                        raise RuntimeError("수집한 DB 회차 저장 실패")
+                    logging.info(f"[수집후 동기화] 데이터 상태 {_latest2}회차 기록; 패턴/필터/ML 완료와 구분")
             except Exception as _se:
                 logging.error(f"[수집후 동기화] 실패: {_se}")
 
@@ -2840,9 +2865,14 @@ def main():
         # [2026-09-27] 이번 주 결과 보고를 재분석보다 먼저 한다(사용자 요청 순서: 결과 보고 -> 재분석).
         # 새 당첨번호가 들어왔으면 우리 발행분을 곧바로 대조해 저장하고(화면 성적표가 읽는 값),
         # 그 회차 1등 조합이 당시 추천 풀에 있었는지 기록한다. 이후 단계가 실패해도 성적은 남는다.
+        from src.automation.weekly_report import ResultCheckError, run_weekly_report
         try:
-            from src.automation.weekly_report import run_weekly_report
             run_weekly_report(db_manager)
+        except ResultCheckError as _wr:
+            logging.error(f"[이번 주 결과 보고] 대조 실패: {_wr}")
+            # 서버의 1회 실행은 종료 코드로만 성공을 판단한다. 대조가 안 됐는데 성공으로 커밋되지 않게 한다.
+            if args.once:
+                raise
         except Exception as _wr:
             logging.error(f"[이번 주 결과 보고] 실패: {type(_wr).__name__}: {_wr}")
 
@@ -2909,11 +2939,20 @@ def main():
         mc_predictions = []
         bayesian_predictions = []
         fractal_predictions = []
+
+        from src.core.pool_prediction_factory import get_pool_mode
+        _historical_mode = (get_pool_mode() == 'historical_filters'
+                            and os.environ.get('LOTTO_USE_EXTREMENESS_POOL', '1') != '0')
+        _skip_legacy_filters = args.predict_only or _historical_mode
+        filter_manager = None
+        enhanced_filter_manager = None
+        filtered_combinations = []
+        filtered_count = 0
         
         # --predict-only 옵션 처리
-        if args.predict_only:
-            logging.info("\n[자동화] 예측만 수행 (--predict-only)")
-            logging.info("필터링을 건너뛰고 ML 예측으로 바로 이동...")
+        if _skip_legacy_filters:
+            logging.info("\n[필터 경로] %s", "역사패턴 정책" if _historical_mode else "예측 전용")
+            logging.info("레거시 조합 적재 생략; 최종 예측 단계에서 선택한 정책으로 전체 후보를 계산합니다.")
             # ML 예측 섹션으로 이동하기 위해 필터링 건너뛰기
             filtered_combinations = []
             filter_manager = None
@@ -2929,7 +2968,7 @@ def main():
         use_weighted_system = True
 
         # 동적 필터 매니저 초기화 (사용 가능한 경우)
-        if not args.predict_only:
+        if not _skip_legacy_filters:
             enhanced_filter_manager = None
             if args.dynamic_filter and DYNAMIC_FILTER_AVAILABLE:
                 try:
@@ -2941,7 +2980,7 @@ def main():
                     logging.error(f"  - 동적 필터 초기화 실패: {str(e)}")
         
         # 필터링 관련 코드는 --predict-only가 아닐 때만 실행
-        if not args.predict_only:
+        if not _skip_legacy_filters:
             # 기본 조합 확인 및 생성
             combination_manager = CombinationManager(db_manager)
             if not db_manager.combinations_db.check_base_combinations_exist():
@@ -2957,7 +2996,7 @@ def main():
             # (WeightedFilterSystem 도입 이유였던 "통과율 낮음"은 P0/P1 수정으로 이미 100% 확보)
             use_weighted_system = False  # 적응형 확률 필터 활성화 (핵심 전략 복원)
         
-        if use_weighted_system:
+        if use_weighted_system and not _skip_legacy_filters:
             # 가중치 기반 필터 시스템 사용 (문제있는 필터에 낮은 가중치)
             try:
                 from src.core.weighted_filter_system import WeightedFilterSystem
@@ -2983,7 +3022,7 @@ def main():
                 logging.warning(f"가중치 필터 시스템 로드 실패: {e}")
                 use_weighted_system = False
         
-        if not use_weighted_system:
+        if not use_weighted_system and not _skip_legacy_filters:
             # 적응형 필터 시스템 사용 (통합 확률 기반)
             try:
                 # ThresholdManager에서 threshold 가져오기 (BUG-002 수정)
@@ -3004,8 +3043,11 @@ def main():
                 
                 # 과거 당첨번호 분석 및 필터 업데이트
                 # [v5 FIX #2] 전체 역사 분석(기존 [:200]은 가장 오래된 200회 버그)
-                winning_numbers = db_manager.get_all_winning_numbers()
-                filter_manager.adaptive_filter.analyze_patterns(winning_numbers)
+                _pattern_rows = sorted(db_manager.get_all_numbers(), key=lambda row: int(row[0]))
+                winning_numbers = [row[1] for row in _pattern_rows]
+                filter_manager.adaptive_filter.analyze_patterns(
+                    winning_numbers, round_ids=[int(row[0]) for row in _pattern_rows]
+                )
                 
                 # 동적 기준 생성 및 개별 필터에 적용
                 criteria = filter_manager.adaptive_filter.generate_dynamic_criteria()
@@ -3048,13 +3090,13 @@ def main():
             logging.info(f"  - 메모리 제한: {filter_manager.memory_limit_mb:,}MB")
 
         # 병렬 처리 사용 시 ParallelFilterManager로 래핑
-        if args.parallel:
+        if args.parallel and not _skip_legacy_filters:
             logging.info("병렬 필터 처리 모드 활성화")
             from src.core.parallel_filter_manager import ParallelFilterManager
             parallel_filter_manager = ParallelFilterManager(filter_manager)
         
         # ML 예측기를 필터에 연결 (사용 가능한 경우)
-        if ML_AVAILABLE and 'ensemble_predictor' in locals():
+        if ML_AVAILABLE and 'ensemble_predictor' in locals() and filter_manager is not None:
             try:
                 ml_filter = filter_manager.filters.get('ml_prediction')
                 if ml_filter:
@@ -3064,7 +3106,7 @@ def main():
                 logging.warning(f"ML 필터 연결 실패: {str(e)}")
         
         # 필터 검증 실행 (신규)
-        if not args.skip_validation:
+        if not args.skip_validation and not _skip_legacy_filters:
             _v_start = max(1, latest_round - 100)
             _v_count = latest_round - _v_start + 1
             logging.info("\n" + "="*60)
@@ -3100,7 +3142,7 @@ def main():
             logging.info("\n[필터 검증] 건너뛰기")
         
         # 적응형 필터 최적화 실행 (신규)
-        if not args.skip_optimization:
+        if not args.skip_optimization and not _skip_legacy_filters:
             logging.info("\n[적응형 최적화] 실시간 필터 최적화 시작...")
             adaptive_optimizer = AdaptiveFilterOptimizer(db_manager)
             optimization_results = adaptive_optimizer.optimize_filters_adaptive(latest_round)
@@ -3119,7 +3161,8 @@ def main():
         # 최종 예측이 ExtremenessPoolPredictor(자체 풀 생성)이고 fast 모드가 켜져 있으면
         # 구 16필터 전체/증분 필터링은 불필요한 낭비 -> 스킵. 백테스트 자동복구도 함께 차단.
         _fast_extreme = (getattr(args, 'fast_extremeness_only', False)
-                         or os.environ.get('LOTTO_FAST_EXTREMENESS_ONLY', '0') == '1')
+                         or os.environ.get('LOTTO_FAST_EXTREMENESS_ONLY', '0') == '1'
+                         or _historical_mode)
 
         # 성능 측정 시작
         filter_start_time = time.time()
@@ -3134,7 +3177,7 @@ def main():
             logging.info("\n[STREAM] 스트림 처리 모드: 메모리 효율적인 스트림 기반 필터링을 사용합니다.")
             logging.info(f"  - 배치 크기: {args.batch_size:,}개")
             logging.info(f"  - 메모리 제한: {args.memory_limit}MB")
-            logging.info("  - 예상 처리 시간: 2-3분 (메모리 사용량 90% 감소)")
+            logging.info("  - 전체 원본 입력 검증 및 공통 필터 실행 경로 사용")
             log_memory("스트림 필터링 시작 전")
 
             # 스트림 설정 업데이트
@@ -3228,7 +3271,7 @@ def main():
             logging.info(f"\n[ML/AI] 예측 전용 모드 - 필터링 없이 ML 예측 수행")
 
         # ML/AI 분석 및 예측 (선택적)
-        if not args.skip_ml:
+        if not args.skip_ml and not _causal_pool_mode:
             logging.info("\n" + "="*60)
             logging.info("[ML/AI 분석] 인공지능 기반 분석 및 예측 시작...")
             logging.info("="*60)
@@ -3536,6 +3579,11 @@ def main():
 
             # 백테스팅 실행 (ML/AI 직후가 논리적)
             # 주의: 자동 조정 시스템에서도 백테스팅이 실행되므로 중복 방지
+        elif _causal_pool_mode:
+            logging.info(
+                "[ML/AI] 최종 이력 필터 예측기가 확정된 과거 이력으로 ML·베이지안을 학습하고 "
+                "생존 후보를 평가합니다. 구 LSTM/앙상블 실행과 저장 모델 재사용은 생략합니다."
+            )
         else:
             # ML/AI 분석 건너뜀 (--skip-ml). 신 예측 경로(극단성 풀)는 ML 없이도 동작하므로 정상.
             # [FIX 2026-05-31] winning_numbers는 ML 블록 내부에서만 정의되므로 여기서 참조하지 않음
@@ -3563,7 +3611,7 @@ def main():
         # 백테스팅 - 필터링+ML 통합 검증 (최적화)
         # ================================================================
         # [FIX] 수정: auto_adjustment와 관계없이 백테스팅 항상 실행 (DB 저장을 위해)
-        if not args.skip_backtest:
+        if not args.skip_backtest and not _causal_pool_mode:
             logging.info("\n" + "="*60)
             logging.info("[백테스팅] ML 보조신호(LSTM/Ensemble/MC) 자유예측 성능 검증 - 최종 5세트(극단성 풀)는 아래 [풀 백테스트]가 검증")
             logging.info("="*60)
@@ -3651,8 +3699,15 @@ def main():
                 # 담당하므로 그 '실제 예측 경로'를 직접 채점한다(Codex gpt-5.5 + Gemini 3.1-pro 합의).
                 # 무작위(같은 풀 / 전체) 대비 lift로 '진짜 우위'를 정직하게 보고. 최종예측엔 영향 없음(표시용).
                 try:
+                    from src.core.pool_prediction_factory import get_pool_mode
                     from src.scripts.backtest_extremeness_prediction import run_pool_selection_backtest
-                    _pool_bt = run_pool_selection_backtest(db_manager, folds=5, window=30)
+                    # 고정 K 극단성 풀의 성적을 새 이력 필터 예측의 성적으로 표시하지 않는다.
+                    globals().pop('_POOL_BACKTEST_SUMMARY', None)
+                    _pool_bt = None
+                    if get_pool_mode() == 'score':
+                        _pool_bt = run_pool_selection_backtest(db_manager, folds=5, window=30)
+                    else:
+                        logging.info("[이력 필터] 개별·복합 규칙의 별도 기간 검증은 최종 풀 구성 시 수행합니다")
                     if _pool_bt:
                         logging.info("\n" + "="*60)
                         logging.info("[풀 백테스트] 실제로 받는 5게임을 '과거 시점 기준'으로 공정 검증 (미래 안 봄)")
@@ -3822,10 +3877,16 @@ def main():
             except Exception as e:
                 logging.error(f"백테스팅 실패: {str(e)}")
         
+        elif _causal_pool_mode:
+            logging.info(
+                "[시간 순서 검증] 자동 정책이 과거 튜닝·선택 기간을 분리해 비교합니다. "
+                "최종 예측과 다른 구모델 자유예측 백테스트는 생략합니다."
+            )
+
         # 최종 예측 번호는 모든 작업 완료 후 마지막에 생성
         
         # 실시간 학습 시스템 (옵션에 따라)
-        if args.realtime_learning and not args.no_realtime_learning:
+        if args.realtime_learning and not args.no_realtime_learning and not _causal_pool_mode:
             try:
                 logging.info("\n" + "="*60)
                 logging.info("[실시간 학습] 최신 데이터로 모델 업데이트...")
@@ -3869,7 +3930,7 @@ def main():
                 logging.error(f"실시간 학습 실패: {str(e)}")
         
         # 성능 모니터링 대시보드 생성
-        if args.monitoring:
+        if args.monitoring and not _causal_pool_mode and not args.skip_backtest and not args.ml_only:
             try:
                 logging.info("\n" + "="*60)
                 logging.info("[모니터링] 성능 대시보드 생성...")
@@ -3974,6 +4035,9 @@ def main():
                 logging.info(check_result.get('report', ''))
             elif check_status == 'waiting':
                 logging.info(f"{check_result.get('round', '?')}회차 당첨번호가 아직 발표되지 않았습니다.")
+            elif check_status == 'error':
+                # 발표된 회차의 대조는 앞의 '이번 주 결과 보고'에서 이미 끝났다(실패면 거기서 멈춘다)
+                logging.error(f"[결과 확인] 예측 대조 오류: {check_result.get('message', '원인 미상')}")
             else:
                 logging.info("확인할 이전 예측이 없습니다.")
 
@@ -4014,28 +4078,30 @@ def main():
         }
 
         # ============================================================
-        # [신 아키텍처 2026-05-31] 극단성 풀 + 5장 다양성 예측 (사용자 전략)
-        # - 단일 극단성 점수로 목표 풀 크기 K(기본 1.5M)까지 극단 패턴 최대 제거
-        # - 남은 풀에서 가중 max-coverage로 5장 다양성 극대화(많은 번호 맞추기)
-        # - 통과율 강제 제약 없음. ML은 풀 내 번호 다양성 가중치로만 사용.
+        # 최신 당첨 이력으로 개별 필터 기준 갱신 -> 생존 풀 -> 5장 선택.
+        # 기본 historical_filters는 목표 K로 자르지 않고 모든 필터 통과 조합을 유지한다.
+        # LOTTO_POOL_MODE=score일 때만 기존 단일 점수/K 방식을 사용한다.
         # 비활성화: 환경변수 LOTTO_USE_EXTREMENESS_POOL=0 -> 구 ML-우선 경로로 폴백.
         # ============================================================
         final_predictions = None
         _use_extreme_pool = os.environ.get('LOTTO_USE_EXTREMENESS_POOL', '1') != '0'
+        _prediction_cutoff = db_manager.get_last_round()
+        from src.core.prediction_guard import check_sales_window
+        check_sales_window(db_manager, _prediction_cutoff)
         if _use_extreme_pool:
+            from src.core.pool_prediction_factory import get_pool_mode, get_pool_predictor
+            _pool_mode = get_pool_mode()
             try:
                 from src.core.extremeness_pool_predictor import ExtremenessPoolPredictor
 
-                # [K 자동 재탐색 타이밍] 예측 직전에 정책 json(SSOT)이 stale(정책 round != 최신
-                # DB round)이면 walk-forward Wilson LCB 곡선으로 운영 K를 재탐색한다.
-                # 비용 주의: 재탐색은 fold별 8.14M 재채점이라 ~100s 소요.
-                # [기본 활성 2026-06-03 사용자결정] 데이터가 새로 들어왔을 때만(정책 round != 최신 DB round)
-                #   자동 재탐색하고, 데이터 무변경이면 비용 0으로 즉시 생략한다. 새 회차는 주 1회뿐이므로
-                #   대부분 실행은 0s 생략, 새 회차 직후 첫 실행만 ~100s. -> "실행 시 항상 최신 데이터 기준
-                #   K로 예측"이 보장된다(매 실행 자동 점검, 필요할 때만 재계산).
-                # 비활성화(빠른 테스트 등): 환경변수 LOTTO_REFRESH_K_ON_PREDICT=0.
-                # 참고: --24h 상주에서는 AutoScheduler(일요일3시/새회차)도 재탐색하나, stale 가드로 중복 무해.
-                if os.environ.get('LOTTO_REFRESH_K_ON_PREDICT', '1') != '0':
+                if _pool_mode == 'historical_filters':
+                    from src.core.historical_filter_policy import HistoricalFilterPolicy
+                    _pol = HistoricalFilterPolicy(db_manager).ensure()
+                    logging.info(
+                        f"[최종 예측] 개별 이력 필터 정책 확인: 학습 {_pol.get('train_until')}회, "
+                        f"입력 {_pol.get('fingerprint')}")
+                elif os.environ.get('LOTTO_REFRESH_K_ON_PREDICT', '1') != '0':
+                    # 기존 점수 모드를 명시 선택한 경우에만 운영 K를 갱신한다.
                     try:
                         from src.core import extremeness_threshold_selector as _sel
                         _pol = _sel.load_policy()
@@ -4052,21 +4118,35 @@ def main():
                     except Exception as _re:
                         logging.warning(f"[최종 예측] K 재탐색 스킵(기존 정책 사용): {_re}")
 
-                # target_K 미지정 -> 정책 json(SSOT) effective_target_K 사용(하위호환).
-                _epp = ExtremenessPoolPredictor(db_manager)
-                _epp.build_pool()  # 학습회차+K 동일 시 디스크 캐시 재사용(0.2s)
+                _epp = get_pool_predictor(db_manager)
+                _epp.build_pool()
                 # [2026-08-06 전역 커버] 이 회차에 bulk가 이미 발행한 조합이 있으면 넘겨서
                 # 같은 영역을 다시 덮지 않게 한다. 주간 정식이 그 회차의 첫 발행이면 비어 있어
                 # 기존 동작과 동일하다.
                 _prior = []
                 try:
                     from src.core.prediction_tracker import PredictionTracker as _PT
-                    _prior = _PT().get_issued_combos(db_manager.get_last_round() + 1)
+                    _prior = _PT().get_issued_combos(_prediction_cutoff + 1)
                 except Exception as _pe:
-                    logging.warning(f"[최종 예측] 기발행 조합 조회 생략({_pe}) - 전역 커버 없이 진행")
-                final_predictions = _epp.predict(num_sets=5, ml_predictions=_ml_preds_bundle,
+                    raise RuntimeError("기발행 조합을 확인할 수 없습니다") from _pe
+                final_predictions = _epp.predict(num_sets=5, ml_predictions=None if _causal_pool_mode else _ml_preds_bundle,
                                                  prior_tickets=_prior)
-                logging.info(f"[최종 예측] 극단성 풀 경로 사용 (K={_epp.target_K:,}"
+                if _pool_mode == 'historical_filters' and final_predictions:
+                    from src.core.system_state_manager import SystemStateManager
+                    _completed_state = SystemStateManager()
+                    _completed_round = db_manager.get_latest_round()
+                    if _epp._historical_policy['train_until'] != _completed_round or _completed_round != _prediction_cutoff:
+                        raise RuntimeError("예측 중 당첨 데이터 회차가 변경되었습니다. 최신 정책으로 다시 실행해야 합니다.")
+                    _components = ['pattern', 'filter']
+                    _diagnostics = final_predictions[0].get('characteristics', {}).get('calibrated_selection', {})
+                    _fitted = _diagnostics.get('models') or {}
+                    if (_fitted.get('train_until') == _completed_round
+                            and _fitted.get('diagnostics', {}).get('ml', {}).get('status') == 'fitted'):
+                        _components.append('ml')
+                    if not (_completed_state.observe_database_round(_completed_round)
+                            and _completed_state.update_state(_completed_round, components=_components)):
+                        raise RuntimeError("검증된 작업의 완료 상태 저장 실패")
+                logging.info(f"[최종 예측] {_pool_mode} 경로 사용 (생존 {_epp.target_K:,}조합"
                              f"{f', 기발행 {len(_prior)}장 회피' if _prior else ''})")
                 # [2026-07-04] bulk 대량 예측용 ML 신호(45벡터) 저장. bulk_predict_once.py가 이걸
                 # 재사용해 ML 모델 재실행 없이 '정식 예측(ML 보조신호 포함)'을 100% 재현한다.
@@ -4074,9 +4154,9 @@ def main():
                 try:
                     import json  # [2026-07-04 fix] main.py 상단에 json 미import -> NameError로 저장이
                                  # 조용히 스킵되던 것 방지(로컬 import). 그래서 ml_signal.json이 안 생겼음.
-                    _sig = ExtremenessPoolPredictor._ml_number_signal(_ml_preds_bundle)
+                    _sig = None if _causal_pool_mode else ExtremenessPoolPredictor._ml_number_signal(_ml_preds_bundle)
                     if _sig is not None:
-                        _sig_round = db_manager.get_last_round() + 1
+                        _sig_round = _prediction_cutoff + 1
                         _sig_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                  'data', 'ml_signal.json')
                         with open(_sig_path, 'w', encoding='utf-8') as _sf:
@@ -4086,8 +4166,14 @@ def main():
                 except Exception as _se:
                     logging.debug(f"[최종 예측] bulk용 ML 신호 저장 생략: {_se}")
             except Exception as _e:
+                if _pool_mode == 'historical_filters':
+                    logging.error(f"[최종 예측] 개별 이력 필터 예측 실패: {_e}")
+                    raise
                 logging.error(f"[최종 예측] 극단성 풀 경로 실패 - 구 경로로 폴백: {_e}")
                 final_predictions = None
+
+            if _pool_mode == 'historical_filters' and not final_predictions:
+                raise RuntimeError("개별 이력 필터 통과 풀에서 예측을 만들지 못했습니다")
 
         # 폴백(또는 비활성화): 기존 ML-우선 하이브리드 경로
         if not final_predictions:
@@ -4108,16 +4194,24 @@ def main():
         
         for i, prediction in enumerate(final_predictions, 1):
             numbers_str = ', '.join(f"{num:2d}" for num in prediction['numbers'])
-            confidence = prediction.get('confidence', 0)
+            confidence = prediction.get('confidence')
             source = prediction.get('source', 'Unknown')
             
             logging.info(f"\n[PIN] 추천 {i}세트: [{numbers_str}]")
             # [2026-06-14 honesty] 극단성 풀 경로 confidence는 '전형성'(역대 분포 근접도) 백분위 = 당첨확률 아님.
-            _conf_label = "전형성(역대분포 근접도, 당첨확률 아님)" if 'ExtremePool' in str(source) else "신뢰도(상대점수)"
-            logging.info(f"   {_conf_label}: {confidence:.1%} | 출처: {source}")
+            _conf_label = (
+                "전형성(역대분포 근접도, 당첨확률 아님)"
+                if any(label in str(source) for label in ('ExtremePool', 'HistoricalFilter'))
+                else "신뢰도(상대점수)"
+            )
+            if confidence is None:
+                logging.info(f"   당첨확률 추정: 미제공 (모델 점수는 후보 순위용) | 출처: {source}")
+            else:
+                logging.info(f"   {_conf_label}: {confidence:.1%} | 출처: {source}")
             
             # 번호 특성 분석
             characteristics = analyze_number_characteristics(prediction['numbers'])
+            characteristics.update(prediction.get('characteristics') or {})
             
             # 저장용 데이터 준비 (numpy 타입을 Python 기본 타입으로 변환)
             pred_numbers = prediction['numbers']
@@ -4134,11 +4228,9 @@ def main():
         
         logging.info("\n" + "="*30)
 
-        # [2026-06-06] 백테스트 검증 요약 첨부 - 사용자에게 '검증된 풀 내 최선'임을 정직 제시.
-        # (Codex+Gemini 합의: '가장 높은 확률'은 절대 당첨확률이 아니라 극단 제거된 1.5M 풀 안에서
-        #  백테스트로 검증된 커버리지 최선 포트폴리오임을 명시.)
+        # 구 점수 모드의 참고 성적은 그 모드를 실제 사용했을 때만 표시한다.
         _pbt = globals().get('_POOL_BACKTEST_SUMMARY')
-        if _pbt:
+        if _pbt and _use_extreme_pool and _pool_mode == 'score':
             # [코드리뷰 2026-07-04 P2] 라벨 정직화: blind 백테스트는 미래누설 방지상 ML 가중을
             # 제외하고 측정한다(fold에 현재 ML 번들 주입=누설). 표시된 5세트는 ML 가중(beta=0.4)
             # 포함이므로 '방식'이 완전 동일하지 않음을 명시(계산은 옳고 라벨만 과대했던 갭 해소).
@@ -4149,67 +4241,20 @@ def main():
                 f"   - 등수적중률 {_pbt['rank_hit_rate']*100:.1f}% vs 무작위 {_pbt['rand_all_hit']*100:.1f}% "
                 f"= 무작위 대비 {_pbt['lift_rounds_vs_all']:+d}회 우위 (평균 best-match {_pbt['mean_bm']:.2f})")
             logging.info(
-                "   - 참고: '가장 높은 확률'은 절대 당첨확률이 아니라, 8.14M에서 극단 패턴을 제거한 "
-                "1.5M 생존 풀 안에서 백테스트로 검증된 '커버리지 최선 5게임 포트폴리오'입니다.")
+                "   - 참고: 이 성적은 과거 비교 결과이며 미래 당첨확률의 향상이나 최적성을 보장하지 않습니다.")
 
         # ================================================================
         # 예측 번호 데이터베이스 저장
         # ================================================================
-        try:
-            # 다음 회차 번호 계산 (토요일 저녁 8시 기준)
-            latest_round = db_manager.get_last_round()
+        from src.core.prediction_guard import verify_prediction_round
+        from src.core.prediction_tracker import PredictionTracker
 
-            # 현재 시간 확인
-            current_time = datetime.now()
-            current_weekday = current_time.weekday()  # 0=월요일, 5=토요일, 6=일요일
-            current_hour = current_time.hour
-
-            # 토요일 저녁 8시를 기준으로 회차 결정
-            # 중요: 토요일 8시 이후에 당첨번호가 DB에 업데이트되면 latest_round가 이미 증가한 상태
-            if current_weekday == 5 and current_hour < 20:  # 토요일 오후 8시 이전
-                next_round = latest_round + 1  # 아직 이번 주 회차
-                logging.info(f"토요일 {current_hour}시 - 아직 {next_round}회차 추첨 전")
-            elif current_weekday == 5 and current_hour >= 20:  # 토요일 오후 8시 이후
-                # 당첨번호가 이미 업데이트되었는지 확인
-                # latest_round가 이미 오늘 추첨된 회차라면 +1, 아니면 현재 회차
-                next_round = latest_round + 1  # 다음 주 회차
-                logging.info(f"토요일 {current_hour}시 - {latest_round}회차 추첨 완료, {next_round}회차 예측")
-            elif current_weekday == 6:  # 일요일
-                next_round = latest_round + 1  # 다음 주 회차
-                logging.info(f"일요일 - 다음 주 {next_round}회차 예측")
-            else:  # 월~금요일
-                next_round = latest_round + 1  # 이번 주 회차
-                logging.info(f"{['월','화','수','목','금'][current_weekday]}요일 - 이번 주 {next_round}회차 예측")
-            
-            # 예측 저장 (PredictionTracker 확실히 초기화)
-            try:
-                if 'prediction_tracker' not in locals():
-                    from src.core.prediction_tracker import PredictionTracker
-                    prediction_tracker = PredictionTracker()
-                    logging.info("예측 저장을 위해 PredictionTracker를 초기화했습니다.")
-                
-                # [2026-09-27] 판매가 이미 마감된 회차 번호로는 저장하지 않는다.
-                # 새 당첨번호가 DB에 들어오기 전에는 next_round(=DB 마지막+1)가 방금 추첨이 끝난 회차를
-                # 가리킨다. 그 번호로 저장하면 살 수 없던 시각의 예측이 그 회차 성적에 섞인다.
-                from src.automation.draw_clock import sales_closed_for
-                _closed, _close_at = sales_closed_for(next_round)
-                if _closed:
-                    logging.error(
-                        f"[예측 저장 보류] {next_round}회 판매가 이미 마감됐습니다"
-                        f"({_close_at:%m-%d %H:%M} KST). 새 당첨번호가 DB에 아직 없어 저장하지 않습니다. "
-                        f"수집이 끝난 뒤 다시 실행하면 다음 회차로 저장됩니다.")
-                else:
-                    success = prediction_tracker.save_predictions(next_round, predictions_to_save)
-                    if success:
-                        logging.info(f"\n[OK] {next_round}회차 예측이 저장되었습니다.")
-                        logging.info(f"   저장 위치: data/predictions/predictions.db")
-                        logging.info(f"   JSON 백업: data/predictions/{datetime.now().year}/week_{next_round}.json")
-                    else:
-                        logging.warning(f"{next_round}회차 예측 저장 실패 (이미 존재할 수 있음)")
-            except Exception as e:
-                logging.error(f"예측 저장 중 내부 오류: {e}")
-        except Exception as e:
-            logging.error(f"예측 저장 중 오류: {e}")
+        if 'prediction_tracker' not in locals():
+            prediction_tracker = PredictionTracker()
+        next_round = verify_prediction_round(db_manager, _prediction_cutoff, predictions_to_save)
+        if not prediction_tracker.save_predictions(next_round, predictions_to_save, require_new=True):
+            raise RuntimeError(f"{next_round}회차 예측 저장 실패")
+        logging.info("[OK] %s회차 예측 저장 완료", next_round)
         
         logging.info("\n[완료] 모든 작업이 정상적으로 완료되었습니다.")
         logging.info("="*60)
@@ -4231,13 +4276,14 @@ def main():
             logging.info("\n" + "="*60)
             logging.info("[상주] 사이클 완료 - 종료하지 않고 상주합니다 (단일 실행파일로 모두 실행).")
             logging.info("[상주] 대시보드: http://127.0.0.1:5001  |  '새 예측 생성'으로 언제든 예측")
-            logging.info("[상주] 백그라운드 최적화(OPTUNA) + 새 회차 자동 감지 유지 중")
+            logging.info("[상주] %s + 새 회차 자동 감지 유지 중",
+                         "새 이력에 따른 자동 임계값·선택 정책 갱신" if _causal_pool_mode else "백그라운드 최적화(OPTUNA)")
             logging.info("[상주] 종료: Ctrl+C  (1회만 실행하려면: python main.py --once)")
             logging.info("="*60)
             # [2026-06-14 메모리경합 수정] 전경 사이클(8.14M 채점)이 끝난 지금 백그라운드 최적화를 시작한다.
             #  -> 전경과 메모리 피크가 겹치지 않아 PoolOpt 'Unable to allocate' 경합/OOM이 사라지고,
             #     상주 idle 시간 동안 안전하게 trial을 누적한다. (--once는 이 블록에 안 들어와 자동 생략.)
-            if unified_optimizer_global is not None:
+            if unified_optimizer_global is not None and not _causal_pool_mode:
                 try:
                     unified_optimizer_global.start_background(optimization_stop_flag)
                     logging.info("[UnifiedOptimizer] 백그라운드 최적화 시작(상주 - 사이클 완료 후, 전경 경합 없음)")
@@ -4253,6 +4299,17 @@ def main():
         logging.error(f"프로그램 실행 중 오류 발생: {str(e)}")
         logging.error(traceback.format_exc())
         logging.info("="*60)
+        from src.core.prediction_guard import SalesClosedError
+        from src.data_collector import DrawSyncError
+        if (_resident_mode and isinstance(e, (SalesClosedError, DrawSyncError))
+                and auto_scheduler_global is not None and auto_scheduler_global.running
+                and auto_scheduler_global.thread is not None and auto_scheduler_global.thread.is_alive()):
+            logging.warning("[상주] 미완료 사이클, 다음 공식 회차 확인 대기")
+            while not optimization_stop_flag.get("stop"):
+                if not auto_scheduler_global.running or not auto_scheduler_global.thread.is_alive():
+                    raise
+                time.sleep(5)
+            return
         raise
     finally:
         # 자동화 시스템은 run_24h_automation 내부에서 처리됨

@@ -10,6 +10,10 @@ from typing import List, Dict, Tuple, Optional, Any
 import json
 import os
 import pickle
+if __package__:
+    from .ensemble_snapshot import publish_snapshot
+else:
+    from ensemble_snapshot import publish_snapshot
 
 # ML 라이브러리 imports
 try:
@@ -75,7 +79,7 @@ class EnsemblePredictor:
         if SKLEARN_AVAILABLE:
             # 저장된 설정이 있으면 먼저 로드
             config_path = os.path.join(self.model_dir, 'ensemble_config.json')
-            if os.path.exists(config_path):
+            if os.path.isfile(os.path.join(self.model_dir, 'ensemble_snapshot.pkl')) or os.path.exists(config_path):
                 self.load_models()  # 캐시된 모델 로드
             else:
                 self._initialize_models()  # 새로운 모델 초기화
@@ -1130,34 +1134,45 @@ class EnsemblePredictor:
         return evaluation
     
     def save_models(self):
-        """모델 저장"""
-        # 각 모델 저장
-        for model_name, model in self.models.items():
-            model_path = os.path.join(self.model_dir, f'{model_name}.pkl')
-            with open(model_path, 'wb') as f:
-                pickle.dump(model, f)
-        
-        # 스케일러 저장
-        scaler_path = os.path.join(self.model_dir, 'scalers.pkl')
-        with open(scaler_path, 'wb') as f:
-            pickle.dump(self.scalers, f)
-        
-        # 설정 저장
-        config_path = os.path.join(self.model_dir, 'ensemble_config.json')
-        config = {
+        """Publish one complete generation. Legacy model files remain untouched."""
+        snapshot = {
+            'version': 1,
+            'models': self.models,
+            'scalers': self.scalers,
+            'nn_is_individual': getattr(self, '_nn_is_individual', False),
             'ensemble_weights': self.ensemble_weights,
             'feature_config': self.feature_config,
             'is_trained': self.is_trained,
-            'trained_round': getattr(self, 'trained_round', None)  # [코드리뷰 2026-06-27 P3] 회차 도장
+            'trained_round': getattr(self, 'trained_round', None),
         }
-        with open(config_path, 'w') as f:
-            json.dump(config, f, indent=2)
-        
-        logging.debug(f"모델 저장 완료: {self.model_dir}")
-    
+        target = os.path.join(self.model_dir, 'ensemble_snapshot.pkl')
+        publish_snapshot(target, snapshot)
+
     def load_models(self):
-        """모델 로드"""
-        # 설정 로드
+        """Open the published generation once, retaining old directory support."""
+        target = os.path.join(self.model_dir, 'ensemble_snapshot.pkl')
+        if os.path.isfile(target):
+            try:
+                with open(target, 'rb') as stream:
+                    snapshot = pickle.load(stream)
+            except (ImportError, EOFError, pickle.UnpicklingError, AttributeError, ValueError) as exc:
+                logging.warning("앙상블 캐시 복원 실패, 재학습 필요: %s", exc)
+                self._reset_for_retraining()
+                return
+            if snapshot['version'] != 1:
+                raise ValueError('Unsupported ensemble snapshot')
+            self.models = snapshot['models']
+            self.scalers = snapshot['scalers']
+            self.ensemble_weights = snapshot['ensemble_weights']
+            self.feature_config = snapshot['feature_config']
+            self._nn_is_individual = snapshot['nn_is_individual']
+            required = {'rf', 'nn'} | ({'xgb'} if XGBOOST_AVAILABLE else set())
+            if any(self.models.get(name) is None for name in required) or 'features' not in self.scalers:
+                self._reset_for_retraining()
+                return
+            self.is_trained = bool(snapshot['is_trained'])
+            self.trained_round = snapshot['trained_round'] if self.is_trained else None
+            return
         config_path = os.path.join(self.model_dir, 'ensemble_config.json')
         if os.path.exists(config_path):
             with open(config_path, 'r') as f:
@@ -1171,6 +1186,15 @@ class EnsemblePredictor:
         self._initialize_models()
         
         logging.debug("모델 로드 완료")
+
+    def _reset_for_retraining(self):
+        self.is_trained = False
+        self.trained_round = None
+        self.models = {'rf': self._build_random_forest(), 'nn': self._build_neural_network()}
+        if XGBOOST_AVAILABLE:
+            self.models['xgb'] = self._build_xgboost()
+        self.scalers = {'features': StandardScaler()}
+        self._nn_is_individual = False
 
 
 def main():

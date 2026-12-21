@@ -101,7 +101,7 @@ def generate_all_combinations():
     print("=" * 80)
     print(f"최종 조합 수: {final_count:,}개")
     print(f"소요 시간: {elapsed_time:.1f}초")
-    print(f"처리 속도: {final_count/elapsed_time:.0f}개/초")
+    print(f"처리 속도: {final_count/max(elapsed_time, 1e-3):.0f}개/초")
     
     # 샘플 확인
     print("\n샘플 조합 (처음 5개):")

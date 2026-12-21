@@ -8,6 +8,7 @@ GitHub 서버에서 동행복권 접속이 10회 연속 시간 초과로 실패�
 
 규칙
   - DB 다음 회차(마지막 회차 + 1)일 때만 넣는다. 번호 6개는 1~45의 서로 다른 수, 보너스는 그 밖의 수.
+  - 추첨일은 DB 마지막 회차 추첨일의 정확히 7일 뒤여야 한다. 틀린 날짜가 들어가면 판매 마감 판단이 어긋난다.
   - 이미 있는 회차면 번호가 같은지만 확인한다(다르면 오류로 드러낸다. 덮어쓰지 않는다).
   - 입력이 비어 있으면(예약 실행) 아무것도 하지 않는다. 공식 통계는 이후 수집 단계가 채운다.
 
@@ -73,6 +74,17 @@ def main(argv=None) -> int:
     if round_num != last + 1:
         print(f"[선반영] DB 마지막 {last}회와 이어지지 않는 {round_num}회라 넣지 않습니다(수집 단계가 동기화)")
         return 0
+    from src.automation.draw_clock import round_day
+
+    previous = db.get_numbers_by_round(last)
+    try:
+        expected = str(round_day(round_num, last, previous[2]))
+    except (ValueError, TypeError, IndexError):
+        print(f"[선반영] {last}회 추첨일을 확인할 수 없어 {round_num}회를 넣지 않습니다")
+        return 1
+    if draw_date != expected:
+        print(f"[선반영] {round_num}회 추첨일은 {expected} 이어야 하는데 {draw_date} 를 받았습니다 - 확인 필요")
+        return 1
     if not db.insert_lotto_numbers_with_bonus(round_num, numbers, bonus, draw_date):
         print(f"[선반영] {round_num}회 DB 저장 실패")
         return 1

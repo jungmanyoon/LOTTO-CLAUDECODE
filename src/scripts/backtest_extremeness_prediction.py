@@ -12,7 +12,7 @@
   - blind: 각 fold 는 train=fold 시작 직전까지, build_pool(train_until=fold_start-1) -> 미래정보 차단.
   - 비교 기준선: RAND_POOL(같은 풀 무작위 5장 = 다양성 선택의 순수 이득), RAND_ALL(8.14M 전체 무작위).
   - 지표: 등수적중률 P(어떤 티켓 >=3매치), mean best-match, 무작위 대비 lift.
-  - ML 은 '자유 예측기'가 아니라 '풀 내부 번호 가중치(tie-breaker)'로만(ml_predictions 주입 시).
+  - 학습 기준을 검증할 수 없는 외부 ML 신호는 받지 않는다.
 
 ASCII 출력(Windows), UTF-8 인코딩, 이모지 금지.
 """
@@ -79,12 +79,10 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
     log = logger or logging.getLogger(__name__)
     rng = np.random.RandomState(seed)
 
-    # [B2-note 2026-06-13] K 미지정(None)이면 production 예측과 '동일하게' 정책(effective_target_K)을
-    #  상속한다. 과거엔 1.5M 하드코딩이라, walk-forward 재탐색으로 정책 K가 1.5M에서 이동하면
-    #  '사용자가 실제 받는 풀 크기'와 다른 K를 검증하는 desync가 났다. None -> 정책 K로 측정 충실도 확보.
-    if K is None:
-        K = ExtremenessPoolPredictor(db_manager).target_K
-        log.info(f"[풀백테스트] K 미지정 -> 정책 effective_target_K={K:,} 상속(production과 동일)")
+    if ml_predictions is not None:
+        raise ValueError("Blind folds cannot use external ml_predictions without training provenance")
+    if min(folds, window, num_sets) < 1:
+        raise ValueError("folds, window and num_sets must be positive")
 
     rows = []
     for r, t in db_manager.get_numbers_with_bonus():
@@ -104,6 +102,10 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
         s += window
     if not fold_specs:
         return None
+    if K is None:
+        first_cutoff = rows[fold_specs[0][0] - 1][0]
+        K = ExtremenessPoolPredictor(db_manager, policy_cutoff=first_cutoff).target_K
+        log.info("[풀백테스트] 최초 학습 마감 %s회 기준 K=%s 고정", first_cutoff, K)
 
     prod_bm, prod_rank = [], []
     rp_bm, rp_rank = [], []
@@ -123,7 +125,7 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
             pool = epp._pool_combos
         except Exception as e:
             log.warning(f"[풀백테스트] fold(train<={train_until}) 실패: {e}")
-            continue
+            return None  # Never pool a selected subset of successful folds.
         for (_tr, nums, bonus) in holdout:
             draw = set(nums)
             m, r = eval_sets(prod_sets, draw, bonus)

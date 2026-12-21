@@ -107,6 +107,7 @@ import copy  # 버그 수정: deep copy 추가
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import multiprocessing as mp
 import pickle
+import tempfile
 from functools import lru_cache
 import threading  # Thread safety for predictor training
 
@@ -149,6 +150,11 @@ class ModelCache:
     """모델 캐싱 시스템"""
     def __init__(self):
         self.cache = {}
+        from pathlib import Path
+        code = Path(__file__).resolve()
+        files = (code, code.parents[1] / "ml/lstm_predictor.py", code.parents[1] / "ml/ensemble_predictor.py")
+        self.version = hashlib.sha256(b"".join(path.read_bytes() for path in files)).hexdigest()
+        self._lock = threading.Lock()
         self.cache_dir = "cache/models"
         os.makedirs(self.cache_dir, exist_ok=True)
         
@@ -156,18 +162,18 @@ class ModelCache:
         os.makedirs("results", exist_ok=True)
     
     def get_data_hash(self, data: List[List[int]]) -> str:
-        """데이터의 해시값 생성"""
-        data_str = str(sorted([tuple(d) for d in data]))
-        return hashlib.md5(data_str.encode()).hexdigest()
+        """Preserve draw order and invalidate all pre-isolation cache keys."""
+        payload = json.dumps(data, cls=NumpyEncoder, separators=(',', ':'))
+        return hashlib.sha256((self.version + ':' + payload).encode()).hexdigest()
     
     def get_cached_model(self, model_type: str, data_hash: str) -> Optional[Any]:
         """캐시된 모델 반환"""
         cache_key = f"{model_type}_{data_hash}"
         
         # 메모리 캐시 확인
-        if cache_key in self.cache:
-            logging.debug(f"메모리 캐시에서 {model_type} 모델 로드")
-            return self.cache[cache_key]
+        with self._lock:
+            if cache_key in self.cache:
+                return self.cache[cache_key]
         
         # 디스크 캐시 확인
         cache_file = os.path.join(self.cache_dir, f"{cache_key}.pkl")
@@ -175,43 +181,39 @@ class ModelCache:
             try:
                 with open(cache_file, 'rb') as f:
                     model = pickle.load(f)
-                self.cache[cache_key] = model
+                self._remember(cache_key, model)
                 logging.debug(f"디스크 캐시에서 {model_type} 모델 로드")
                 return model
-            except (ImportError, OSError) as e:
+            except (ImportError, OSError, EOFError, pickle.UnpicklingError, AttributeError) as e:
                 logging.debug(f"캐시 디렉토리 생성 실패 (무시): {e}")
 
         return None
     
+    def _remember(self, key, model):
+        # Bound memory when every chronological window has its own model.
+        with self._lock:
+            self.cache[key] = model
+            if len(self.cache) > 4:
+                self.cache.pop(next(iter(self.cache)))
+
     def save_model(self, model_type: str, data_hash: str, model: Any):
         """모델을 캐시에 저장"""
         cache_key = f"{model_type}_{data_hash}"
         
         # 메모리 캐시 저장
-        self.cache[cache_key] = model
-        
-        # 디스크 캐시 저장 - ensemble 모델의 경우 특별 처리
+        self._remember(cache_key, model)
         cache_file = os.path.join(self.cache_dir, f"{cache_key}.pkl")
+        temporary = None
         try:
-            # Ensemble 모델의 경우 scaler 상태 확인 (targets scaler는 사용하지 않음)
-            if model_type == 'ensemble' and hasattr(model, 'scalers'):
-                # targets scaler는 제거
-                if 'targets' in model.scalers:
-                    del model.scalers['targets']
-                
-                # features scaler만 확인
-                for scaler_name, scaler in model.scalers.items():
-                    if scaler_name == 'features':  # features scaler만 체크
-                        if hasattr(scaler, 'mean_') and scaler.mean_ is not None:
-                            logging.debug(f"Ensemble {scaler_name} scaler는 fit된 상태입니다.")
-                        else:
-                            logging.warning(f"Ensemble {scaler_name} scaler가 fit되지 않은 상태입니다.")
-            
-            with open(cache_file, 'wb') as f:
-                pickle.dump(model, f, protocol=pickle.HIGHEST_PROTOCOL)
-            logging.debug(f"{model_type} 모델 캐시 저장 완료")
-        except Exception as e:
-            logging.warning(f"모델 디스크 캐시 저장 실패: {e}")
+            with tempfile.NamedTemporaryFile(dir=self.cache_dir, delete=False) as handle:
+                temporary = handle.name
+                pickle.dump(model, handle, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(temporary, cache_file)
+        except Exception as exc:
+            logging.warning("모델 디스크 캐시 저장 실패: %s", exc)
+        finally:
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
 
 
 class OptimizedBacktestingFramework(metaclass=SingletonMeta):
@@ -264,8 +266,10 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
         self.filter_validator = FilterValidator(self.filter_manager, self.db_manager)
         
         # ML/AI 모델 초기화
-        self.lstm_predictor = LSTMPredictor()
-        self.ensemble_predictor = EnsemblePredictor()
+        # Production models can contain future draws. A fold creates its own
+        # predictor only after identifying the exact ordered training window.
+        self.lstm_predictor = None
+        self.ensemble_predictor = None
         self.monte_carlo = MonteCarloSimulator(db_manager)
         self.bayesian_filter = BayesianInference(db_manager)
 
@@ -311,7 +315,7 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
         logging.info(f"최적화된 백테스팅 프레임워크 초기화 완료 (싱글톤, 병렬 처리: {self.n_jobs} 코어)")
 
         # 상태 파일 경로
-        self.state_file = "data/backtest_state.json"
+        self.state_file = "data/backtest_state_ordered_v2.json"
         self._state_save_lock = threading.Lock()  # save_state 멀티스레드 경합 방지
 
     def set_shutdown_flag(self, flag: dict):
@@ -350,7 +354,17 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
         if os.path.exists(self.state_file):
             try:
                 with open(self.state_file, 'r', encoding='utf-8') as f:
-                    return json.load(f)
+                    state = json.load(f)
+                    performance = state.get("performance_metrics", {})
+                    if "match_distribution" in performance:
+                        performance["match_distribution"] = {
+                            int(k): v for k, v in performance["match_distribution"].items()
+                        }
+                    # Also accept older snapshots with the model map at the top level.
+                    for metrics in performance.get("model_performance", performance).values():
+                        if isinstance(metrics, dict) and "match_counts" in metrics:
+                            metrics["match_counts"] = {int(k): v for k, v in metrics["match_counts"].items()}
+                    return state
             except json.JSONDecodeError:
                 # 다른 프로세스가 쓰는 중일 수 있으므로 삭제하지 않고 None 반환
                 logging.debug(f"백테스팅 상태 파일 읽기 실패 (쓰기 중 충돌 가능). 새로 시작합니다: {self.state_file}")
@@ -468,11 +482,15 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
         }
 
         # 상태 로드 및 재개 확인
+        all_numbers_with_bonus = list(self.db_manager.get_numbers_with_bonus())
+        history = sorted((int(r), list(nums)) for r, nums in all_numbers_with_bonus if r <= end_round)
+        settings = json.dumps(self.config, sort_keys=True, default=str)
+        snapshot = self.model_cache.get_data_hash([history, settings, getattr(self, "ml_weight", None),
+                                                  getattr(self, "ml_bypass_filters", None)])
         saved_state = self.load_state()
         if saved_state:
-            # 설정이 동일한지 확인 (start_round와 window_size가 같으면 재개 가능)
-            if (saved_state['start_round'] == start_round and 
-                saved_state['window_size'] == window_size):
+            if (saved_state.get('snapshot') == snapshot and saved_state.get('start_round') == start_round
+                    and saved_state.get('end_round') == end_round and saved_state.get('window_size') == window_size):
                 
                 last_processed = saved_state.get('last_processed_round', start_round - 1)
                 if last_processed >= start_round:
@@ -495,10 +513,9 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
                         return results
             else:
                 logging.info("[RESET] 설정이 변경되어 새로운 백테스팅을 시작합니다.")
-                self.clear_state()
+                # The next successful checkpoint supersedes this snapshot.
         
         # 전체 당첨번호 데이터 가져오기 (보너스 번호 포함)
-        all_numbers_with_bonus = self.db_manager.get_numbers_with_bonus()
         winning_numbers_dict = {}
         bonus_numbers_dict = {}
         
@@ -542,10 +559,12 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
                             test_round, train_start, train_end, winning_numbers_dict, bonus_numbers_dict
                         )
                         futures.append((test_round, future))
-                    except RuntimeError as e:
-                        # 인터프리터 종료 중 future 스케줄 불가 시 무시
-                        logging.debug(f"라운드 {test_round} future 스케줄 실패 (종료 중): {e}")
-                        break
+                    except RuntimeError:
+                        if self._is_shutting_down():
+                            results['cancelled'] = True
+                            return results
+                        # An unscheduled draw cannot be recorded as a completed batch.
+                        raise
                 
                 # 결과 수집: tqdm은 항상 disable=True (status_printer가 sys.stderr를 직접 flush하므로 Windows 백그라운드 스레드 오류 방지)
                 _futures_iter = iter(futures)
@@ -570,6 +589,10 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
                         break
 
                     # 카운터 증가
+                    if prediction_result.get("incomplete_models") or prediction_result.get("error"):
+                        # Do not checkpoint a partial model failure as a completed draw.
+                        raise RuntimeError(f"Incomplete backtest at draw {test_round}: "
+                                           f"{prediction_result.get('incomplete_models') or prediction_result['error']}")
                     self.counter_manager.increment('total_rounds')
 
                     # 실제 당첨번호와 비교 (보너스 번호 포함)
@@ -596,10 +619,11 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
             
             # 배치 완료 후 상태 저장
             current_state = {
+                'snapshot': snapshot,
                 'start_round': results['start_round'],
                 'end_round': results['end_round'],
                 'window_size': results['window_size'],
-                'last_processed_round': batch_rounds[-1],
+                'last_processed_round': results['predictions'][-1]['round'] if results['predictions'] else start_round - 1,
                 'predictions': results['predictions'],
                 'timestamp': datetime.now().isoformat()
             }
@@ -621,6 +645,7 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
         # 최종 상태 저장 (performance_metrics 포함 - 다음 실행 시 "이미 완료" 복원용)
         final_state = {
             'start_round': results['start_round'],
+            'snapshot': snapshot,
             'end_round': results['end_round'],
             'window_size': results['window_size'],
             'last_processed_round': results['end_round'],
@@ -651,38 +676,22 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
                 'scores': {},
                 'filter_validation': {},
                 'filter_pass_rate': {},
-                'shutdown': True
+                'shutdown': True,
+                'error': 'Backtest interrupted before prediction'
             }
 
-        # 중복 체크
-        if round_num in self.processed_rounds:
-            logging.debug(f"이미 처리된 회차 건너뛰기: {round_num}")
-            cache_key = f"{round_num}_{train_start}_{train_end}"
-            if cache_key in self.prediction_cache:
-                return self.prediction_cache[cache_key]
-            else:
-                # [FIX] 캐시 미스 시 빈 결과 대신 재생성 시도 (병렬 처리 중 정상 발생)
-                logging.debug(f"캐시 미스 감지: 회차 {round_num}. 예측을 재생성합니다.")
-                # 중복 처리 표시 제거 후 아래 코드로 진행하여 신규 예측 생성
-                self.processed_rounds.remove(round_num)
-                # 재귀 호출 대신 아래로 진행
-        
-        # 처리 완료 표시
-        self.processed_rounds.add(round_num)
-        
-        # 캐시 확인
-        cache_key = f"{round_num}_{train_start}_{train_end}"
+        if train_start > train_end or train_end >= round_num:
+            raise ValueError("Backtest requires a strictly earlier training window")
+        train_data = [
+            winning_numbers_dict[r] for r in range(train_start, train_end + 1) if r in winning_numbers_dict
+        ]
+        data_hash = self.model_cache.get_data_hash(train_data)
+        cache_key = (round_num, train_start, train_end, data_hash)
         if cache_key in self.prediction_cache:
-            logging.debug(f"캐시된 예측 사용: 회차 {round_num}")
-            cached_result = self.prediction_cache[cache_key]
-
-            # [FIX] CRITICAL: 캐시된 결과에 대해서도 filter validation 재수행
-            # (필터 설정이 변경될 수 있으므로 매번 다시 검증 필요)
-            if 'predictions' in cached_result and cached_result['predictions']:
-                self._validate_predictions_with_filter(cached_result, round_num)
-                logging.debug(f"[CACHE FIX] 캐시된 결과에 filter_validation 재수행 완료: 회차 {round_num}")
-
+            cached_result = copy.deepcopy(self.prediction_cache[cache_key])
+            self._validate_predictions_with_filter(cached_result, round_num)
             return cached_result
+        self.processed_rounds.add(round_num)
         
         result = {
             'round': round_num,
@@ -693,14 +702,6 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
             'filter_pass_rate': {}  # 모델별 필터 통과율
         }
         
-        # 학습 데이터 준비
-        train_data = [
-            winning_numbers_dict[r] for r in range(train_start, train_end + 1)
-            if r in winning_numbers_dict
-        ]
-        
-        # 데이터 해시 생성
-        data_hash = self.model_cache.get_data_hash(train_data)
         
         try:
             # 병렬로 각 모델 예측 수행
@@ -720,10 +721,12 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
                     mc_future = executor.submit(
                         self._get_monte_carlo_predictions_optimized, train_data
                     )
-                except RuntimeError:
+                except RuntimeError as exc:
                     # 인터프리터 종료 중 future 스케줄 불가
                     logging.debug(f"회차 {round_num}: 인터프리터 종료 중 모델 예측 스킵")
                     result['matches'] = {}
+                    result['error'] = f"Model scheduling failed: {exc}"
+                    self.processed_rounds.discard(round_num)
                     return result
                 
                 # 결과 수집 (개별 에러 처리)
@@ -774,48 +777,35 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
         if 'matches' not in result:
             result['matches'] = {}
 
+        required = ["ensemble", "monte_carlo"]
+        if len(train_data) >= 50:
+            required.append("lstm")
+        missing = [model for model in required if not result["predictions"].get(model)]
+        if missing:
+            result["incomplete_models"] = missing
+            self.processed_rounds.discard(round_num)
+            return result
         # 결과 캐싱
-        self.prediction_cache[cache_key] = result
+        self.prediction_cache[cache_key] = copy.deepcopy(result)
         
         return result
 
     def _get_lstm_predictions_cached(self, train_data: List[List[int]], data_hash: str) -> List[List[int]]:
         """캐싱된 LSTM 예측"""
         try:
-            # 캐시 확인
-            cached_model = self.model_cache.get_cached_model('lstm', data_hash)
-
-            if cached_model:
-                self.lstm_predictor = cached_model
-            else:
-                # 모델 학습 (Thread-safe with double-check pattern)
-                if not hasattr(self, 'lstm_predictor') or not self.lstm_predictor:
-                    logging.warning("LSTM predictor가 초기화되지 않았습니다.")
-                    return []
-
-                # Double-check lock pattern: check before and after acquiring lock
-                if not hasattr(self.lstm_predictor, 'is_trained') or not self.lstm_predictor.is_trained:
-                    with self._lstm_training_lock:
-                        # Check again after acquiring lock (another thread might have trained)
-                        if not hasattr(self.lstm_predictor, 'is_trained') or not self.lstm_predictor.is_trained:
-                            winning_numbers_str = [','.join(map(str, nums)) for nums in train_data]
-                            if len(winning_numbers_str) >= 50:
-                                logging.debug(f"[Thread {threading.current_thread().name}] Training LSTM model...")
-                                self.lstm_predictor.train(winning_numbers_str, epochs=30, batch_size=32)
-                                self.model_cache.save_model('lstm', data_hash, self.lstm_predictor)
-                            else:
-                                logging.warning(f"LSTM 학습 데이터 부족: {len(winning_numbers_str)}개")
-                                return []
-            
-            # 예측 수행
-            winning_numbers_str = [','.join(map(str, nums)) for nums in train_data]
-            sequence_length = min(50, len(winning_numbers_str))
-            recent_numbers = winning_numbers_str[-sequence_length:]
-            
-            predictions = self.lstm_predictor.predict_next_numbers(
-                recent_numbers,
-                num_predictions=10
-            )
+            history = [','.join(map(str, numbers)) for numbers in train_data]
+            if len(history) < 50:
+                return []
+            with self._lstm_training_lock:
+                predictor = self.model_cache.get_cached_model('lstm', data_hash)
+                if predictor is None or not predictor.is_trained:
+                    with tempfile.TemporaryDirectory(dir=self.model_cache.cache_dir) as folder:
+                        predictor = LSTMPredictor(model_path=os.path.join(folder, 'fold.h5'))
+                        predictor.train(history, epochs=30, batch_size=32)
+                        if not predictor.is_trained:
+                            return []
+                        self.model_cache.save_model('lstm', data_hash, predictor)
+                predictions = predictor.predict_next_numbers(history[-50:], num_predictions=10)
             
             # 결과 변환
             result = []
@@ -845,41 +835,17 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
                                        current_round: int, data_hash: str) -> List[List[int]]:
         """캐싱된 앙상블 예측"""
         try:
-            # 캐시 확인
-            cached_model = self.model_cache.get_cached_model('ensemble', data_hash)
-            
-            if cached_model:
-                self.ensemble_predictor = cached_model
-                # [FIX] 캐시된 모델은 학습 완료 상태 보장 (clear_cache에서 is_trained=False로 초기화된 경우 복구)
-                self.ensemble_predictor.is_trained = True
-                # 캐시된 모델의 scaler 상태 확인
-                if not hasattr(self.ensemble_predictor.scalers['features'], 'mean_'):
-                    logging.warning("캐시된 ensemble 모델의 scaler가 손상됨. 재학습 필요.")
-                    self.ensemble_predictor.is_trained = False
-                    cached_model = None  # 재학습 강제
-
-            if not cached_model:
-                # 모델 학습 (Thread-safe with double-check pattern)
-                if not hasattr(self, 'ensemble_predictor') or not self.ensemble_predictor:
-                    logging.warning("Ensemble predictor가 초기화되지 않았습니다.")
-                    return []
-
-                # Double-check lock pattern: check before and after acquiring lock
-                if not hasattr(self.ensemble_predictor, 'is_trained') or not self.ensemble_predictor.is_trained:
-                    with self._ensemble_training_lock:
-                        # Check again after acquiring lock (another thread might have trained)
-                        if not hasattr(self.ensemble_predictor, 'is_trained') or not self.ensemble_predictor.is_trained:
-                            logging.debug(f"[Thread {threading.current_thread().name}] Training Ensemble model...")
-                            winning_numbers_data = [','.join(map(str, numbers)) for numbers in train_data]
-                            self.ensemble_predictor.train(winning_numbers_data)
-                            self.model_cache.save_model('ensemble', data_hash, self.ensemble_predictor)
-            
-            # 예측 수행
-            winning_numbers_data = [','.join(map(str, numbers)) for numbers in train_data]
-            predictions = self.ensemble_predictor.predict_next_numbers(
-                winning_numbers_data,
-                num_predictions=10
-            )
+            history = [','.join(map(str, numbers)) for numbers in train_data]
+            with self._ensemble_training_lock:
+                predictor = self.model_cache.get_cached_model('ensemble', data_hash)
+                if predictor is None or not predictor.is_trained:
+                    with tempfile.TemporaryDirectory(dir=self.model_cache.cache_dir) as folder:
+                        predictor = EnsemblePredictor(model_dir=folder)
+                        predictor.train(history)
+                        if not predictor.is_trained:
+                            return []
+                        self.model_cache.save_model('ensemble', data_hash, predictor)
+                predictions = predictor.predict_next_numbers(history, num_predictions=10)
             
             # 결과 변환 (안전한 방식)
             result = []
@@ -923,11 +889,12 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
             n_simulations = 2000  # 10000에서 2000으로 감소
             predictions = np.zeros((n_simulations, 6), dtype=int)
             
+            rng = np.random.default_rng(int(self.model_cache.get_data_hash(train_data)[:16], 16))
             # 배치 시뮬레이션
             for i in range(0, n_simulations, 100):
                 batch_size = min(100, n_simulations - i)
                 for j in range(batch_size):
-                    predictions[i+j] = np.sort(np.random.choice(45, 6, replace=False, p=probs) + 1)
+                    predictions[i+j] = np.sort(rng.choice(45, 6, replace=False, p=probs) + 1)
             
             # 가장 빈번한 조합 찾기 (해시 기반)
             combo_counts = {}
@@ -992,8 +959,7 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
             return cached
 
         try:
-            db_manager = DatabaseManager()
-            filter_db = db_manager.combinations_db
+            filter_db = self.db_manager.combinations_db
 
             with filter_db._create_connection() as conn:
                 cursor = conn.cursor()
@@ -1027,7 +993,7 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
                 logging.debug(f"Round {round_num} has no DB pool data - using filter validator")
                 if hasattr(self, 'filter_validator') and self.filter_validator:
                     try:
-                        result = self.filter_validator.validate_winning_numbers(round_num, prediction)
+                        result = self.filter_validator.validate_winning_numbers(round_num, prediction, persist=False)
                         return result.get('passed_all_filters', True)
                     except Exception as ve:
                         logging.debug(f"Filter validator error: {ve}")
@@ -1037,9 +1003,7 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
             # Convert prediction to string format for database lookup
             pred_str = ','.join(map(str, sorted(prediction)))
 
-            # Use DatabaseManager singleton for canonical filtered pool access
-            db_manager = DatabaseManager()
-            filter_db = db_manager.combinations_db  # Use persisted combinations database
+            filter_db = self.db_manager.combinations_db
 
             # Check if combination exists in filtered pool for this round
             with filter_db._create_connection() as conn:
@@ -1058,7 +1022,7 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
             # Fallback: filter_validator 사용, validator도 실패 시 False 반환
             try:
                 if hasattr(self, 'filter_validator') and self.filter_validator:
-                    validation_result = self.filter_validator.validate_winning_numbers(round_num, prediction)
+                    validation_result = self.filter_validator.validate_winning_numbers(round_num, prediction, persist=False)
                     return validation_result.get('passed_all_filters', False)
             except Exception:
                 pass
@@ -1092,9 +1056,10 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
                     total_predictions += 1
                     
                     # 필터 검증 수행
-                    validation_result = self.filter_validator.validate_winning_numbers(
-                        round_num, pred
-                    )
+                    # A live diagnostic does not describe the historical filter,
+                    # and a prediction is never a draw to record in the live ledger.
+                    result["filter_validation_scope"] = "current_configuration_diagnostic_only"
+                    validation_result = self.filter_validator.validate_winning_numbers(round_num, pred, persist=False)
                     
                     # 필터링된 풀에 포함되는지 확인
                     is_in_pool = self._check_prediction_in_filtered_pool(pred, round_num)
@@ -1350,6 +1315,7 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
                     for match_info in pred_result['matches'][model]:
                         match_count = match_info['match_count']
                         model_metrics['match_counts'][match_count] += 1
+                        metrics['match_distribution'][match_count] += 1
                         model_metrics['total_predictions'] += 1
                         total_matches += match_count
 

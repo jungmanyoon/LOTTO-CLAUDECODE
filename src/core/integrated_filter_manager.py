@@ -8,6 +8,7 @@ from typing import Dict, List, Any, Optional
 import time
 from datetime import datetime
 import json
+from src.core.historical_match import select_match_threshold
 
 class IntegratedFilterManager:
     """
@@ -179,8 +180,8 @@ class IntegratedFilterManager:
             if not patterns:
                 # 패턴이 없으면 분석 먼저 수행
                 # [v5 FIX #2] 전체 역사 분석(기존 [:200]은 가장 오래된 200회 버그)
-                winning_numbers = self.db_manager.get_all_winning_numbers()
-                patterns = self.adaptive_filter.analyze_patterns(winning_numbers)
+                winning_numbers, round_ids = self.adaptive_filter.get_history_for_analysis(latest_round)
+                patterns = self.adaptive_filter.analyze_patterns(winning_numbers, round_ids=round_ids)
 
             # 임계값 이하 패턴들로 필터링
             low_prob_patterns = self.adaptive_filter._identify_low_probability_patterns()
@@ -295,11 +296,11 @@ class IntegratedFilterManager:
             
             # 2. 과거 당첨번호 가져오기 (전체 역사)
             # [v5 FIX #2] 전체 역사 분석(기존 [:200]은 가장 오래된 200회 버그)
-            winning_numbers = self.db_manager.get_all_winning_numbers()
+            winning_numbers, round_ids = self.adaptive_filter.get_history_for_analysis(new_round)
             logging.info(f"2단계: 전체 {len(winning_numbers)}개 당첨번호로 패턴 분석")
             
             # 3. 적응형 필터로 패턴 분석
-            patterns = self.adaptive_filter.analyze_patterns(winning_numbers)
+            patterns = self.adaptive_filter.analyze_patterns(winning_numbers, round_ids=round_ids)
             
             # 패턴 통계 로깅
             self._log_pattern_statistics(patterns)
@@ -422,10 +423,11 @@ class IntegratedFilterManager:
         
         # match 패턴
         if 'match' in patterns:
-            logging.info("  번호 일치 분포:")
+            logging.info("  과거 전체와 최대 일치 분포 (전체 회차 기준):")
+            match_threshold = select_match_threshold(patterns['match'], self.probability_threshold)
             for count, pct in sorted(patterns['match'].items()):
-                status = "제외" if pct <= self.probability_threshold else "유지"
-                logging.info(f"    {count}개: {pct:.2f}% [{status}]")
+                status = "제외" if int(count) >= match_threshold else "유지"
+                logging.info(f"    최대 {count}개: {pct:.6f}% [{status}]")
         
         # 홀짝 패턴
         if 'odd_even' in patterns:
@@ -563,8 +565,8 @@ class IntegratedFilterManager:
             # 1. 패턴 재분석
             logging.info("[통합 필터] 1단계: 패턴 재분석 중...")
             # [v5 FIX #2] 전체 역사 분석(기존 [:200]은 가장 오래된 200회 버그)
-            winning_numbers = self.db_manager.get_all_winning_numbers()
-            patterns = self.adaptive_filter.analyze_patterns(winning_numbers)
+            winning_numbers, round_ids = self.adaptive_filter.get_history_for_analysis(round_num)
+            patterns = self.adaptive_filter.analyze_patterns(winning_numbers, round_ids=round_ids)
             self.db_manager.save_pattern_analysis(round_num, patterns)
             logging.info(f"[통합 필터] [O] 패턴 재분석 완료: {len(patterns)}개 패턴")
 

@@ -115,22 +115,22 @@ class TestMLInference:
 
         assert elapsed < 1.0, f"Monte Carlo initialization too slow: {elapsed:.2f}s"
 
-    def test_ensemble_initialization_benchmark(self):
+    def test_ensemble_initialization_benchmark(self, tmp_path):
         """Ensemble 초기화 성능 테스트 (<1s)"""
         from src.ml.ensemble_predictor import EnsemblePredictor
 
         start_time = time.time()
-        predictor = EnsemblePredictor()
+        predictor = EnsemblePredictor(model_dir=str(tmp_path / "ensemble"))
         elapsed = time.time() - start_time
 
         assert elapsed < 1.0, f"Ensemble initialization too slow: {elapsed:.2f}s"
 
-    def test_lstm_initialization_benchmark(self):
+    def test_lstm_initialization_benchmark(self, tmp_path):
         """LSTM 초기화 성능 테스트 (<2s)"""
         from src.ml.lstm_predictor import LSTMPredictor
 
         start_time = time.time()
-        predictor = LSTMPredictor()
+        predictor = LSTMPredictor(model_path=str(tmp_path / "lstm.h5"))
         elapsed = time.time() - start_time
 
         assert elapsed < 2.0, f"LSTM initialization too slow: {elapsed:.2f}s"
@@ -369,30 +369,21 @@ class TestImportPerformance:
 
     def test_core_module_import_benchmark(self):
         """핵심 모듈 import 성능 테스트"""
-        import importlib
-        import sys
+        import subprocess
 
-        modules_to_test = [
-            'src.core.db_manager',
-            'src.core.threshold_manager',
-            'src.utils.config_manager',
-        ]
-
-        # 모듈 언로드 (이미 로드된 경우)
-        for mod in list(sys.modules.keys()):
-            if mod.startswith('src.'):
-                try:
-                    del sys.modules[mod]
-                except:
-                    pass
-
-        start_time = time.time()
-        for module_name in modules_to_test:
-            try:
-                importlib.import_module(module_name)
-            except ImportError:
-                pass  # 의존성 문제 무시
-        elapsed = time.time() - start_time
+        # Import in a fresh interpreter. Evicting src.* from this interpreter
+        # disconnects modules already collected by pytest from later imports.
+        before = {name: mod for name, mod in sys.modules.items() if name.startswith("src.")}
+        script = (
+            "import time; start = time.perf_counter(); "
+            "import src.core.db_manager, src.core.threshold_manager, src.utils.config_manager; "
+            "print(time.perf_counter() - start)"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=project_root, check=True, capture_output=True, text=True, timeout=60
+        )
+        elapsed = float(result.stdout.splitlines()[-1])
+        assert all(sys.modules.get(name) is module for name, module in before.items())
 
         # 핵심 모듈 import가 5초 이내
         assert elapsed < 5.0, f"Module imports too slow: {elapsed:.2f}s"

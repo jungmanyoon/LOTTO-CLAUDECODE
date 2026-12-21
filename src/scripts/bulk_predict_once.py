@@ -1,19 +1,10 @@
 # -*- coding: utf-8 -*-
+"""정식 경로에서 다음 회차 예측 5세트를 생성하고 로컬 DB에 누적한다.
+
+보정 모드는 현재 이력으로 학습한 후보 순위와 정책 시드를 사용한다.
+기존 점수 모드만 동일 회차의 주간 보조 신호를 재사용할 수 있다.
 """
-[정식 예측 대량 생성 2026-07-04] 다음 회차 예측 5세트를 '정식 예측 기능 그대로' 1회 생성/저장.
-
-용도(사용자 확정): 사람들이 이 많은 예측 중에서 골라 실제 로또를 구매한다. 따라서 '아무 번호'가
-아니라 프로그램의 정식 예측 경로(극단성 풀 8.14M 채점 -> 1.5M -> 다양성 5장 선택 + ML 보조신호)를
-그대로 사용한다. GitHub Actions bulk-predict.yml 이 정해진 간격으로 호출 -> 정식 예측을 대량 누적.
-
-[정식 100% 재현 - 경량 방식] 주간 작업(main.py)이 저장한 ML 보조신호(data/ml_signal.json, 45번호
-선호도 벡터)를 로드해 predict(ml_signal=...)로 주입한다. ML 신호는 회차 고정=결정적이라, 매번
-LSTM/앙상블을 재실행하지 않고도 주간 정식 예측과 동일한 방식(ML 포함)으로 5세트를 만든다.
-(신호 파일이 없거나 회차 불일치면 극단풀+다양성만 = 대시보드 '새 예측 생성' 버튼과 동일.)
-
-경량: 극단성 풀 채점 + 다양성 선택 + 저장된 ML 신호 주입(numpy 기반, TF/모델 재학습 없음).
-중복 조합은 PredictionTracker.save_predictions 의 중복 가드로 스킵(서로 다른 조합만 누적).
-"""
+import logging
 import os
 import sys
 import time
@@ -23,49 +14,54 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '3')
 
-import logging
-logging.getLogger().setLevel(logging.WARNING)
+
+def _weekly_signal(next_round):
+    import json
+    import numpy as np
+
+    path = os.path.join(ROOT, 'data', 'ml_signal.json')
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding='utf-8') as handle:
+            record = json.load(handle)
+        if int(record.get('round', -1)) == next_round:
+            signal = np.array(record.get('signal'), dtype=np.float64)
+            if signal.shape == (45,) and np.isfinite(signal).all():
+                return signal
+    except (AttributeError, OSError, TypeError, ValueError) as exc:
+        logging.warning("[bulk] 주간 보조 신호 생략: %s", exc)
+    return None
 
 
 def main():
     from src.core.db_manager import DatabaseManager
-    from src.core.extremeness_pool_predictor import ExtremenessPoolPredictor
+    from src.core.pool_prediction_factory import get_pool_predictor
     from src.core.prediction_tracker import PredictionTracker
+    from src.core.prediction_guard import SalesClosedError, check_sales_window, verify_prediction_round
 
     db = DatabaseManager()
     latest = db.get_last_round()
     next_round = int(latest) + 1
-
-    # [2026-09-27] 판매가 마감된 회차 번호로는 발행하지 않는다. 토 20:00 이후 새 당첨번호가 DB에
-    # 들어오기 전에는 next_round 가 방금 추첨이 끝난 회차를 가리킨다(1243회: 추첨 뒤 22시대 발행분이 섞였다).
-    from src.automation.draw_clock import sales_closed_for
-    closed, close_at = sales_closed_for(next_round)
-    if closed:
-        print(f"[bulk] {next_round}회 판매 마감({close_at:%m-%d %H:%M} KST) 뒤라 발행하지 않습니다 "
-              f"- 새 당첨번호 반영 후 다음 회차로 발행")
+    try:
+        check_sales_window(db, latest)
+    except SalesClosedError:
+        # 토 20:00 이후 새 당첨번호가 DB에 들어오기 전에는 next_round 가 방금 추첨이 끝난 회차다.
+        # 매시 예약이 이 시간대에 켜지는 것은 정상이므로 실패가 아니라 건너뜀으로 끝낸다.
+        print(f"[bulk] {next_round}회 판매 마감 뒤라 발행하지 않습니다 - 새 당첨번호 반영 후 다음 회차로 발행")
         return
 
-    epp = ExtremenessPoolPredictor(db)
-    epp.build_pool()  # 캐시(회차+K+가중치 동일) 있으면 즉시, 없으면 8.14M 채점(clean 약 1-2분)
+    epp = get_pool_predictor(db)
+    epp.build_pool()  # 최신 당첨 이력/정책을 확인한 뒤 동일 입력의 생존 풀 캐시를 재사용한다.
 
-    # [2026-07-04] 정식 예측 100% 재현: 주간 작업이 저장한 ML 보조신호(45벡터)를 로드해 주입한다.
-    # ML 신호는 회차 고정=결정적이라, 주간 1회 계산분을 그 회차 내내 재사용해 ML 모델 재실행 없이
-    # 정식(ML 포함) 예측을 그대로 만든다. 신호가 없거나 회차 불일치면 극단풀+다양성만(즉석 예측과 동일).
-    ml_signal = None
-    try:
-        import json
-        import numpy as np
-        sig_path = os.path.join(ROOT, 'data', 'ml_signal.json')
-        if os.path.exists(sig_path):
-            with open(sig_path, 'r', encoding='utf-8') as f:
-                _sd = json.load(f)
-            if int(_sd.get('round', -1)) == next_round and _sd.get('signal'):
-                ml_signal = np.array(_sd['signal'], dtype=np.float64)
-                print(f"[bulk] 정식 ML 신호 로드(round={next_round}) - 정식 예측 재현")
-            else:
-                print(f"[bulk] ML 신호 회차 불일치(저장 {_sd.get('round')} != 예측 {next_round}) - 극단풀만")
-    except Exception as _me:
-        print(f"[bulk] ML 신호 로드 생략({_me}) - 극단풀+다양성만")
+    selection = (getattr(epp, '_historical_policy', None) or {}).get('candidate_selection', {})
+    if selection.get('method') == 'calibrated':
+        seed = epp._historical_policy['effective_configuration']['auto-seed']
+        ml_signal = None
+        print(f"[bulk] 보정 후보 순위 적용 ({selection['mode']}, 기준 {latest}회)")
+    else:
+        seed = int(time.time() * 1000) % 2_000_000
+        ml_signal = _weekly_signal(next_round)
 
     tracker = PredictionTracker()
 
@@ -76,17 +72,16 @@ def main():
     # 필요한 상태(predictions.db)는 매 실행 체크아웃/커밋되므로 추가 인프라 비용이 0이다.
     prior = tracker.get_issued_combos(next_round)
     if prior:
-        print(f"[bulk] {next_round}회 기발행 {len(prior)}장 반영 -> 겹치지 않는 영역 우선 선택")
+        print(f"[bulk] {next_round}회 기발행 {len(prior)}장 중복 제외")
 
-    # 매 실행 다른 seed -> 풀 안에서 다른 다양성 조합 5세트 (풀은 동일, 비용 없음)
-    seed = int(time.time() * 1000) % 2_000_000
     preds = epp.predict(num_sets=5, seed=seed, ml_signal=ml_signal, prior_tickets=prior)
-    if not preds:
-        print("[bulk] 예측 생성 실패(빈 결과) - 저장 생략")
-        return
+    if not preds or len(preds) != 5 or len({tuple(sorted(p['numbers'])) for p in preds}) != 5:
+        raise RuntimeError("[bulk] 서로 다른 예측 5세트를 확보하지 못했습니다")
 
     # replace=False + 중복 조합 가드 -> 이미 있는 조합은 스킵, 신규만 누적
-    tracker.save_predictions(next_round, preds, replace=False)
+    next_round = verify_prediction_round(db, latest, preds, getattr(epp, '_historical_policy', None))
+    if not tracker.save_predictions(next_round, preds, replace=False, require_new=True):
+        raise RuntimeError(f"[bulk] {next_round}회 예측 저장 실패")
 
     # 커버 진행 상황을 로그로 남긴다(전역 커버가 실제로 작동하는지 배포 후 확인용).
     try:
@@ -101,8 +96,9 @@ def main():
     except Exception as e:
         print(f"[커버] 진행 상황 계산 생략({e})")
 
-    print(f"[bulk] {next_round}회 예측 5세트 생성/저장 시도 완료 (seed={seed})")
+    print(f"[bulk] {next_round}회 예측 저장 처리 완료 (seed={seed})")
 
 
 if __name__ == '__main__':
+    logging.basicConfig(level=logging.WARNING)
     main()

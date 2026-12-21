@@ -7,6 +7,7 @@ import os
 from tqdm import tqdm
 import math
 import time
+from itertools import combinations as number_combinations, islice
 
 # LottoValidator 클래스 가져오기 (encode_combination과 decode_combination을 위해)
 from src.utils.validators import LottoValidator
@@ -15,17 +16,13 @@ from src.utils.constants import LottoConstants
 class LottoNumbersDB(BaseDatabase):
     """당첨 번호 데이터베이스"""
 
-    # 인메모리 캐시 (클래스 레벨)
-    _winning_numbers_cache = None
-    _winning_numbers_with_bonus_cache = None
-    _cache_round = None  # 캐시 시점의 최신 회차
+    # Share only a generation counter, never rows from another database.
+    _cache_generation = 0
 
     @classmethod
     def invalidate_cache(cls):
         """캐시 무효화 (새 회차 추가 시 호출)"""
-        cls._winning_numbers_cache = None
-        cls._winning_numbers_with_bonus_cache = None
-        cls._cache_round = None
+        cls._cache_generation += 1
 
     def _initialize_database(self):
         with self._create_connection() as conn:
@@ -144,15 +141,17 @@ class LottoNumbersDB(BaseDatabase):
     def get_all_winning_numbers(self) -> List[str]:
         """모든 당첨 번호 목록 조회 (인메모리 캐시 활용)"""
         # 캐시 히트 시 DB 조회 생략
-        if LottoNumbersDB._winning_numbers_cache is not None:
-            return list(LottoNumbersDB._winning_numbers_cache)
+        generation = self._cache_generation
+        cached = getattr(self, "_winning_numbers_cache", None)
+        if cached and cached[0] == generation:
+            return list(cached[1])
         try:
             with self._create_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT numbers FROM lotto_numbers ORDER BY round")
                 result = [row[0] for row in cursor.fetchall()]
                 # 캐시 저장
-                LottoNumbersDB._winning_numbers_cache = result
+                self._winning_numbers_cache = (generation, result)
                 return list(result)
         except Exception as e:
             logging.error(f"당첨 번호 조회 중 오류 발생: {str(e)}")
@@ -289,8 +288,10 @@ class LottoNumbersDB(BaseDatabase):
         # 캐시 히트 시 DB 조회 생략 (자매 메서드 get_all_winning_numbers와 동일 패턴 - db-2)
         # 라이브 프로세스의 모든 보너스 쓰기경로(insert_numbers[_with_bonus])가 invalidate_cache로
         # 자동 무효화하므로 인프로세스 정합성 보장. 내부 튜플은 불변이라 얕은복사(list)로 안전.
-        if LottoNumbersDB._winning_numbers_with_bonus_cache is not None:
-            return list(LottoNumbersDB._winning_numbers_with_bonus_cache)
+        generation = self._cache_generation
+        cached = getattr(self, "_winning_numbers_with_bonus_cache", None)
+        if cached and cached[0] == generation:
+            return list(cached[1])
         try:
             with self._create_connection() as conn:
                 cursor = conn.cursor()
@@ -307,7 +308,7 @@ class LottoNumbersDB(BaseDatabase):
                     numbers.append(bonus)  # 보너스 번호를 7번째 요소로 추가
                     results.append((round_num, tuple(numbers)))
                 # 캐시 저장
-                LottoNumbersDB._winning_numbers_with_bonus_cache = results
+                self._winning_numbers_with_bonus_cache = (generation, results)
                 return list(results)
         except Exception as e:
             logging.error(f"보너스 포함 당첨번호 조회 중 오류: {e}")
@@ -752,105 +753,67 @@ class CombinationsDB(BaseDatabase):
         """모든 조합 가져오기"""
         return self.get_base_combinations()
     
-    def get_filtered_combinations(self) -> List[str]:
-        """필터링된 조합 가져오기 (필터 테이블에서)"""
-        try:
-            with self._create_connection() as conn:
-                cursor = conn.cursor()
-                
-                # filtered_combinations 테이블이 있는지 확인
-                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='filtered_combinations'")
-                if not cursor.fetchone():
-                    logging.warning("filtered_combinations 테이블이 없습니다. 기본 조합을 반환합니다.")
-                    # 전체 조합 반환
-                    mode = self._get_storage_mode()
-                    if mode == 'optimized':
-                        query = "SELECT combination_blob FROM base_combinations_optimized"
-                    else:
-                        query = "SELECT combination FROM base_combinations"
-                        
-                    cursor.execute(query)
-                    result = cursor.fetchall()
-                    
-                    combinations = []
-                    for row in result:
-                        try:
-                            if mode == 'optimized':
-                                # blob에서 비트맵으로 변환 후 디코딩
-                                from ..utils.validators import LottoValidator
-                                bitmap = LottoValidator.bytes_to_bitmap(row[0])
-                                numbers = LottoValidator.decode_combination(bitmap)
-                                combinations.append(LottoValidator.combination_to_str(numbers))
-                            else:
-                                # 문자열 그대로 사용
-                                combinations.append(row[0])
-                        except Exception as e:
-                            logging.error(f"조합 변환 중 오류 발생: {str(e)}")
-                    
-                    return combinations
-                
-                # 필터링된 조합 가져오기
-                cursor.execute("SELECT combination FROM filtered_combinations")
-                result = cursor.fetchall()
-                
-                return [row[0] for row in result]
-        except Exception as e:
-            logging.error(f"필터링된 조합 조회 중 오류: {str(e)}")
-            return []
+    @staticmethod
+    def _resolve_filtered_snapshot(connection, round_num: Optional[int]) -> Optional[int]:
+        """Resolve one snapshot; never interpret an omitted round as all history."""
+        if round_num is not None:
+            if isinstance(round_num, bool) or not isinstance(round_num, int) or round_num < 1:
+                raise ValueError("round_num must be a positive integer or None")
+            return round_num
+        row = connection.execute("SELECT MAX(round) FROM filtered_combinations").fetchone()
+        return row[0] if row and row[0] is not None else None
 
-    def get_filtered_combinations_generator(self, batch_size: int = 50000):
-        """필터링된 조합을 제너레이터로 반환 (메모리 효율적)"""
-        try:
-            with self._create_connection() as conn:
-                cursor = conn.cursor()
+    def get_filtered_combinations_generator(self, batch_size: int = 50000, round_num: Optional[int] = None):
+        """Yield batches from the specified or latest snapshot, raising on read failure.
 
-                # filtered_combinations 테이블 존재 확인
-                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='filtered_combinations'")
-                if not cursor.fetchone():
-                    logging.warning("filtered_combinations 테이블이 없습니다.")
-                    return
+        Snapshot resolution, counting and reading share one read transaction.
+        Consumers must not interpret a failed stream as a complete candidate pool.
+        """
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer")
+        with self._create_connection() as connection:
+            connection.execute("BEGIN")
+            selected_round = self._resolve_filtered_snapshot(connection, round_num)
+            if selected_round is None:
+                return
+            total_count = connection.execute(
+                "SELECT COUNT(*) FROM filtered_combinations WHERE round = ?", (selected_round,)
+            ).fetchone()[0]
+            logging.info(
+                "필터 결과 읽기: 회차 %s 하나, %s개 조합, 배치 크기 %s",
+                selected_round, f"{total_count:,}", f"{batch_size:,}",
+            )
+            cursor = connection.execute(
+                "SELECT combination FROM filtered_combinations WHERE round = ? ORDER BY combination",
+                (selected_round,),
+            )
+            read_count = 0
+            while True:
+                rows = cursor.fetchmany(batch_size)
+                if not rows:
+                    break
+                read_count += len(rows)
+                yield [row[0] for row in rows]
+            if read_count != total_count:
+                raise RuntimeError(f"Incomplete filtered snapshot: expected {total_count}, read {read_count}")
 
-                # 전체 개수 확인
-                cursor.execute("SELECT COUNT(*) FROM filtered_combinations")
-                total_count = cursor.fetchone()[0]
+    @staticmethod
+    def get_unfiltered_combinations_generator(batch_size: int = 50000):
+        """Enumerate the complete 6/45 universe without relying on filtered snapshots.
 
-                if total_count == 0:
-                    logging.info("필터링된 조합이 없습니다.")
-                    return
-
-                logging.info(f"스트림 처리 시작: {total_count:,}개 조합, 배치 크기: {batch_size:,}")
-
-                # 배치 단위로 처리
-                offset = 0
-                while offset < total_count:
-                    cursor.execute(
-                        "SELECT combination FROM filtered_combinations LIMIT ? OFFSET ?",
-                        (batch_size, offset)
-                    )
-
-                    batch = cursor.fetchall()
-                    if not batch:
-                        break
-
-                    # 메모리 사용량 체크
-                    import psutil
-                    memory_percent = psutil.virtual_memory().percent
-
-                    if memory_percent > 85:
-                        logging.warning(f"메모리 사용률 높음 ({memory_percent:.1f}%), 배치 크기 축소")
-                        batch_size = max(10000, batch_size // 2)
-
-                    yield [row[0] for row in batch]
-                    offset += len(batch)
-
-                    # 진행률 로깅
-                    progress = (offset / total_count) * 100
-                    if offset % (batch_size * 10) == 0:  # 10배치마다
-                        logging.info(f"스트림 진행률: {progress:.1f}% ({offset:,}/{total_count:,})")
-
-        except Exception as e:
-            logging.error(f"조합 스트림 생성 중 오류: {str(e)}")
-            return
+        A relaxed rule must be able to restore tickets removed by an older rule.
+        Mathematical enumeration also avoids accepting a partially populated base table.
+        """
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer")
+        source = number_combinations(
+            range(LottoConstants.MIN_NUMBER, LottoConstants.MAX_NUMBER + 1), LottoConstants.COMBINATION_SIZE
+        )
+        while True:
+            batch = [",".join(map(str, numbers)) for numbers in islice(source, batch_size)]
+            if not batch:
+                return
+            yield batch
 
     def get_base_combinations(self) -> List[str]:
         """기본 로또 조합 조회"""
@@ -1019,33 +982,17 @@ class CombinationsDB(BaseDatabase):
             return False
 
     def get_filtered_combinations_count(self, round_num: int = None) -> int:
-        """필터링된 조합 개수만 반환 (메모리 효율적)
+        """Count the specified snapshot, or the latest snapshot when omitted."""
+        with self._create_connection() as connection:
+            connection.execute("BEGIN")
+            selected_round = self._resolve_filtered_snapshot(connection, round_num)
+            if selected_round is None:
+                return 0
+            return connection.execute(
+                "SELECT COUNT(*) FROM filtered_combinations WHERE round = ?", (selected_round,)
+            ).fetchone()[0]
 
-        Args:
-            round_num: 회차 번호 (옵션)
-
-        Returns:
-            int: 필터링된 조합 개수
-        """
-        try:
-            with self._create_connection() as connection:
-                cursor = connection.cursor()
-
-                if round_num:
-                    cursor.execute("SELECT COUNT(*) FROM filtered_combinations WHERE round = ?", (round_num,))
-                else:
-                    cursor.execute("SELECT COUNT(*) FROM filtered_combinations")
-
-                result = cursor.fetchone()
-                count = result[0] if result else 0
-                logging.debug(f"[필터 개수] {self.filter_name}, 회차: {round_num}, 개수: {count:,}")
-                return count
-
-        except Exception as e:
-            logging.error(f"조합 개수 조회 오류: {self.filter_name}, {str(e)}")
-            return 0
-
-    def get_filtered_combinations(self, round_num: int) -> List[str]:
+    def get_filtered_combinations(self, round_num: Optional[int] = None) -> List[str]:
         """필터링된 조합 조회
         
         Args:
@@ -1054,25 +1001,8 @@ class CombinationsDB(BaseDatabase):
         Returns:
             List[str]: 필터링된 조합 목록
         """
-        try:
-            # DB 연결 - context manager 사용
-            with self._create_connection() as connection:
-                cursor = connection.cursor()
-                
-                # 데이터 조회
-                cursor.execute("SELECT combination FROM filtered_combinations WHERE round = ?", (round_num,))
-                result = cursor.fetchall()
-                
-                # 결과 변환
-                combinations = [row[0] for row in result]
-                
-                logging.debug(f"[필터 디버그] 필터링된 조합 조회 성공: {self.filter_name}, 회차: {round_num}, 총 {len(combinations):,}개")
-                return combinations
-            
-        except Exception as e:
-            logging.error(f"필터링된 조합 조회 실패: {self.filter_name}, 회차: {round_num}, 오류: {str(e)}")
-            logging.exception(e)
-            return []
+        return [combination for batch in self.get_filtered_combinations_generator(round_num=round_num)
+                for combination in batch]
             
     def get_excluded_combinations(self, round_num: int) -> List[str]:
         """제외된 조합 조회

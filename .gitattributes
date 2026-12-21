@@ -1,0 +1,2 @@
+# 바이트 단위로 고정한 기준 구현. 시험이 SHA-256을 대조하므로 줄바꿈을 변환하지 않는다.
+tests/fixtures/diversity_selector_scalar_reference.py -text

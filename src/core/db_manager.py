@@ -236,6 +236,13 @@ class DatabaseManager:
         """모든 로또 번호 데이터 조회"""
         return self.lotto_db.get_all_numbers()
 
+    def has_complete_draw_history(self, cutoff: int) -> bool:
+        """Detect holes even when a later draw was saved by a parallel fetch."""
+        if not cutoff or cutoff < 1:
+            return False
+        rounds = {row[0] for row in self.get_all_numbers() if 1 <= row[0] <= cutoff}
+        return len(rounds) == cutoff
+
     def get_numbers_by_round(self, round_num: int) -> Optional[Tuple[int, str, str]]:
         """특정 회차의 로또 번호 데이터 조회"""
         return self.lotto_db.get_numbers_by_round(round_num)

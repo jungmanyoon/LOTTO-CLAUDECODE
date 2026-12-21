@@ -9,6 +9,12 @@ import logging
 import sys
 import os
 import random
+import tempfile
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
 
 # 프로젝트 루트 경로 추가
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -18,6 +24,8 @@ from src.core.filter_manager import FilterManager
 from src.ml.lstm_predictor import LSTMPredictor
 from src.ml.ensemble_predictor import EnsemblePredictor
 from src.backtesting.optimized_backtesting_framework import OptimizedBacktestingFramework
+from src.core.performance_stats_manager import PerformanceStatsManager
+from src.monitoring.ensemble_monitor import EnsemblePerformanceMonitor
 
 # main.py에서 개선된 함수 import
 # (extract_combination_features/calculate_similarity_score/find_similar_combinations는
@@ -98,15 +106,20 @@ def test_relaxed_filter_for_ml():
     return True
 
 
-def test_backtesting_with_filtered_pool():
+def test_backtesting_with_filtered_pool(tmp_path, monkeypatch):
     """백테스팅에서 필터링 풀 포함률 측정 테스트"""
     print("\n[테스트 5] 백테스팅 필터링 풀 포함률 측정")
     print("=" * 50)
     
     db_manager = DatabaseManager()
     
-    # 백테스팅 프레임워크 초기화
-    backtest = OptimizedBacktestingFramework(db_manager, enable_fractal=False)
+    # Redirect the constructor as well as the write. Even an empty stats DB
+    # would otherwise be created in the application's data directory.
+    stats = PerformanceStatsManager(str(tmp_path / "data" / "performance_stats.db"))
+    with patch("src.backtesting.optimized_backtesting_framework.PerformanceStatsManager", return_value=stats):
+        backtest = OptimizedBacktestingFramework(db_manager, enable_fractal=False)
+    assert backtest.db_manager is db_manager
+    assert backtest.performance_stats_manager is stats
     
     # 최근 10회차 백테스팅
     latest_round = db_manager.get_last_round()
@@ -115,8 +128,47 @@ def test_backtesting_with_filtered_pool():
     
     print(f"백테스팅 범위: {start_round}회차 ~ {end_round}회차")
     
-    # 백테스팅 실행
+    monkeypatch.setattr(backtest, "state_file", str(tmp_path / "state.json"))
+    monkeypatch.setattr(backtest.model_cache, "cache_dir", str(tmp_path))
+    (tmp_path / "results").mkdir()
+    monitor_file = tmp_path / "results" / "ensemble_performance.json"
+    monitor = EnsemblePerformanceMonitor(monitor_file)
+    monkeypatch.setattr(
+        "src.backtesting.optimized_backtesting_framework.get_ensemble_monitor", lambda: monitor
+    )
+    save_json = backtest._save_backtest_results
+
+    def save_in_scratch(results):
+        # The synchronous writer uses a path relative to the working directory.
+        with monkeypatch.context() as sink:
+            sink.chdir(tmp_path)
+            save_json(results)
+
+    monkeypatch.setattr(backtest, "_save_backtest_results", save_in_scratch)
     results = backtest.run_backtest(start_round, end_round, window_size=50)
+    assert not results.get('cancelled')
+    assert [row['round'] for row in results['predictions']] == list(range(start_round, end_round + 1))
+    for row in results['predictions']:
+        assert not row.get('incomplete_models') and not row.get('error')
+        assert row['train_range'][1] < row['round']
+        validation = row["filter_validation"]
+        assert validation and set(validation) == set(row["predictions"])
+        for model, picks in row["predictions"].items():
+            assert picks and [item["prediction"] for item in validation[model]["validations"]] == picks
+        assert 0 <= row['filtered_pool_inclusion_rate'] <= 100
+    report, = (tmp_path / "results").glob("backtest_results_optimized_*.json")
+    saved = json.loads(report.read_text(encoding="utf8"))
+    assert [row["round"] for row in saved["predictions"]] == list(range(start_round, end_round + 1))
+    ensemble_count = sum(len(row["predictions"]["ensemble"]) for row in results["predictions"])
+    assert monitor.statistics["total_predictions"] == ensemble_count
+    if ensemble_count >= monitor._flush_interval:
+        assert json.loads(monitor_file.read_text(encoding="utf8"))["statistics"]["total_predictions"] == (
+            ensemble_count - ensemble_count % monitor._flush_interval
+        )
+    with closing(sqlite3.connect(stats.db_path)) as conn:
+        assert conn.execute("SELECT test_start_round, test_end_round FROM backtest_sessions").fetchall() == [
+            (start_round, end_round)
+        ]
     
     # 필터링 풀 포함률 확인
     if 'predictions' in results and results['predictions']:
@@ -139,6 +191,38 @@ def test_backtesting_with_filtered_pool():
             else:
                 print("[O] 필터링 풀 포함률 측정 완료")
     
+
+
+def test_ensemble_monitor_restart_and_retry(tmp_path):
+    import numpy as np
+
+    path = tmp_path / "ensemble.json"
+    monitor = EnsemblePerformanceMonitor(path)
+    pick = np.array([1, 2, 3, 4, 5, 6], dtype=np.int64)
+    actual = np.array([1, 2, 11, 12, 13, 14], dtype=np.int32)
+    for i in range(50):
+        monitor.record_prediction(pick, actual, np.int64(i + 1))
+    original = path.read_bytes()
+    assert json.loads(original)["statistics"]["match_distribution"]["2"] == 50
+    restored = EnsemblePerformanceMonitor(path)
+    assert restored.statistics["match_distribution"][2] == 50
+    restored._flush_interval = 1
+    with patch("src.monitoring.ensemble_monitor.os.replace", side_effect=PermissionError("busy")):
+        restored.record_prediction(pick, actual, 51)
+    assert path.read_bytes() == original
+    assert restored._records_since_flush == 1
+    restored.record_prediction(pick, actual, 52)
+    after = EnsemblePerformanceMonitor(path)
+    assert after.statistics["match_distribution"][2] == after.statistics["total_predictions"] == 52
+    assert after.performance_history[-1]["prediction"] == pick.tolist()
+    assert not path.with_suffix(".json.tmp").exists()
+
+
+def _run_filtered_pool_standalone():
+    from pytest import MonkeyPatch
+
+    with tempfile.TemporaryDirectory(prefix="filtered-pool-test-") as scratch, MonkeyPatch.context() as changes:
+        test_backtesting_with_filtered_pool(Path(scratch), changes)
     return True
 
 
@@ -150,7 +234,7 @@ def run_all_tests():
     
     tests = [
         ("ML용 완화된 필터", test_relaxed_filter_for_ml),
-        ("백테스팅 필터링 풀", test_backtesting_with_filtered_pool),
+        ("백테스팅 필터링 풀", _run_filtered_pool_standalone),
     ]
     
     results = []

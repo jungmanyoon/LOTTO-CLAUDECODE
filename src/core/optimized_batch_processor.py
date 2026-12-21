@@ -131,7 +131,7 @@ class OptimizedBatchProcessor:
             logging.info("\n" + "="*60)
             logging.info("[배치 처리] 완료")
             logging.info(f"  - 처리 시간: {duration:.1f}초")
-            logging.info(f"  - 처리 속도: {total_count/duration:.0f}개/초")
+            logging.info(f"  - 처리 속도: {total_count/max(duration, 1e-3):.0f}개/초")
             logging.info(f"  - 제외율: {result['exclusion_rate']:.1f}%")
             logging.info(f"  - 최대 메모리: {result['max_memory']:.1f}%")
             logging.info("="*60)

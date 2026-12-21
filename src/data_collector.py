@@ -7,6 +7,11 @@ import time
 import re
 from tqdm import tqdm
 from typing import Dict, Any, Optional, List, Tuple
+from datetime import datetime
+
+class DrawSyncError(RuntimeError):
+    """Official draw data could not be synchronized in the current cycle."""
+
 
 class DataCollector:
     def __init__(self, db_manager=None, meta_manager=None, lotto_numbers_db=None):
@@ -16,6 +21,15 @@ class DataCollector:
         # 2025년 동행복권 사이트 개편으로 새 API 사용
         self.api_url = 'https://www.dhlottery.co.kr/lt645/selectPstLt645Info.do'
         self.base_url = 'https://www.dhlottery.co.kr/gameResult.do?method=byWin'  # 레거시 (폴백용)
+        self.last_fetch_status = 'not_started'
+        self.last_fetch_error = None
+
+    def fetch_lotto_data_or_raise(self, max_retries=3):
+        """Automation entry point: an unchanged current DB succeeds; a failed sync does not."""
+        updated = self.fetch_lotto_data(max_retries=max_retries)
+        if self.last_fetch_status in ('failed', 'partial_failure'):
+            raise DrawSyncError(self.last_fetch_error or 'Official draw synchronization failed')
+        return updated
 
     def fetch_lotto_data(self, max_retries=3):
         """로또 당첨 번호와 날짜를 웹사이트에서 크롤링하여 데이터베이스에 저장
@@ -29,12 +43,16 @@ class DataCollector:
         (manual_update_winning_numbers.py:56은 반환값을 기대하는데 항상 None을 받아
          수집에 성공해도 '업데이트 실패' 거짓 경고를 냈다 - 함께 해소된다.)
         """
+        self.last_fetch_status = 'running'
+        self.last_fetch_error = None
         try:
             logging.info("\n[1단계] 최신 회차 정보 확인 중...")
             latest_round = self.get_latest_round()
             if latest_round is None:
                 logging.error("최신 회차 번호를 가져오지 못했습니다. "
                               "(동행복권 API 응답 없음/형식 변경 의심 - 수집을 건너뜁니다)")
+                self.last_fetch_status = 'failed'
+                self.last_fetch_error = '최신 공식 회차 조회 실패: 이전 DB로 수집 성공을 표시할 수 없습니다.'
                 return False
 
             # 마지막으로 저장된 회차 확인
@@ -42,14 +60,22 @@ class DataCollector:
             logging.info(f"- 웹사이트 최신 회차: {latest_round}")
             logging.info(f"- DB 저장된 마지막 회차: {last_saved_round}")
 
-            if last_saved_round >= latest_round:
+            # MAX(round) alone misses holes left by a partially failed parallel fetch.
+            # Only request absent rows, preserving every existing historical record.
+            existing_rounds = set()
+            if last_saved_round:
+                existing_rounds = {int(row[0]) for row in self.db_manager.get_all_numbers()}
+                if not existing_rounds or max(existing_rounds) != last_saved_round:
+                    raise RuntimeError('Cannot safely identify missing draws: database history read was incomplete')
+            pending_rounds = [rnd for rnd in range(1, int(latest_round) + 1) if rnd not in existing_rounds]
+            if not pending_rounds:
                 logging.info("\n[작업 완료] 데이터가 이미 최신 상태입니다.")
                 logging.info("="*60)
+                self.last_fetch_status = 'already_current'
                 return False
 
-            start_round = (last_saved_round + 1) if last_saved_round else 1
-            remaining_rounds = latest_round - start_round + 1
-            logging.info(f"- 수집 필요 회차: {remaining_rounds}회 ({start_round}회 → {latest_round}회)")
+            remaining_rounds = len(pending_rounds)
+            logging.info(f"- 수집 필요 회차: {remaining_rounds}회 ({pending_rounds[0]}회 → {pending_rounds[-1]}회)")
 
             logging.info("\n[2단계] 데이터 수집 시작...")
             
@@ -64,9 +90,8 @@ class DataCollector:
                     unit="회차",
                     file=sys.stdout) as pbar:
                 
-                for batch_start in range(start_round, latest_round + 1, batch_size):
-                    batch_end = min(batch_start + batch_size, latest_round + 1)
-                    batch_rounds = range(batch_start, batch_end)
+                for batch_start in range(0, remaining_rounds, batch_size):
+                    batch_rounds = pending_rounds[batch_start:batch_start + batch_size]
                     
                     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
                         future_to_round = {
@@ -90,9 +115,16 @@ class DataCollector:
             if success_count == 0:
                 # 수집 대상이 있었는데 한 건도 못 가져왔다면 '조용한 성공'으로 넘기지 않는다.
                 logging.error(f"수집 대상 {remaining_rounds}회차 중 저장에 성공한 회차가 없습니다.")
+            if error_count:
+                self.last_fetch_status = 'partial_failure' if success_count else 'failed'
+                self.last_fetch_error = f'공식 회차 수집 미완료: {remaining_rounds}회 중 {error_count}회 저장 실패'
+            else:
+                self.last_fetch_status = 'updated'
             return success_count > 0
 
         except Exception as e:
+            self.last_fetch_status = 'failed'
+            self.last_fetch_error = str(e)
             logging.error(f"데이터 수집 중 오류 발생: {str(e)}")
             logging.info("="*60)
             raise
@@ -201,7 +233,10 @@ class DataCollector:
                 lst = data.get('data', {}).get('list', [])
 
                 if lst and len(lst) > 0:
-                    item = lst[0]
+                    # Never relabel the first response item as the requested draw.
+                    item = next((row for row in lst if row.get('ltEpsd') == round_num), None)
+                    if item is None:
+                        return False
 
                     # 당첨번호 추출 (새 API 필드명)
                     numbers = [
@@ -222,8 +257,11 @@ class DataCollector:
                         date = None
 
                     # 유효성 검사
-                    if all(n is not None for n in numbers) and bonus is not None:
-                        self.db_manager.insert_lotto_numbers_with_bonus(round_num, numbers, bonus, date)
+                    if self._valid_draw(numbers, bonus, date):
+                        saved = self.db_manager.insert_lotto_numbers_with_bonus(round_num, numbers, bonus, date)
+                        if not saved:
+                            logging.error(f'[새 API] {round_num}회 DB 저장이 거부되었습니다.')
+                            return False
 
                         # 통계 데이터 추출 및 저장
                         statistics = self._parse_statistics_from_api(item)
@@ -288,7 +326,17 @@ class DataCollector:
 
                 if result and date:
                     numbers, bonus = result
-                    self.db_manager.insert_lotto_numbers_with_bonus(round_num, numbers, bonus, date)
+                    if not self._valid_draw(numbers, bonus, date):
+                        return False
+                    # Legacy pages can silently redirect to the latest draw.
+                    description = soup.find('meta', attrs={'name': 'description'})
+                    label = re.search(r'(\d+)회', description.get('content', '')) if description else None
+                    if label is None or int(label.group(1)) != round_num:
+                        return False
+                    saved = self.db_manager.insert_lotto_numbers_with_bonus(round_num, numbers, bonus, date)
+                    if not saved:
+                        logging.error(f'[레거시] {round_num}회 DB 저장이 거부되었습니다.')
+                        return False
 
                     # 당첨 통계도 함께 수집 및 저장
                     statistics = self.parse_statistics(soup)
@@ -302,6 +350,19 @@ class DataCollector:
         except Exception as e:
             logging.debug(f"레거시 방식으로 {round_num}회 수집 실패: {e}")
             return False
+
+    @staticmethod
+    def _valid_draw(numbers, bonus, date) -> bool:
+        """Validate official records before any persistence, including their bonus/date."""
+        if len(numbers) != 6 or any(type(n) is not int or not 1 <= n <= 45 for n in numbers):
+            return False
+        if len(set(numbers)) != 6 or type(bonus) is not int or not 1 <= bonus <= 45 or bonus in numbers:
+            return False
+        try:
+            datetime.strptime(date, '%Y-%m-%d')
+        except (TypeError, ValueError):
+            return False
+        return True
 
     def parse_date(self, soup):
         """BeautifulSoup 객체에서 추첨 날짜를 추출"""

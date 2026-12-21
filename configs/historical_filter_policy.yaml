@@ -1,0 +1,54 @@
+# User-selected empirical exclusions: accept that a first future occurrence may be lost.
+# Zero observations are not a zero future probability. No superiority veto in this mode.
+strategy: occurrence_exclusion
+# Recalibrate from strictly earlier draws whenever history/config/code changes.
+automatic-thresholds: true
+candidate-selection: calibrated
+# Five-ticket batches only. Large fixed-budget studies retain the calibrated ordering.
+five-ticket-diversity: true
+calibrated-selection-mode: uniform
+auto-tuning-rounds: 60
+auto-selection-rounds: 30
+auto-candidate-count: 30000
+auto-tickets: 1000
+auto-step-percent: 0.1
+auto-max-percent: 50.0
+auto-coordinate-passes: 2
+auto-metric: any_prize
+auto-seed: 20260905
+# The values below are used when automatic-thresholds is explicitly disabled.
+occurrence-cutoff-percent: 0.0
+occurrence-family-overrides: {}
+occurrence-pattern-source: legacy_extended
+occurrence-include-repeats: true
+# Test continuation after 1..4 consecutive equal feature values (up to a fifth draw).
+occurrence-max-repeat-length: 4
+# The search settings below apply to the optional joint_occurrence comparison mode.
+# Percent of observed opportunities matching the condition; NOT a loss budget.
+# Search 0%, 0.1%, ..., 50% plus a separate off choice. Equivalent cutoffs share one evaluation.
+# The minority-event boundary is a search limit, not an assertion of optimality.
+occurrence-step-percent: 0.1
+occurrence-max-percent: 50.0
+joint-tuning-rounds: 200
+joint-coordinate-passes: 2
+joint-min-opportunities: 30
+joint-family-alpha: 0.05
+joint-max-interactions: 48
+# The remaining loss-budget settings apply only to strategy: screened_rarity.
+minimum-training-rounds: 300
+validation-rounds: 200
+per-filter-max-loss: 0.01
+combined-max-loss: 0.05
+tail-rate-grid: [0.001, 0.0025, 0.005, 0.01]
+minimum-reference-removal: 0.0001
+minimum-removal-to-loss-ratio: 1.05
+reference-sample-size: 100000
+seed: 20260905
+# Optional feature-specific loss limits, e.g. odd-count: 0.005.
+per-filter-overrides: {}
+# Search previously unspecified combinations of different feature conditions.
+# Only train-selected hypotheses passing held-out family error control are eligible.
+discovery-enabled: true
+discovery-max-candidates: 64
+discovery-tail-grid: [0.05, 0.1, 0.2]
+discovery-family-alpha: 0.05

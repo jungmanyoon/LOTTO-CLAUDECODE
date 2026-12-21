@@ -10,6 +10,7 @@ import threading
 import time
 import logging
 import subprocess
+import sys
 import requests
 from datetime import datetime, timedelta
 from typing import Dict, Any, Optional, Callable
@@ -27,10 +28,13 @@ class AutoScheduler:
         self.db_manager = db_manager
         self.running = False
         self.thread = None
+        self._pending_update_round = None
+        self._pending_prediction_round = None
         
         # 작업 실행 상태
         self.job_status = {
             'check_new_round': {'last_run': None, 'success': 0, 'fail': 0},
+            'check_new_round_intensive': {'last_run': None, 'success': 0, 'fail': 0},
             'daily_prediction': {'last_run': None, 'success': 0, 'fail': 0},
             'weekly_optimization': {'last_run': None, 'success': 0, 'fail': 0},
             'health_check': {'last_run': None, 'success': 0, 'fail': 0},
@@ -127,24 +131,40 @@ class AutoScheduler:
                 logging.error(f"[AutoScheduler] 스케줄러 오류: {e}")
                 time.sleep(60)
     
+    def _history_incomplete(self, cutoff: int) -> bool:
+        complete = getattr(self.db_manager, "has_complete_draw_history", None)
+        return bool(complete and not complete(cutoff))
+
     def _check_new_round(self):
         """새 회차 데이터 확인"""
         job_name = 'check_new_round'
         logging.info("[AutoScheduler] 새 회차 확인 시작...")
         
         try:
+            if self._retry_pending_update():
+                self._update_job_status(job_name, True)
+                return True
             # 동행복권 API 호출 (또는 웹 크롤링)
             latest_web_round = self._fetch_latest_round_from_web()
+            if not latest_web_round:
+                self._update_job_status(job_name, False)
+                return False
             
             if latest_web_round and self.db_manager:
                 current_db_round = self.db_manager.get_last_round()
 
                 # None 체크 추가하여 NoneType 비교 오류 방지
-                if current_db_round is not None and latest_web_round > current_db_round:
+                if current_db_round is not None and (
+                    latest_web_round > current_db_round or self._history_incomplete(current_db_round)
+                ):
                     logging.warning(f"[AutoScheduler] [NEW] 새 회차 발견! {current_db_round} -> {latest_web_round}")
                     
                     # 새 회차 데이터 수집
-                    if self._fetch_and_save_new_round(latest_web_round):
+                    if not self._fetch_and_save_new_round(latest_web_round):
+                        self._update_job_status(job_name, False)
+                        return False
+                    else:
+                        self._pending_update_round = latest_web_round
                         # 콜백 트리거
                         if self.callbacks['new_round_detected']:
                             self.callbacks['new_round_detected'](latest_web_round)
@@ -155,7 +175,8 @@ class AutoScheduler:
                         # subprocess(--fetch-only)로 저장하면 부모의 new_round_added 콜백이 발동 안 하므로
                         # 여기서 명시적으로 체인을 호출해야 상태/패턴/필터가 갱신됨.
                         logging.info("[AutoScheduler] [SYNC] 자동 업데이트 체인 시작(일반 경로)...")
-                        self._trigger_update_chain(latest_web_round)
+                        if self._trigger_update_chain(latest_web_round) is False:
+                            raise RuntimeError("자동 업데이트 체인이 완료되지 않았습니다")
 
                         # 재필터링 트리거
                         if self.callbacks['refilter_required']:
@@ -181,18 +202,34 @@ class AutoScheduler:
         logging.info(f"[AutoScheduler] [TARGET] 토요일 집중 모니터링 시작 ({current_time.strftime('%H:%M:%S')})")
 
         try:
+            if self._retry_pending_update(intensive=True):
+                self._update_job_status(job_name, True)
+                return True
             # 새 회차 확인
             latest_web_round = self._fetch_latest_round_from_web()
+            if not latest_web_round:
+                self._update_job_status(job_name, False)
+                return False
 
             if latest_web_round and self.db_manager:
                 current_db_round = self.db_manager.get_last_round()
 
                 # None 체크 추가하여 NoneType 비교 오류 방지
-                if current_db_round is not None and latest_web_round > current_db_round:
+                if current_db_round is not None and (
+                    latest_web_round > current_db_round or self._history_incomplete(current_db_round)
+                ):
                     logging.warning(f"[AutoScheduler] [!] 새 당첨번호 발표! {current_db_round} -> {latest_web_round}")
 
                     # 새 회차 데이터 수집
-                    if self._fetch_and_save_new_round(latest_web_round):
+                    if not self._fetch_and_save_new_round(latest_web_round):
+                        self._update_job_status(job_name, False)
+                        return False
+                    else:
+                        self._pending_update_round = latest_web_round
+                        if current_time.hour >= 20:
+                            # Carry Saturday's prediction request across a failed policy
+                            # refresh, even if the next poll is after midnight.
+                            self._pending_prediction_round = latest_web_round
                         logging.info(f"[AutoScheduler] [O] {latest_web_round}회차 당첨번호 저장 완료!")
 
                         # 콜백 트리거 - 새 회차 감지
@@ -201,7 +238,8 @@ class AutoScheduler:
 
                         # 자동 업데이트 콜백 체인 실행
                         logging.info("[AutoScheduler] [SYNC] 자동 업데이트 체인 시작...")
-                        self._trigger_update_chain(latest_web_round)
+                        if self._trigger_update_chain(latest_web_round) is False:
+                            raise RuntimeError("자동 업데이트 체인이 완료되지 않았습니다")
 
                         # 자동 재필터링 실행
                         logging.info("[AutoScheduler] [SYNC] 자동 재필터링 시작...")
@@ -211,7 +249,7 @@ class AutoScheduler:
                         # 자동 예측 생성 (토요일 밤에만)
                         if current_time.hour >= 20:  # 저녁 8시 이후
                             logging.info("[AutoScheduler] [RANDOM] 새 회차 예측 생성 시작...")
-                            self._run_prediction_for_new_round(latest_web_round + 1)
+                            self._require_prediction(latest_web_round)
 
                         # 최적화 콜백 실행
                         if self.callbacks['optimization_complete']:
@@ -233,6 +271,54 @@ class AutoScheduler:
 
         return False
 
+    def _retry_pending_update(self, intensive: bool = False) -> bool:
+        """Retry saved draw data before another network poll after policy failure.
+
+        Saving a draw advances the DB round even when policy refresh fails. Keep
+        that unfinished round until the update chain succeeds; equality between
+        the web and DB rounds must not hide the pending work. If more draw data
+        arrived meanwhile, refresh and mark the newest available DB round.
+        """
+        pending = getattr(self, '_pending_update_round', None)
+        if pending is None:
+            # A prediction failure must survive a switch from Saturday's
+            # intensive polling to ordinary polling without rerunning the chain.
+            failed = getattr(self, '_pending_prediction_round', None)
+            if failed is not None:
+                latest = self.db_manager.get_last_round()
+                if latest == failed:
+                    if self._history_incomplete(latest):
+                        return False
+                    self._require_prediction(failed)
+                    if self.callbacks['optimization_complete']:
+                        self.callbacks['optimization_complete']()
+                    return True
+                if latest is not None and latest > failed:
+                    self._pending_prediction_round = None
+            return False
+        latest = self.db_manager.get_last_round() if self.db_manager else None
+        if latest is None or latest < pending or self._history_incomplete(latest):
+            # A stale pending value must not block the poll that can repair it.
+            logging.warning("[AutoScheduler] 대기 회차 %s 미저장, 웹에서 다시 확인합니다", pending)
+            return False
+        logging.info(f"[AutoScheduler] 저장된 {latest}회차 필터 정책 갱신 재시도")
+        if self._trigger_update_chain(latest) is False:
+            raise RuntimeError("대기 중인 필터 정책 갱신이 완료되지 않았습니다")
+        # Preserve a newer pending callback that might arrive during this work.
+        if getattr(self, '_pending_update_round', None) is not None and self._pending_update_round <= latest:
+            self._pending_update_round = None
+        if self.callbacks['refilter_required']:
+            self.callbacks['refilter_required']('new_round', latest)
+        requested = getattr(self, '_pending_prediction_round', None)
+        if requested is not None and requested < latest:
+            self._pending_prediction_round = None
+        if intensive or requested == latest:
+            if requested == latest or datetime.now().hour >= 20:
+                self._require_prediction(latest)
+            if self.callbacks['optimization_complete']:
+                self.callbacks['optimization_complete']()
+        return True
+
     def _check_new_round_if_not_saturday(self):
         """토요일이 아닐 때만 새 회차 확인"""
         if datetime.now().weekday() != 5:  # 5 = Saturday
@@ -241,7 +327,13 @@ class AutoScheduler:
             logging.info("[AutoScheduler] 토요일은 집중 모니터링 시간에만 확인")
             return False
 
-    def _run_prediction_for_new_round(self, next_round: int):
+    def _require_prediction(self, saved_round: int):
+        self._pending_prediction_round = saved_round
+        if self._run_prediction_for_new_round(saved_round + 1) is False:
+            raise RuntimeError("자동 예측 실패, 다음 확인 시 재시도합니다")
+        self._pending_prediction_round = None
+
+    def _run_prediction_for_new_round(self, next_round: int) -> bool:
         """새 회차를 위한 예측 생성"""
         try:
             logging.info(f"[AutoScheduler] {next_round}회차 예측 생성 중...")
@@ -250,11 +342,12 @@ class AutoScheduler:
             # 실제 예측은 아래 subprocess(main.py --skip-fetch --ml-only)가 수행한다.
             # main.py의 예측 로직 실행
             result = subprocess.run(
-                ['python', 'main.py', '--skip-fetch', '--ml-only'],
+                [sys.executable, 'main.py', '--skip-fetch', '--ml-only', '--once'],
+                cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                 capture_output=True,
                 text=True,
                 encoding='utf-8',
-                timeout=300  # 5분 타임아웃
+                timeout=900  # 전체 이력 재보정과 후보 풀 구축을 포함한다.
             )
 
             if result.returncode == 0:
@@ -262,11 +355,13 @@ class AutoScheduler:
 
                 # 예측 완료 알림
                 self._notify_prediction_complete()
+                return True
             else:
                 logging.error(f"[AutoScheduler] 예측 생성 실패: {result.stderr}")
 
         except Exception as e:
             logging.error(f"[AutoScheduler] 예측 생성 오류: {e}")
+        return False
 
     def _fetch_latest_round_from_web(self) -> Optional[int]:
         """새 API를 통해 최신 회차 번호 가져오기"""
@@ -289,7 +384,7 @@ class AutoScheduler:
                 lst = data.get('data', {}).get('list', [])
                 if lst:
                     # 리스트에서 최신 회차 찾기
-                    latest = max(item.get('ltEpsd', 0) for item in lst)
+                    latest = max(int(item.get('ltEpsd', 0)) for item in lst)
                     logging.info(f"[AutoScheduler] 새 API로 최신 회차 확인: {latest}회")
                     return latest
 
@@ -328,10 +423,8 @@ class AutoScheduler:
                     logging.debug(f"회차 {round_num} 조회 실패: {e}")
                     continue
 
-            # 최종 폴백: 추정값 반환
-            # [버그수정 2026-06-27] 네트워크 단절로 동행복권 접근 불가 시 추정 회차로 폴백함을 정직하게 표기
-            logging.warning(f"[AutoScheduler] 네트워크 미연결로 동행복권 접근 불가 -> 추정 회차로 오프라인 폴백: {estimated_round}회")
-            return estimated_round
+            logging.warning("[AutoScheduler] 네트워크 조회 실패, 추정 회차를 사용하지 않고 다음 확인까지 대기합니다")
+            return None
 
         except requests.exceptions.RequestException as e:
             # [버그수정 2026-06-27] 네트워크 단절은 오프라인 폴백 (과경보 금지)
@@ -348,7 +441,8 @@ class AutoScheduler:
             # main.py의 fetch_lotto_data 호출
             # [O] FIX: 데이터 수집 타임아웃 60초 -> 180초 (3분)
             result = subprocess.run(
-                ['python', 'main.py', '--fetch-only'],
+                [sys.executable, 'main.py', '--fetch-only', '--once'],
+                cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                 capture_output=True,
                 text=True,
                 encoding='utf-8',
@@ -366,6 +460,11 @@ class AutoScheduler:
                     LottoNumbersDB.invalidate_cache()
                 except Exception as _ic_e:
                     logging.debug(f"[AutoScheduler] 부모 캐시 무효화 생략: {_ic_e}")
+                # --fetch-only also exits successfully on 'already current'.
+                row = self.db_manager.get_numbers_by_round(round_num)
+                if not row or row[0] != round_num or not row[1] or self._history_incomplete(round_num):
+                    logging.warning("[AutoScheduler] 수집 종료 후 DB에 %s회차가 없어 다음 주기에 재시도합니다", round_num)
+                    return False
                 logging.info(f"[AutoScheduler] 회차 {round_num} 데이터 저장 완료")
                 return True
             else:
@@ -408,7 +507,8 @@ class AutoScheduler:
         try:
             # main.py 전체 실행
             result = subprocess.run(
-                ['python', 'main.py', '--skip-fetch'],
+                [sys.executable, 'main.py', '--skip-fetch', '--once'],
+                cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                 capture_output=True,
                 text=True,
                 encoding='utf-8',
@@ -447,8 +547,7 @@ class AutoScheduler:
             # 4. ML 모델 재학습
             self._retrain_models()
 
-            # 5. 극단성 풀 제거강도 K 자동 재탐색 (주간 데이터 기준 운영 K 갱신)
-            #    데이터fetch -> 가중치 재학습(위 단계) -> K curve 재계산 -> 정책 저장 순.
+            # 5. 최신 당첨 이력으로 실제 예측에 쓰는 필터 정책 갱신.
             latest_round = None
             try:
                 latest_round = self.db_manager.get_latest_round() if self.db_manager else None
@@ -630,52 +729,62 @@ class AutoScheduler:
         Args:
             round_num: 새로 추가된 회차 번호
         """
+        self._pending_update_round = max(round_num, getattr(self, '_pending_update_round', None) or round_num)
         try:
             logging.info(f"[AutoScheduler] 자동 업데이트 체인 시작: {round_num}회차")
 
-            # 1. 패턴 재분석
-            self._trigger_pattern_reanalysis(round_num)
-
-            # 2. 필터 업데이트
-            self._trigger_filter_update(round_num)
+            from src.core.pool_prediction_factory import get_pool_mode
+            if get_pool_mode() == 'historical_filters':
+                # The current policy analyzes history and refreshes its own rules.
+                # Legacy snapshot rebuilding supplies neither its features nor pool.
+                logging.info("[AutoScheduler] 개별 이력 필터 경로: 정책 갱신에서 패턴·필터를 함께 계산")
+            else:
+                self._trigger_pattern_reanalysis(round_num)
+                self._trigger_filter_update(round_num)
 
             # 3. ML 캐시 무효화
             self._invalidate_ml_cache()
 
-            # 4. 시스템 상태 업데이트
-            self._update_system_state(round_num)
-
-            # 5. 극단성 풀 제거강도 K 자동 재탐색 (새 데이터 -> 운영 K 갱신)
-            #    실패해도 기존 정책을 유지하므로 체인을 중단시키지 않는다.
+            # 4. 실제 예측 필터 정책을 먼저 갱신한다. 실패한 회차는 완료로 기록하지 않는다.
             self._refresh_extremeness_k(round_num)
 
+            # 5. 필터 정책 갱신 성공 후 시스템 상태 업데이트.
+            self._update_system_state(round_num)
+            if self._pending_update_round is not None and self._pending_update_round <= round_num:
+                self._pending_update_round = None
             logging.info(f"[AutoScheduler] [O] 자동 업데이트 체인 완료: {round_num}회차")
+            return True
 
         except Exception as e:
             logging.error(f"[AutoScheduler] 자동 업데이트 체인 실패: {e}")
+            return False
 
     def _refresh_extremeness_k(self, round_num: int):
-        """극단성 풀 제거강도 K(=임계값) 자동 재탐색 후 정책 json 저장.
+        """Refresh the active production policy, retaining the historical method name.
 
-        흐름: 데이터fetch(이미 완료) -> (가중치 최적화는 별도 백그라운드) ->
-        walk-forward Wilson LCB 곡선 재계산 -> select_target_k -> 정책 json 저장.
-        예측은 이후 이 정책 json(SSOT)을 읽어 풀을 형성한다(ExtremenessPoolPredictor).
-
-        정직성: AUC ~ 0.51 약신호이므로 '수학적 최적 K'가 아니라 '현재 검증창에서 가장
-        방어 가능한 운영 K'를 고른다. 실패 시 기존 정책을 유지(방어).
-
-        주의(상주): 이 메서드는 --24h 상주 모드의 AutoScheduler 에서 새 회차/주간 시점에
-        호출된다. plain main.py(1사이클 후 종료)에서는 main.py 의 동기 stale 체크가 담당한다.
+        Historical filters validate the newest source fingerprint on every call;
+        unchanged input reuses the policy. Only explicit score mode refreshes K.
+        Errors propagate so callers cannot mark a failed refresh as completed.
         """
         try:
+            from src.core.pool_prediction_factory import get_pool_mode
+            if get_pool_mode() == 'historical_filters':
+                from src.core.historical_filter_policy import HistoricalFilterPolicy
+                policy = HistoricalFilterPolicy(self.db_manager).ensure()
+                logging.info(
+                    f"[AutoScheduler] 개별 이력 필터 정책 갱신 완료: "
+                    f"학습 {policy.get('train_until')}회, 입력 {policy.get('fingerprint')}")
+                return policy
             logging.info("[AutoScheduler] 5/5: 극단성 풀 K 자동 재탐색 시작...")
             from src.core import extremeness_threshold_selector as sel
             policy = sel.refresh_policy(self.db_manager)
             logging.info(
                 f"[AutoScheduler] [O] K 재탐색 완료: effective_K={policy.get('effective_target_K'):,}, "
                 f"evidence={policy.get('evidence')} (round={policy.get('round')})")
+            return policy
         except Exception as e:
-            logging.error(f"[AutoScheduler] 극단성 풀 K 재탐색 실패(기존 정책 유지): {e}")
+            logging.error(f"[AutoScheduler] 예측 필터 정책 갱신 실패: {e}")
+            raise
 
     def _trigger_pattern_reanalysis(self, round_num: int):
         """패턴 재분석 트리거"""
@@ -689,12 +798,17 @@ class AutoScheduler:
             # 최신 회차 번호 조회 후 analyze_patterns(round_num) 호출
             all_rounds = self.db_manager.get_numbers_with_bonus()
             latest_round = all_rounds[-1][0] if all_rounds else round_num
-            pattern_mgr.analyze_patterns(latest_round)
+            if latest_round < round_num:
+                raise RuntimeError("Pattern analysis cannot complete before the requested draw is stored")
+            if not pattern_mgr.analyze_patterns(latest_round):
+                raise RuntimeError("Pattern analysis did not complete")
 
             logging.info(f"[AutoScheduler] [O] 패턴 재분석 완료: 회차={latest_round}")
+            return True
 
         except Exception as e:
             logging.error(f"[AutoScheduler] 패턴 재분석 실패: {e}")
+            raise
 
     def _trigger_filter_update(self, round_num: int):
         """필터 업데이트 트리거"""
@@ -713,11 +827,17 @@ class AutoScheduler:
 
             filter_mgr = IntegratedFilterManager(self.db_manager, threshold)
             update_result = filter_mgr.update_filters_weekly(round_num)
+            if not isinstance(update_result, dict) or update_result.get('error'):
+                raise RuntimeError(f"Filter update did not complete: {update_result}")
+            if not update_result.get('pool_regenerated'):
+                raise RuntimeError("Filter update did not regenerate its candidate pool")
 
             logging.info(f"[AutoScheduler] [O] 필터 업데이트 완료: {update_result.get('updated_filters', [])}개 필터")
+            return True
 
         except Exception as e:
             logging.error(f"[AutoScheduler] 필터 업데이트 실패: {e}")
+            raise
 
     def _invalidate_ml_cache(self):
         """ML 캐시 점검 (3/4)
@@ -736,19 +856,27 @@ class AutoScheduler:
             logging.error(f"[AutoScheduler] ML 캐시 점검 실패: {e}")
 
     def _update_system_state(self, round_num: int):
-        """시스템 상태 업데이트"""
+        """Record completed update-chain stages; cache inspection is not ML training."""
         try:
             logging.info("[AutoScheduler] 4/4: 시스템 상태 업데이트 시작...")
 
             from src.core.system_state_manager import SystemStateManager
 
             state_mgr = SystemStateManager()
-            state_mgr.update_state(round_num, components=['all', 'pattern', 'filter', 'ml'])
+            db_round = self.db_manager.get_last_round()
+            if db_round < round_num:
+                raise RuntimeError("Cannot complete an update for a draw absent from the database")
+            if not state_mgr.observe_database_round(db_round):
+                raise RuntimeError("Could not persist the observed database round")
+            if not state_mgr.update_state(round_num, components=['pattern', 'filter']):
+                raise RuntimeError("Could not persist completed update stages")
 
             logging.info(f"[AutoScheduler] [O] 시스템 상태 업데이트 완료: {round_num}회차")
+            return True
 
         except Exception as e:
             logging.error(f"[AutoScheduler] 시스템 상태 업데이트 실패: {e}")
+            raise
 
     def setup_db_callbacks(self):
         """DatabaseManager 콜백 등록"""

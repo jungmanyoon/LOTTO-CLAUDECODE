@@ -96,8 +96,7 @@ def run_walk_forward(args):
     if args.save:
         from datetime import datetime
         policy['selected_at'] = datetime.now().isoformat(timespec='seconds')
-        sel.save_curve(curve_result, round_num=curve_result['latest_round'])
-        sel.save_policy(policy)
+        sel._publish_selection(curve_result, policy, sel.POLICY_PATH, curve_result['latest_round'])
         print(f"  [저장] configs/extremeness_pool_policy.json + "
               f"results/extremeness_threshold_curve_{curve_result['latest_round']}.json")
     print("=" * 96)

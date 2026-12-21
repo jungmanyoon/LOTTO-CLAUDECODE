@@ -3,7 +3,7 @@
 
 순서 (사용자 요청 2026-09-27: "이번 주 결과 보고를 하고 재분석으로 넘어가야")
   1) 우리 발행분 전체를 새 당첨번호와 대조해 저장한다(ResultChecker). 화면 성적표가 이 결과를 읽는다.
-  2) 그 회차 1등 조합이 당시 추천 후보 풀(극단성 풀)에 들어 있었는지 확인해 기록한다.
+  2) 그 회차 1등 조합이 당시 추천 후보 풀에 들어 있었는지 확인해 기록한다.
      풀은 예측할 때와 같게 '그 회차 직전까지의 당첨번호'(train_until = 회차 - 1)로 만든다.
      이 시스템이 노리는 것은 1등 조합이 풀 안에 남는 것이므로, 이것이 전략의 1차 성적이다.
      ('3개 이상 맞은 장수'는 어떤 번호를 사도 평균이 한 장당 2.383%로 같아 전략 효과를 재지 못한다.)
@@ -48,7 +48,7 @@ def save_inclusion(data: Dict, path: Optional[str] = None) -> None:
     path = path or INCLUSION_PATH
     os.makedirs(os.path.dirname(path), exist_ok=True)
     data["note"] = (
-        "회차별로 그 회차 1등 조합이 당시 추천 후보 풀(그 회차 직전까지의 당첨번호로 만든 극단성 풀)에 "
+        "회차별로 그 회차 1등 조합이 당시 추천 후보 풀(그 회차 직전까지의 당첨번호로 만든 운영 풀)에 "
         "들어 있었는지 기록한다. 풀 비율만큼은 무작위로도 들어간다(예: 150만/815만 = 18.4%)."
     )
     tmp = path + ".tmp"
@@ -61,13 +61,13 @@ def pool_inclusion(db_manager, round_num: int) -> Dict:
     """round_num 1등 조합이 train_until=round_num-1 로 만든 운영 풀에 들어 있었는지."""
     import numpy as np
 
-    from src.core.extremeness_pool_predictor import ExtremenessPoolPredictor
+    from src.core.pool_prediction_factory import get_pool_mode, get_pool_predictor
 
     row = db_manager.get_numbers_by_round(round_num)
     if not row:
         raise ValueError(f"{round_num}회 당첨번호가 DB에 없습니다")
     winner = sorted(int(x) for x in str(row[1]).split(",")[:6])
-    predictor = ExtremenessPoolPredictor(db_manager)
+    predictor = get_pool_predictor(db_manager)  # 예측 발행과 같은 풀 방식을 쓴다
     size = int(predictor.build_pool(train_until=round_num - 1))
     pool = predictor._pool_combos
     hit = bool(np.any(np.all(pool == np.asarray(winner, dtype=pool.dtype), axis=1)))
@@ -80,6 +80,7 @@ def pool_inclusion(db_manager, round_num: int) -> Dict:
         "train_until": int(round_num - 1),
         "target_K": int(predictor.target_K),
         "scoring_method": str(predictor.scoring_method),
+        "pool_mode": get_pool_mode(),
         "computed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
 
@@ -184,26 +185,36 @@ def _log_report(log, summary: Dict, inclusion: Optional[Dict], cumulative: Dict)
     log.info("=" * 64)
 
 
-def run_weekly_report(db_manager, check_pool: bool = True, logger=None,
-                      inclusion_path: Optional[str] = None) -> Dict:
-    """당첨번호가 들어왔지만 아직 대조하지 않은 회차를 대조하고 보고한다. 재분석보다 먼저 호출한다."""
+class ResultCheckError(RuntimeError):
+    """당첨번호가 있는데도 우리 발행분을 대조하지 못했다."""
+
+
+def _check_results(db_manager):
+    """대조 단계. (추적기, 당첨번호가 있던 미대조 회차, 그중 아직 못 끝낸 회차, 대조 오류 또는 None)을 돌려준다."""
     from src.core.prediction_tracker import PredictionTracker
     from src.core.result_checker import ResultChecker
 
-    log = logger or logging.getLogger(__name__)
     tracker = PredictionTracker()
     last_round = int(db_manager.get_last_round() or 0)
-    due = sorted(r for r in tracker.get_unchecked_rounds() if int(r) <= last_round)
+    due = sorted(int(r) for r in tracker.get_unchecked_rounds() if int(r) <= last_round)
     if not due:
-        log.info("[이번 주 결과 보고] 새로 대조할 회차가 없습니다 (DB 최신 %s회)", last_round)
-        return {"status": "nothing", "rounds": []}
+        return tracker, [], [], None
+    checked = ResultChecker(db_manager, tracker).check_new_results() or {}
+    remaining = {int(r) for r in tracker.get_unchecked_rounds()}
+    unfinished = [r for r in due if r in remaining]
+    error = None
+    if checked.get("status") == "error":
+        where = checked.get("round") or unfinished or due
+        error = ResultCheckError(f"{where}회 대조 오류: {checked.get('message') or '원인 미상'}")
+    return tracker, due, unfinished, error
 
-    ResultChecker(db_manager, tracker).check_new_results()
 
+def _report_rounds(db_manager, tracker, rounds, check_pool, log, inclusion_path) -> List[Dict]:
+    """보고 단계. 대조가 끝나 저장된 회차의 성적을 요약한다."""
     lotto_db = getattr(db_manager.lotto_db, "db_path", None) or os.path.join(_ROOT, "data", "lotto_numbers.db")
     reports: List[Dict] = []
     pool_budget = MAX_INCLUSION_PER_RUN
-    for round_num in due:
+    for round_num in rounds:
         summary = round_summary(str(tracker.db_path), str(lotto_db), round_num)
         if not summary["tickets"]:
             continue
@@ -218,4 +229,35 @@ def run_weekly_report(db_manager, check_pool: bool = True, logger=None,
         cumulative = inclusion_summary(load_inclusion(inclusion_path))
         _log_report(log, summary, inclusion, cumulative)
         reports.append({"summary": summary, "inclusion": inclusion})
+    return reports
+
+
+def run_weekly_report(db_manager, check_pool: bool = True, logger=None,
+                      inclusion_path: Optional[str] = None) -> Dict:
+    """당첨번호가 들어왔지만 아직 대조하지 않은 회차를 대조하고 보고한다. 재분석보다 먼저 호출한다.
+
+    대조 단계의 오류는 종류와 상관없이 ResultCheckError 로 끝난다(끝난 회차는 먼저 보고한다).
+    보고 단계만 실패하면 그 예외가 그대로 나간다. 보너스 번호 미확정처럼 다음에 다시 대조할
+    회차는 오류가 아니라 보류로 남긴다.
+    """
+    log = logger or logging.getLogger(__name__)
+    try:
+        tracker, due, unfinished, check_error = _check_results(db_manager)
+    except Exception as exc:
+        raise ResultCheckError(f"결과 대조를 끝내지 못했습니다: {type(exc).__name__}: {exc}") from exc
+    if not due:
+        log.info("[이번 주 결과 보고] 새로 대조할 회차가 없습니다")
+        return {"status": "nothing", "rounds": []}
+    if unfinished:
+        log.warning("[이번 주 결과 보고] %s회 대조가 끝나지 않아 성적을 내지 않습니다", unfinished)
+
+    try:
+        reports = _report_rounds(db_manager, tracker, [r for r in due if r not in unfinished],
+                                 check_pool, log, inclusion_path)
+    except Exception as exc:
+        if check_error is None:
+            raise
+        raise check_error from exc  # 보고 실패가 먼저 난 대조 오류를 가리지 않게 한다
+    if check_error is not None:
+        raise check_error
     return {"status": "reported", "rounds": reports}

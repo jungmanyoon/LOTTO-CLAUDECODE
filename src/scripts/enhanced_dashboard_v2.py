@@ -13,6 +13,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
 import json
 import sqlite3
 import random
+import threading
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 from flask import Flask, render_template_string, jsonify, request, send_file
@@ -20,6 +21,10 @@ import logging
 import base64
 from io import BytesIO
 import pytz  # 한국 시간대 처리를 위해 추가
+from src.core.pool_warmup import PoolWarmer
+from src.core.prediction_eligibility import (
+    classify_prediction_timestamp, legacy_prediction_timezone, load_eligible_predictions,
+)
 
 # SECURITY: CSRF protection and Rate Limiting
 from flask_wtf.csrf import CSRFProtect
@@ -205,6 +210,34 @@ def _mask_ip(ip: str) -> str:
     return ip[:len(ip)//2] + '*' * (len(ip) - len(ip)//2)
 
 
+def _is_public_server():
+    """HF Space(SPACE_ID 자동 설정) 또는 공개 모드로 켠 서버인지."""
+    return bool(os.environ.get('SPACE_ID')) or os.environ.get('LOTTO_DASHBOARD_PUBLIC') == '1'
+
+
+_pool_warmer = PoolWarmer()
+_generation_lock = threading.Lock()
+GENERATION_WAIT_SECONDS = 60
+
+
+def one_generation_at_a_time(f):
+    """예측 생성과 저장을 한 번에 하나씩 처리한다.
+
+    같은 발행 목록을 읽은 두 요청은 같은 5장을 만들어 나중 것이 저장에서 거절된다.
+    차례로 처리하면 뒤 요청은 앞 요청의 결과를 반영한 다음 5장을 받는다.
+    """
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not _generation_lock.acquire(timeout=GENERATION_WAIT_SECONDS):
+            return jsonify({'success': False,
+                            'error': '다른 예측을 만들고 있습니다. 잠시 뒤 다시 눌러 주세요.'}), 409
+        try:
+            return f(*args, **kwargs)
+        finally:
+            _generation_lock.release()
+    return decorated
+
+
 def require_auth(f):
     """인증 필요 데코레이터 (SEC-002)
 
@@ -223,7 +256,7 @@ def require_auth(f):
         # 민감정보가 없고, 예측 생성은 무해하며, @limiter rate limit(예: 30/시간)이 남용을 막는다.
         # HF에선 토큰 발급 API가 '로컬 전용'이라 토큰을 얻을 수조차 없어(구조적 막힘) 이 우회가
         # 없으면 외부 사용자가 예측 생성을 전혀 못 한다. 로컬 실행은 아래 is_localhost로 그대로 통과.
-        if os.environ.get('SPACE_ID') or os.environ.get('LOTTO_DASHBOARD_PUBLIC') == '1':
+        if _is_public_server():
             return f(*args, **kwargs)
 
         # 로컬호스트는 인증 없이 허용
@@ -398,7 +431,12 @@ class EnhancedLottoDashboard:
                 
                 # 결과 분석
                 if winning_numbers:
+                    naive_timezone = legacy_prediction_timezone(conn)
                     for pred in predictions:
+                        pred['eligibility'] = classify_prediction_timestamp(
+                            pred['date'], winning_numbers.get('date'), naive_timezone
+                        )
+                        pred['performance_eligible'] = pred['eligibility'] == 'eligible'
                         pred['matches'] = self.check_matches(
                             pred['numbers'], 
                             winning_numbers['numbers']
@@ -494,6 +532,7 @@ class EnhancedLottoDashboard:
     
     def analyze_round_performance(self, predictions: List[Dict], winning_numbers: Optional[Dict]) -> Dict:
         """회차별 성능 분석"""
+        predictions = [p for p in predictions if p.get('performance_eligible', True)]
         if not winning_numbers or not predictions:
             return {}
         
@@ -556,6 +595,12 @@ class EnhancedLottoDashboard:
         smaller = [d for d in table if d < df]
         return table[max(smaller)] if smaller else floor
 
+    def _get_eligible_results(self) -> Dict:
+        """Keep historical rows intact while excluding late/undated forecasts."""
+        with sqlite3.connect(Path(self.lotto_db_path).resolve().as_uri() + '?mode=ro', uri=True) as conn:
+            draw_dates = dict(conn.execute('SELECT round, draw_date FROM lotto_numbers'))
+        return load_eligible_predictions(self.predictions_db_path, draw_dates, evaluated_only=True)
+
     def get_honest_scorecard(self, recent_limit: int = 12) -> Dict:
         """실제 발행분을 실제 당첨번호와 대조한 '정직한 성적표'.
 
@@ -571,17 +616,16 @@ class EnhancedLottoDashboard:
         try:
             if not os.path.exists(self.predictions_db_path):
                 return empty
-            with sqlite3.connect(self.predictions_db_path) as conn:
-                rows = conn.execute("""
-                    SELECT round,
-                           COUNT(*)                                        AS checked,
-                           SUM(CASE WHEN match_count >= 3 THEN 1 ELSE 0 END) AS m3,
-                           SUM(CASE WHEN match_count >= 4 THEN 1 ELSE 0 END) AS m4,
-                           MAX(match_count)                                AS best
-                    FROM prediction_results
-                    GROUP BY round
-                    ORDER BY round DESC
-                """).fetchall()
+            eligibility = self._get_eligible_results()
+            grouped = {}
+            for record in eligibility['eligible']:
+                values = grouped.setdefault(record['round'], [0, 0, 0, 0])
+                matches = int(record['match_count'] or 0)
+                values[0] += 1
+                values[1] += matches >= 3
+                values[2] += matches >= 4
+                values[3] = max(values[3], matches)
+            rows = [(rnd, *grouped[rnd]) for rnd in sorted(grouped, reverse=True)]
             if not rows:
                 return empty
 
@@ -607,21 +651,23 @@ class EnhancedLottoDashboard:
             exp3 = tot_checked * self.P3_PLUS
             exp4 = tot_checked * self.P4_PLUS
 
-            # 신뢰구간: 회차 안의 조합들은 같은 당첨번호를 대상으로 하므로 서로 독립이 아니다.
-            # 조합을 독립으로 보면 구간이 과도하게 좁아진다(과대 확신). 회차를 독립 단위로 본다.
+            # Use the same ticket-weighted estimator as ratio3. A draw is
+            # one independent cluster even if it contains thousands of tickets.
             ci_low = ci_high = None
             k = len(per_round)
             if k >= 3 and exp3 > 0:
-                diffs = [x['hits3'] / x['checked'] - self.P3_PLUS for x in per_round]
-                mean = sum(diffs) / k
-                var = sum((d - mean) ** 2 for d in diffs) / (k - 1)
-                se = (var / k) ** 0.5
-                lo = (self.P3_PLUS + mean - self._t95(k - 1) * se) / self.P3_PLUS
-                hi = (self.P3_PLUS + mean + self._t95(k - 1) * se) / self.P3_PLUS
-                ci_low, ci_high = round(max(lo, 0.0), 2), round(hi, 2)
+                rate = tot3 / tot_checked
+                residuals = [x['hits3'] - rate * x['checked'] for x in per_round]
+                se = (k / (k - 1) * sum(r * r for r in residuals)) ** 0.5 / tot_checked
+                if se > 0:
+                    margin = self._t95(k - 1) * se
+                    ci_low = round(max(rate - margin, 0.0) / self.P3_PLUS, 2)
+                    ci_high = round(min(rate + margin, 1.0) / self.P3_PLUS, 2)
 
             return {
                 'available': True,
+                'excluded_predictions': len(eligibility['excluded']),
+                'eligibility_rule': '추첨일 20:00 KST 판매 마감 전 발행분만 집계',
                 'rounds': per_round[:recent_limit],
                 'cumulative': {
                     'rounds': k,
@@ -645,57 +691,12 @@ class EnhancedLottoDashboard:
     VERDICT_MIN_ROUNDS = 20
 
     def _verdict(self, per_round: List[Dict]) -> Dict:
-        """"이 차이가 실력인가 운인가"를 판정하고, 아직 이르면 몇 회차가 더 필요한지 추정한다.
-
-        회차를 독립 단위로 본다(같은 회차의 조합들은 같은 당첨번호를 대상으로 하므로 독립이 아니다).
-        화면에는 신뢰구간 같은 용어 대신 "아직 알 수 없음 / 확인됨"으로 풀어 쓴다.
-
-        [2026-08-06 수정 - 반복 검정 문제]
-        이 판정은 새 회차가 쌓일 때마다 다시 계산된다(사실상 매주 재검정). 매번 95% 기준으로
-        검사하면 "진짜 차이가 0이어도" 언젠가는 우연히 통과한다. 시뮬레이션 실측:
-          - 효과가 정확히 0이어도 4회차 시점에서 1회차만 더 쌓이면 통과 확률 37.2%
-          - 1년(52회차) 안에 한 번이라도 통과할 확률 15.7% (명목 5%의 3배)
-        게다가 관측된 회차별 표준편차(0.00774)는 400여 장 표본의 순수 이항잡음(0.00736)과
-        거의 같아, 현재 편차는 우연만으로 설명된다.
-        그래서 두 가지를 건다: (1) 최소 회차 수 하한 (2) 기준을 t95 -> t99로 강화.
-        (Bonferroni는 검사 횟수가 무한히 늘어나는 주간 반복 검정에서 성립하지 않아 쓰지 않는다.)
-        """
-        k = len(per_round)
-        out = {'status': 'too_few', 'rounds': k, 'need_rounds': None,
-               'low': None, 'high': None, 'min_rounds': self.VERDICT_MIN_ROUNDS}
-        if k < 3:
-            return out
-        diffs = [x['our_per100'] / 100.0 - x['real_per100'] / 100.0 for x in per_round]
-        mean = sum(diffs) / k
-        var = sum((d - mean) ** 2 for d in diffs) / (k - 1)
-        sd = var ** 0.5
-        if sd <= 0:
-            return out
-        base = sum(x['real_per100'] for x in per_round) / k / 100.0
-        # 참고용 구간은 기존대로 95%로 보여주되, 판정은 아래 99% 기준으로만 내린다.
-        lo95 = mean - self._t95(k - 1) * (sd / (k ** 0.5))
-        hi95 = mean + self._t95(k - 1) * (sd / (k ** 0.5))
-        if base > 0:
-            out['low'] = round((base + lo95) / base, 2)
-            out['high'] = round((base + hi95) / base, 2)
-
-        lo99 = mean - self._t99(k - 1) * (sd / (k ** 0.5))
-        hi99 = mean + self._t99(k - 1) * (sd / (k ** 0.5))
-        if k < self.VERDICT_MIN_ROUNDS:
-            # 표본이 부족하면 숫자가 아무리 좋아도 판정하지 않는다.
-            out['status'] = 'unknown'
-        else:
-            out['status'] = 'confirmed' if lo99 > 0 else ('worse' if hi99 < 0 else 'unknown')
-
-        # 아직 판정이 안 났다면, 현재 흐름이 그대로 이어질 때 몇 회차에서 판정이 나는지 추정.
-        # 판정과 동일한 기준(t99 + 최소 회차)을 써야 "다음 주면 판정 난다"고 해놓고
-        # 판정을 안 내리는 모순이 생기지 않는다.
-        if out['status'] == 'unknown' and mean > 0:
-            for kk in range(max(k + 1, self.VERDICT_MIN_ROUNDS), 401):
-                if mean - self._t99(kk - 1) * (sd / (kk ** 0.5)) > 0:
-                    out['need_rounds'] = kk - k
-                    break
-        return out
+        """Repeated comparisons to actual buyers are descriptive only."""
+        return {
+            'status': 'too_few' if len(per_round) < 3 else 'unknown',
+            'rounds': len(per_round), 'need_rounds': None, 'low': None, 'high': None,
+            'min_rounds': None, 'comparison': 'real_buyers_descriptive_only',
+        }
 
     def get_real_buyer_comparison(self, recent_limit: int = 10) -> Dict:
         """실제로 로또를 산 사람들의 실적 vs 우리 예측 실적 비교.
@@ -719,15 +720,12 @@ class EnhancedLottoDashboard:
                 return empty
 
             # 우리 예측 실적 (회차별)
-            with sqlite3.connect(self.predictions_db_path) as conn:
-                ours = {
-                    int(r): (int(c or 0), int(h or 0))
-                    for r, c, h in conn.execute("""
-                        SELECT round, COUNT(*),
-                               SUM(CASE WHEN match_count >= 3 THEN 1 ELSE 0 END)
-                        FROM prediction_results GROUP BY round
-                    """).fetchall()
-                }
+            eligibility = self._get_eligible_results()
+            ours = {}
+            for record in eligibility['eligible']:
+                counts = ours.setdefault(record['round'], [0, 0])
+                counts[0] += 1
+                counts[1] += int(record['match_count'] or 0) >= 3
             if not ours:
                 return empty
 
@@ -801,6 +799,8 @@ class EnhancedLottoDashboard:
 
             return {
                 'available': True,
+                'excluded_predictions': len(eligibility['excluded']),
+                'eligibility_rule': '추첨일 20:00 KST 판매 마감 전 발행분만 집계',
                 'rounds': rows,
                 'latest_round': rows[0]['round'] if rows else None,
                 'summary': {
@@ -848,41 +848,16 @@ class EnhancedLottoDashboard:
                 cursor.execute("SELECT COUNT(DISTINCT round) FROM predictions")
                 total_rounds = cursor.fetchone()[0]
                 
-                # 맞춘 개수별 분포 (실제 결과가 있는 경우)
-                cursor.execute("""
-                    SELECT match_count, COUNT(*) as cnt
-                    FROM prediction_results
-                    GROUP BY match_count
-                    ORDER BY match_count
-                """)
-
+                eligibility = self._get_eligible_results()
                 match_distribution = {0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0}
-                for row in cursor.fetchall():
-                    if row[0] is not None:
-                        match_distribution[row[0]] = row[1]
-
-                # 등수별 분포도 가져오기
-                cursor.execute("""
-                    SELECT
-                        SUM(CASE WHEN rank = 1 THEN 1 ELSE 0 END) as rank1,
-                        SUM(CASE WHEN rank = 2 THEN 1 ELSE 0 END) as rank2,
-                        SUM(CASE WHEN rank = 3 THEN 1 ELSE 0 END) as rank3,
-                        SUM(CASE WHEN rank = 4 THEN 1 ELSE 0 END) as rank4,
-                        SUM(CASE WHEN rank = 5 THEN 1 ELSE 0 END) as rank5
-                    FROM prediction_results
-                """)
-
-                row = cursor.fetchone()
-                if row and row[0] is not None:
-                    rank_stats = {
-                        '1등': row[0] or 0,
-                        '2등': row[1] or 0,
-                        '3등': row[2] or 0,
-                        '4등': row[3] or 0,
-                        '5등': row[4] or 0
-                    }
-                else:
-                    rank_stats = {'1등': 0, '2등': 0, '3등': 0, '4등': 0, '5등': 0}
+                rank_stats = {'1등': 0, '2등': 0, '3등': 0, '4등': 0, '5등': 0}
+                for record in eligibility['eligible']:
+                    matches = record['match_count']
+                    if matches in match_distribution:
+                        match_distribution[matches] += 1
+                    label = f"{record['rank']}등"
+                    if label in rank_stats:
+                        rank_stats[label] += 1
                 
                 return {
                     'total_predictions': total_predictions,
@@ -890,6 +865,8 @@ class EnhancedLottoDashboard:
                     'avg_predictions_per_round': total_predictions / total_rounds if total_rounds > 0 else 0,
                     'rank_distribution': rank_stats,
                     'total_wins': sum(rank_stats.values()),
+                    'checked_predictions': len(eligibility['eligible']),
+                    'excluded_predictions': len(eligibility['excluded']),
                     'match_distribution': match_distribution
                 }
                 
@@ -1244,12 +1221,13 @@ class EnhancedLottoDashboard:
             
             # 데이터베이스의 시간이 UTC로 저장된 경우 9시간 추가
             # 형식: "YYYY-MM-DD HH:MM:SS"
-            if ' ' in datetime_str:
-                from datetime import datetime
-                dt = datetime.strptime(datetime_str, '%Y-%m-%d %H:%M:%S')
+            if ' ' in datetime_str or 'T' in datetime_str:
+                dt = datetime.fromisoformat(datetime_str)
                 
                 # UTC를 KST로 변환 (UTC + 9시간)
-                kst_dt = dt.replace(tzinfo=pytz.UTC).astimezone(pytz.timezone('Asia/Seoul'))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=pytz.UTC)
+                kst_dt = dt.astimezone(pytz.timezone('Asia/Seoul'))
                 
                 # 한국 시간대로 표시 - 예측 번호는 그대로 유지
                 return kst_dt.strftime('%Y-%m-%d %H:%M:%S')
@@ -1454,6 +1432,7 @@ class EnhancedLottoDashboard:
                 # 날짜별로 그룹화
                 predictions_by_date = {}
                 all_predictions = []
+                naive_timezone = legacy_prediction_timezone(conn)
                 
                 for row in cursor.fetchall():
                     date_str = row[7][:10] if row[7] else 'Unknown'  # YYYY-MM-DD 형식만 추출
@@ -1467,8 +1446,10 @@ class EnhancedLottoDashboard:
                         'source': row[5],
                         'characteristics': json.loads(row[6]) if row[6] else {},
                         'datetime': self._convert_to_kst(row[7]),  # KST로 변환
-                        'date': date_str
+                        'date': date_str,
+                        'eligibility': classify_prediction_timestamp(row[7], current_draw_date, naive_timezone),
                     }
+                    pred_data['performance_eligible'] = pred_data['eligibility'] == 'eligible'
                     
                     if date_str not in predictions_by_date:
                         predictions_by_date[date_str] = []
@@ -1867,6 +1848,8 @@ HTML_TEMPLATE_V2 = """
       .warn-card { background: var(--bad-weak); border: 1px solid color-mix(in srgb, var(--bad) 30%, transparent); border-radius: var(--r-md); padding: 15px 18px; }
       .warn-card .wt { display: flex; align-items: center; gap: 9px; font-weight: 700; color: var(--bad); font-size: 14px; }
       .warn-card .wl { margin-top: 8px; font-size: 12px; color: var(--bad); display: flex; flex-wrap: wrap; gap: 6px; }
+      .policy-summary { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 13px; line-height: 1.8; }
+      .policy-note { margin: 12px 0; color: var(--text-2); font-size: 12px; line-height: 1.8; }
 
       /* 상태(로딩/빈/오류) */
       .state { padding: 38px 20px; text-align: center; color: var(--muted); }
@@ -2078,6 +2061,11 @@ HTML_TEMPLATE_V2 = """
             </div>
         </section>
 
+        <section class="card span-12" id="historicalPolicySection">
+            <div class="card-h"><span class="dot"></span>자동 필터 재검증<span class="sub" id="historicalPolicySub"></span></div>
+            <div id="historicalPolicyBody"><div class="state">필터 적용 현황을 불러오는 중...</div></div>
+        </section>
+
         <!-- Row 3: 통계 영역 -->
         <section class="span-12" id="statsSection" style="display:grid; grid-template-columns: repeat(12,1fr); gap: var(--gap);">
             <div class="card span-5" id="distCard">
@@ -2233,6 +2221,7 @@ HTML_TEMPLATE_V2 = """
         // 그대로 두고, 화면에 보일 때만 변환한다(과거 데이터와의 정합성 유지).
         function prettySource(src) {
             if (!src) return '-';
+            if (/HistoricalFilter/i.test(src)) return '역사 패턴별 필터를 통과한 후보에서 선택';
             const m = String(src).match(/K=(\\d+)K/);
             const pool = m ? (parseInt(m[1], 10) / 10).toFixed(0) + '만' : '';
             if (/ExtremePool/i.test(src)) {
@@ -2264,6 +2253,8 @@ HTML_TEMPLATE_V2 = """
                 return '<span class="chip chip-bad">무효</span>';
             if (!numbers.every(n => n >= 1 && n <= 45))
                 return '<span class="chip chip-bad">범위초과</span>';
+            if (source && source.startsWith('HistoricalFilter'))
+                return '<span class="chip chip-ok" title="생성 시점의 역사 패턴별 필터를 통과한 조합">역사필터</span>';
             const failed = [];
             const oddCount = numbers.filter(n => n % 2 === 1).length;
             if (oddCount === 0 || oddCount === 6) failed.push('홀짝');
@@ -2290,6 +2281,7 @@ HTML_TEMPLATE_V2 = """
         // ===== 초기화 =====
         window.onload = async function () {
             applyThemeIcon();
+            loadHistoricalFilterStatus();
             setStatus('load', '데이터 로딩 중');
             await loadQuickPredictionStatus();
             await loadRounds();
@@ -2300,6 +2292,7 @@ HTML_TEMPLATE_V2 = """
                 if (s && s.style.display !== 'none') loadOptimizerStatus();
             }, 30000);
             setInterval(loadQuickPredictionStatus, 60000);
+            setInterval(loadHistoricalFilterStatus, 60000);
             refreshWatch();
             setInterval(() => { if (document.visibilityState === 'visible') refreshWatch(); }, 60000);
         };
@@ -2428,7 +2421,7 @@ HTML_TEMPLATE_V2 = """
             const list = document.getElementById('failedFiltersList');
             if (validation && !validation.passed) {
                 wrap.style.display = '';
-                msg.textContent = validation.warning_message || '당첨번호가 필터에 의해 제외되었습니다.';
+                msg.textContent = '구 16필터 참고 · ' + (validation.warning_message || '당첨번호의 옛 기준 비교 결과');
                 list.innerHTML = '';
                 if (validation.failed_filters && validation.failed_filters.length) {
                     validation.failed_filters.forEach(f => {
@@ -2489,7 +2482,8 @@ HTML_TEMPLATE_V2 = """
             // 추첨이 끝난 회차는 '그 회차 전체'에서 잘 맞은 순으로 뽑는다.
             let featuredCards;
             if (win) {
-                featuredCards = preds.slice().sort((a, b) => (b.matches || 0) - (a.matches || 0));
+                featuredCards = preds.filter(p => p.performance_eligible !== false)
+                    .sort((a, b) => (b.matches || 0) - (a.matches || 0));
             } else {
                 // 추첨 전에는 최신 생성분을 보여준다(어떤 번호가 새로 나왔는지가 관심사).
                 const byDate = {};
@@ -2503,8 +2497,12 @@ HTML_TEMPLATE_V2 = """
                 // [2026-08-06] 저장값 confidence는 0.5 + 0.45*백분위 형태라 어떤 조합도 50 미만이
                 // 나올 수 없었다(최악의 조합도 화면엔 50). 표시할 때 진짜 백분위(0~100)로 되돌린다.
                 // DB 저장값은 기록 호환을 위해 그대로 둔다.
-                const _raw = pred.confidence || 0;
-                const conf = Math.max(0, Math.min(100, Math.round((_raw - 0.5) / 0.45 * 100)));
+                const _raw = pred.confidence;
+                const conf = typeof _raw === 'number' && Number.isFinite(_raw)
+                    ? Math.max(0, Math.min(100, Math.round((_raw - 0.5) / 0.45 * 100))) : null;
+                const confidenceHtml = conf === null
+                    ? '<span class="pc-ring" title="전형성·당첨확률 추정 미제공. 모델 점수는 후보 순위용입니다.">미제공</span>'
+                    : '<span class="pc-ring" title="전형성: 역대 분포 근접도이며 당첨확률이 아닙니다."><span class="ring" style="--p:' + conf + '"><span>' + conf + '</span></span></span>';
                 let balls = '';
                 (pred.numbers || []).forEach(n => {
                     const hit = win && win.numbers && win.numbers.includes(n);
@@ -2516,7 +2514,9 @@ HTML_TEMPLATE_V2 = """
                 // [HF 배포 2026-07-04] 기술적 source(예: ExtremePool-Diversity(K=1500K,cover=30/45))를
                 // 일반 사용자용 쉬운 라벨로 치환. 원본 전체는 아래 title(마우스 호버) 에 그대로 보존.
                 let srcLabel;
-                if (srcRaw.startsWith('ExtremePool')) {
+                if (srcRaw.startsWith('HistoricalFilter')) {
+                    srcLabel = '역사 패턴 필터';
+                } else if (srcRaw.startsWith('ExtremePool')) {
                     const _cm = srcRaw.match(/cover=(\d+)/);
                     srcLabel = '극단 제거 풀' + (_cm ? ' (' + _cm[1] + '/45)' : '');
                 } else if (srcRaw.startsWith('ML')) {
@@ -2540,7 +2540,7 @@ HTML_TEMPLATE_V2 = """
                     '<div class="pred-card" style="animation-delay:' + (i * 0.04) + 's">' +
                     '<div class="pc-top"><span class="pc-set">SET ' + (i + 1) + '</span>' +
                     '<span class="pc-src ' + (srcKind === 'pool' ? 's-pool' : srcKind) + '" title="' + escapeHtml(srcRaw) + '">' + srcLabel + '</span>' +
-                    '<span class="pc-ring" title="전형성: 이 조합이 역대 당첨번호 분포에 얼마나 가까운가(=극단적이지 않은가)의 백분위. 당첨 확률이 아닙니다."><span class="ring" style="--p:' + conf + '"><span>' + conf + '</span></span></span></div>' +
+                    confidenceHtml + '</div>' +
                     '<div class="pc-balls">' + balls + '</div>' +
                     '<div class="pc-foot">' + foot + '</div></div>';
             });
@@ -2550,13 +2550,13 @@ HTML_TEMPLATE_V2 = """
             content.innerHTML = '<div style="font-size:11.5px;color:var(--muted);margin-bottom:12px;line-height:1.6;">' +
                 '각 카드 우측 원형 수치 = <b style="color:var(--text-2);">전형성</b> — ' +
                 '역대 당첨번호 분포에 얼마나 가까운지(극단적이지 않은지)를 백분위로 나타낸 값입니다. ' +
-                '<b>당첨 확률이 아닙니다.</b></div><div class="pred-grid">' + cards + '</div>';
+                '<b>당첨 확률이 아닙니다.</b> 미제공 표시는 해당 수치를 계산하지 않았다는 뜻입니다.</div><div class="pred-grid">' + cards + '</div>';
 
             // 전체 로그 테이블(진행적 공개)
             renderLogTable(preds, win);
 
             // 공식 통계 비교 + hero mini + 성과 보관
-            renderInsights(data, preds);
+            renderInsights(data, win ? preds.filter(p => p.performance_eligible !== false) : preds);
         }
 
         function renderLogTable(preds, win) {
@@ -2568,18 +2568,20 @@ HTML_TEMPLATE_V2 = """
                     const hit = win && win.numbers && win.numbers.includes(n);
                     balls += ballHtml(n, { sm: true, hit: hit });
                 });
-                const conf = ((p.confidence || 0) * 100).toFixed(1);
+                const conf = typeof p.confidence === 'number' && Number.isFinite(p.confidence)
+                    ? (p.confidence * 100).toFixed(1) + '%' : '미제공';
                 // data-label: 모바일에서 표가 카드로 바뀔 때 각 줄 앞에 붙는 이름표.
                 // 추첨 전 회차는 '일치/등수'가 전부 '-'라 줄만 차지하므로 아예 그리지 않는다.
                 const cMatch = win
                     ? '<td data-label="일치">' + (p.matches || 0) + '개</td>' +
-                      '<td data-label="등수">' + (p.rank ? '<span class="rank-badge rk-' + p.rank + '">' + p.rank + '등</span>' : '미당첨') + '</td>'
+                      '<td data-label="등수">' + (p.performance_eligible === false ? '성과 제외' :
+                      (p.rank ? '<span class="rank-badge rk-' + p.rank + '">' + p.rank + '등</span>' : '미당첨')) + '</td>'
                     : '<td data-label="일치" class="pre-draw">-</td><td data-label="등수" class="pre-draw">-</td>';
                 rows +=
                     '<tr><td data-label="날짜" style="white-space:nowrap;">' + escapeHtml(p.date || '') + '</td>' +
                     '<td data-label="회차" style="text-align:center;">' + escapeHtml(p.round) + '</td>' +
                     '<td data-label="예측 번호" class="c-nums"><div style="display:flex;gap:4px;flex-wrap:wrap;">' + balls + '</div></td>' +
-                    '<td data-label="전형성" style="font-family:var(--font-mono);" title="역대 당첨번호 분포에 얼마나 가까운지(=극단 회피도)의 백분위. 당첨 확률이 아닙니다.">' + conf + '%</td>' +
+                    '<td data-label="전형성" style="font-family:var(--font-mono);" title="역대 당첨번호 분포의 근접도. 당첨확률이 아니며 계산하지 않은 값은 미제공으로 표시합니다.">' + conf + '</td>' +
                     '<td data-label="방식" class="c-src" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + escapeHtml(p.source) + '"><span>' + escapeHtml(prettySource(p.source)) + '</span></td>' +
                     cMatch +
                     '<td data-label="필터">' + filterChip(p.numbers, p.source || '') + '</td></tr>';
@@ -2594,6 +2596,13 @@ HTML_TEMPLATE_V2 = """
         function renderInsights(data, preds) {
             const win = data.winning_numbers;
             const total = preds.length;
+            if (win && !total) {
+                const heroMini = document.getElementById('heroMini');
+                if (heroMini) heroMini.textContent = '판매 마감 전 발행시각을 확인할 수 있는 예측이 없습니다.';
+                const details = document.getElementById('officialDetails');
+                if (details) details.style.display = 'none';
+                return;
+            }
             let totalMatches = 0, maxMatches = 0;
             const rankCounts = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
             preds.forEach(p => {
@@ -2656,19 +2665,125 @@ HTML_TEMPLATE_V2 = """
             }
         }
 
-        // 시스템 핵심 지표(통과율/극단성 풀) - 회차 무관, 파일 기반이라 1회만 로드 후 캐시
+        let __historicalStatus = null, __historicalStatusAt = 0, __historicalRequest = null;
+        async function loadHistoricalFilterStatus() {
+            if (__historicalStatus && Date.now() - __historicalStatusAt < 30000) return __historicalStatus;
+            if (__historicalRequest) return __historicalRequest;
+            __historicalRequest = (async () => {
+                const response = await fetchJson('/api/historical-filter-policy');
+                const data = response.ok && response.data ? response.data : {available: false};
+                __historicalStatus = data;
+                __historicalStatusAt = Date.now();
+                renderHistoricalFilterStatus(data);
+                return data;
+            })();
+            try { return await __historicalRequest; }
+            finally { __historicalRequest = null; }
+        }
+        function renderHistoricalFilterStatus(data) {
+            const body = document.getElementById('historicalPolicyBody');
+            const subtitle = document.getElementById('historicalPolicySub');
+            if (!body || !subtitle) return;
+            const count = n => n == null ? '—' : Number(n).toLocaleString();
+            const percent = n => n == null ? '—' : (Number(n) * 100).toFixed(2) + '%';
+            const cutoff = n => n == null ? '—' : Number(n).toFixed(3) + '%';
+            const strategyName = name => ({occurrence_exclusion: '미출현·희귀 출현 제외',
+                joint_occurrence: '공동 임계값 검증', screened_rarity: '손실 한도 검증'})[name] || name || '확인 대기';
+            const historical = data.mode === 'historical_filters';
+            const empirical = data.policy_strategy === 'occurrence_exclusion';
+            subtitle.textContent = historical ? '역사 패턴별 필터' : data.mode === 'score' ? '점수순 후보 선택' : '';
+            if (!historical && data.mode === 'score') {
+                body.innerHTML = '<p class="policy-note">현재 점수순 후보 선택 모드입니다. 역사 패턴별 필터 정책은 적용하지 않습니다.</p>';
+                return;
+            }
+            if (!data.available) {
+                body.innerHTML = '<p class="policy-note">현재 설정: ' + escapeHtml(strategyName(data.configured_strategy)) +
+                    (data.configured_strategy === 'occurrence_exclusion' ? ' · 발생률 기준 ' + cutoff(data.configured_cutoff_percent) : '') +
+                    '</p><p class="policy-note">아직 적용 현황이 없습니다. 다음 예측 생성 시 최신 회차로 필터를 갱신합니다.</p>';
+                return;
+            }
+            subtitle.textContent += ' · ' + count(data.train_until) + '회까지 학습' +
+                (data.configuration_changed ? ' · 설정 변경 후 갱신 대기' : data.stale === true ? ' · 새 회차 갱신 대기' :
+                    data.stale === false ? ' · 저장된 회차·설정 일치' : ' · 최신 회차 확인 대기');
+            const validation = data.validation_rejected == null ? '검증 기록 대기' :
+                count(data.validation_rejected) + ' / ' + count(data.validation_count) + '회 (' + percent(data.validation_loss) + ')';
+            let html = '<p class="policy-note">현재 설정: <b>' + escapeHtml(strategyName(data.configured_strategy)) + '</b>' +
+                (data.configured_strategy === 'occurrence_exclusion' ? ' · 발생률 기준 ' + cutoff(data.configured_cutoff_percent) +
+                    ' · 조건군별 별도 기준 ' + count(Object.keys(data.configured_family_overrides || {}).length) + '개' : '') + '</p>';
+            html += '<p class="policy-note">저장된 적용 정책: <b>' + escapeHtml(strategyName(data.policy_strategy)) + '</b>' +
+                (empirical ? ' · 발생률 기준 ' + cutoff(data.policy_cutoff_percent) : '') + '</p>';
+            if (data.configuration_error) html += '<p class="policy-note">현재 설정 확인 필요: ' + escapeHtml(data.configuration_error) + '</p>';
+            html += '<div class="policy-summary"><span>학습 항목 <b>' + count(data.learned_feature_count) +
+                '개</b></span><span>선택 조건 <b>' + count(data.selected_rule_count) +
+                '개</b></span><span>이번 회차 적용 <b>' + count(data.active_rule_count) +
+                '개</b></span><span>' + (empirical ? '집계 방식 <b>전체 과거 출현 집계 (별도 검증 아님)' :
+                    '검증에서 제외된 당첨조합 <b>' + validation) + '</b></span></div>';
+            const pool = data.pool_current ? data.pool : null;
+            if (pool) {
+                html += '<p class="policy-note">전체 ' + count(pool.total_combinations ?? pool.input_combinations) +
+                    '개 → 후보 <b>' + count(pool.retained_combinations) + '</b>개 · 규칙으로 ' +
+                    count(pool.rejected_combinations ?? pool.pattern_rejected) + '개 제외 <b>(전체 조합 실측)</b></p>';
+            } else {
+                html += '<p class="policy-note">현재 정책의 전체 조합 실측 집계는 예측 생성 후 표시됩니다.</p>';
+            }
+            if (data.reference_removal_estimate != null) {
+                html += '<p class="policy-note">참고 표본 ' + count(data.reference_sample_size) +
+                    '개에서 추정한 제거율 ' + percent(data.reference_removal_estimate) + ' · 전체 조합 실측과 구분합니다.</p>';
+            }
+            const discovery = data.discovery || {};
+            if (!empirical) {
+                html += '<p class="policy-note">새 복합 패턴 탐색: ' + count(discovery.generated_pairs) +
+                    '개 후보 → ' + count(discovery.training_shortlist) + '개 추가 검증 → <b>' +
+                    count(discovery.accepted) + '개 실제 적용</b></p>';
+            }
+            if (data.joint_search) {
+                html += '<p class="policy-note">공동 임계값 탐색: ' + count(data.joint_search.conditions) +
+                    '개 조건 (연속 회차 조건 ' + count(data.joint_search.repeat_conditions) + '개 포함)</p>';
+                for (const result of data.joint_validation || []) {
+                    const label = result.name === 'common' ? '공통 임계값' : '조건군별 임계값';
+                    html += '<p class="policy-note">' + label + ': 당첨조합 ' + count(result.draws_retained) +
+                        '/' + count(result.draws) + '회 보존 · 후보 보존 추정 ' +
+                        percent(1 - result.reference_removal_estimate) + ' · ' +
+                        (result.passed ? '검증 통과' : '검증 미통과') + '</p>';
+                }
+            }
+            const descriptions = data.active_rule_descriptions || [];
+            html += '<details class="disc"><summary>적용 규칙과 미채택 사유</summary><div class="disc-body">' +
+                (descriptions.length ? '<ul>' + descriptions.map(description => '<li>' + escapeHtml(description) +
+                    '인 조합 제외</li>').join('') + '</ul>' : '<p class="policy-note">' +
+                    (empirical ? '이번 회차 문맥에 해당하는 제외 조건이 없습니다.' : '현재 검증을 통과한 제외 규칙이 없습니다.') + '</p>');
+            const inactive = data.inactive_rule_descriptions || [];
+            if (inactive.length) {
+                html += '<p class="policy-note">이번 회차 문맥 미충족으로 비활성: ' + count(data.inactive_rule_count) + '개</p>' +
+                    '<details class="disc"><summary>비활성 조건 보기</summary><ul>' + inactive.map(description =>
+                        '<li>' + escapeHtml(description) + '</li>').join('') + '</ul></details>';
+            }
+            const reasons = data.not_selected_reasons || [];
+            html += '<p class="policy-note">미채택: ' + (reasons.length ? reasons.map(reason =>
+                escapeHtml(reason.label) + ' ' + count(reason.count) + '개').join(' · ') : '해당 없음') + '</p>' +
+                '<p class="policy-note">' + (empirical ?
+                    '새 회차가 입력되면 다음 예측 전에 출현 집계를 갱신합니다. 과거 미출현은 앞으로의 발생 가능성이 0이라는 뜻이 아닙니다.' :
+                    '새 회차가 입력되면 다음 예측 전에 자동 재검증합니다. 검증 손실은 나중 구간의 실제 당첨조합 중 제외된 비율입니다.') +
+                '</p></div></details>';
+            body.innerHTML = html;
+        }
+
+        // 파일 기반 지표도 새로운 회차와 풀 생성 결과를 반영한다.
         let __sysMetrics = null;
+        let __sysMetricsAt = 0;
         async function loadSystemMetrics() {
-            if (__sysMetrics) return __sysMetrics;
+            if (__sysMetrics && Date.now() - __sysMetricsAt < 30000) return __sysMetrics;
             const [inc, ext] = await Promise.all([
                 fetchJson('/api/inclusion-rate'),
-                fetchJson('/api/extremeness-pool')
+                fetchJson('/api/extremeness-pool'),
+                loadHistoricalFilterStatus()
             ]);
             const incData = (inc.ok && inc.data && inc.data.data) ? inc.data.data : null;
             __sysMetrics = {
                 inclusion: incData && incData.overall ? incData.overall : null,
                 pool: (ext.ok && ext.data && !ext.data.error) ? ext.data : null
             };
+            __sysMetricsAt = Date.now();
             return __sysMetrics;
         }
         function fmtK(n) {
@@ -2681,7 +2796,8 @@ HTML_TEMPLATE_V2 = """
             const grid = document.getElementById('kpiGrid');
             document.getElementById('kpiSub').textContent = currentRound ? currentRound + '회차' : '';
             const m = await loadSystemMetrics();
-            const preds = data.all_predictions || [];
+            const storedPreds = data.all_predictions || [];
+            const preds = data.winning_numbers ? storedPreds.filter(p => p.performance_eligible !== false) : storedPreds;
             const win = data.winning_numbers;
 
             // 1) 필터 통과율(참고): (구)16필터가 역사적 당첨번호를 보존하는 비율.
@@ -2781,7 +2897,8 @@ HTML_TEMPLATE_V2 = """
             if (!inc || !inc.available || !inc.rounds || !inc.rounds.length) return '';
             const latest = inc.rounds[0];
             const sm = inc.summary || {};
-            const frac = sm.pool_fraction || latest.pool_fraction || 0;
+            // 풀 방식이 바뀌면 회차마다 크기가 다르므로, 바로 옆에 적는 최신 풀 크기와 같은 회차의 비율을 쓴다.
+            const frac = latest.pool_fraction || sm.pool_fraction || 0;
             const poolText = latest.pool_size ? (Math.round(latest.pool_size / 10000) + '만 개') : '';
             const expected = (sm.expected_if_random || 0).toFixed(1);
             return '' +
@@ -2826,7 +2943,9 @@ HTML_TEMPLATE_V2 = """
             // 항상 '마지막 회차 기준'임을 부제에 못박는다(어느 회차까지 반영됐는지가 첫 궁금증이다).
             document.getElementById('scoreSub').textContent =
                 (vr.latest_round ? vr.latest_round + '회까지 · ' : '') +
-                (s.rounds || 0) + '개 회차 · 우리 예측 ' + (s.our_tickets || 0).toLocaleString() + '장';
+                (s.rounds || 0) + '개 회차 · 우리 예측 ' + (s.our_tickets || 0).toLocaleString() + '장' +
+                ' · 판매 마감 전 발행분' +
+                (vr.excluded_predictions ? ' · 마감 후/시각 불명 ' + vr.excluded_predictions + '장 제외' : '');
 
             // 두 줄 비교 블록 (이번 회차 / 전체 공통 모양)
             function block(title, note, realV, ourV, ratio) {
@@ -2891,27 +3010,9 @@ HTML_TEMPLATE_V2 = """
             html += block('전체 합계', (s.rounds || 0) + '개 회차 · 우리 ' + (s.our_tickets || 0).toLocaleString() + '장',
                           s.real_per100, s.our_per100, s.ratio);
 
-            // 판정: 통계 용어(신뢰구간 등) 대신 풀어서 쓴다
-            // [2026-08-06] '실력'이라는 단정을 쓰지 않는다. 매주 재검정되는 구조라
-            // 진짜 차이가 0이어도 언젠가 통과할 수 있고, 무엇보다 로또는 매 회차 독립이라
-            // 과거 기록이 앞으로의 당첨을 뜻하지 않는다.
-            const minR = v.min_rounds || 20;
-            let verdictHtml;
-            if (v.status === 'confirmed') {
-                verdictHtml = '<b>지금까지의 기록은 우연만으로 설명하기 어렵습니다</b>' +
-                    ' (' + (v.rounds || 0) + '개 회차 기준). ' +
-                    '다만 로또는 매 회차 독립 추첨이라, 이것이 앞으로의 당첨을 보장하지는 않습니다.';
-            } else if (v.status === 'worse') {
-                verdictHtml = '<b>지금까지는 실제로 산 사람들보다 낮습니다.</b> ' +
-                    '회차가 더 쌓이면 달라질 수 있습니다.';
-            } else {
-                verdictHtml = '<b>아직은 실력인지 운인지 알 수 없습니다.</b> ' +
-                    '지금은 ' + (v.rounds || 0) + '개 회차뿐이라, 운만으로도 이 정도 차이는 납니다.' +
-                    (v.need_rounds
-                        ? ' 지금 흐름이 그대로 이어진다고 가정하면 <b>' + v.need_rounds + '회차</b>쯤 더 쌓여야 ' +
-                          '판단해볼 수 있습니다(최소 ' + minR + '회차 필요).'
-                        : ' 최소 ' + minR + '개 회차는 쌓여야 판단할 수 있습니다.');
-            }
+            const verdictHtml = '<b>실제 구매자와 비교한 과거 기록입니다.</b> ' +
+                '구매자가 고른 번호의 분포는 균등 무작위와 다를 수 있습니다. ' +
+                '이 비교만으로 미래 예측력이 높아졌다고 판단할 수 없습니다.';
             html += '<div style="padding:12px 14px; border-radius:10px; background:rgba(127,127,127,.10); ' +
                 'font-size:13px; line-height:1.75; margin-bottom:14px;">' + verdictHtml + '</div>';
 
@@ -3347,7 +3448,7 @@ def get_vs_real_buyers():
 @app.route('/api/pool-inclusion')
 @limiter.limit("300 per hour")
 def get_pool_inclusion():
-    """[2026-09-27] 전략의 1차 성적: 회차마다 1등 조합이 당시 추천 풀(극단성 풀)에 들어 있었는지.
+    """[2026-09-27] 전략의 1차 성적: 회차마다 1등 조합이 당시 추천 풀에 들어 있었는지.
 
     '3개 이상 맞은 장수'는 어떤 번호를 사도 평균이 한 장당 2.383%로 같아 전략 효과를 재지 못한다.
     이 시스템이 노리는 것은 1등 조합이 풀 안에 남는 것이므로 이것을 따로 보여준다.
@@ -3393,7 +3494,7 @@ def get_draw_watch_status():
 
 @app.route('/api/filter-criteria')
 def get_filter_criteria():
-    """[dashboard-monitoring-2] 클라이언트 검증 배지용 실제 필터 기준값 (config 단일 소스).
+    """구 16필터 참고 배지용 기준값. 현재 역사패턴 정책과 구분한다.
 
     하드코딩 드리프트 방지: 서버가 로드한 sum_range/consecutive 값을 그대로 내려준다.
     """
@@ -3403,6 +3504,7 @@ def get_filter_criteria():
         sr = fc.get('sum_range', {}) or {}
         cons = fc.get('consecutive', {}) or {}
         return jsonify({
+            'scope': 'legacy_16_filters',
             'sum_min': sr.get('min_sum', 45),
             'sum_max': sr.get('max_sum', 235),
             'max_consecutive': cons.get('max_consecutive', 5),
@@ -3410,6 +3512,221 @@ def get_filter_criteria():
     except Exception as e:
         logging.warning(f"[Dashboard] 필터 기준값 조회 실패: {e}")
         return jsonify({'error': True})
+
+
+def _historical_rule_description(rule, strategy=None):
+    names = {
+        'sum': '번호 합계', 'std_x10': '표준편차 × 10', 'max_gap': '최대 번호 간격',
+        'range': '최대·최소 번호 차이', 'odd_count': '홀수 개수', 'low_count': '1~22 번호 개수',
+        'ac_value': 'AC 값', 'prime_count': '소수 개수', 'distinct_last_digits': '끝자리 종류 수',
+        'max_consecutive': '조합 안의 연속번호 길이', 'max_same_last_digit': '같은 끝자리 최대 개수',
+        'max_section_occupancy': '한 구간에 몰린 번호 개수', 'digit_sum': '전체 자릿수 합',
+        'max_multiple_count': '동일 배수 최대 개수', 'max_arithmetic_length': '등차수열 길이',
+        'geometric_triples': '등비수열 세 번호 묶음 수', 'previous_overlap': '직전 회차와 겹치는 번호 수',
+        'max_streak_extension': '번호의 연속 회차 출현 길이',
+        'legacy_match_max': '과거 당첨번호와 최대 일치 개수',
+        'legacy_odd_count': '홀수 개수', 'legacy_even_count': '짝수 개수',
+        'legacy_consecutive_max': '조합 안의 연속번호 길이', 'legacy_min_gap': '최소 번호 간격',
+        'legacy_sum': '번호 합계', 'legacy_same_last_digit_max': '같은 끝자리 최대 개수',
+        'legacy_max_gap': '최대 번호 간격', 'legacy_section_max': '3개 구간 중 최대 번호 개수',
+        'legacy_average': '번호 평균', 'legacy_arithmetic_max': '등차수열 길이',
+        'legacy_geometric_max': '정수비 등비수열 길이', 'legacy_prime_count': '소수 개수',
+        'legacy_digit_sum': '전체 자릿수 합', 'legacy_digit_sum_range': '번호별 자릿수 합의 범위',
+        'legacy_std_dev': '번호 표준편차', 'legacy_variance': '번호 분산',
+        'legacy_dispersion_min_gap': '최소 번호 간격', 'legacy_dispersion_max_gap': '최대 번호 간격',
+        'legacy_avg_gap': '평균 번호 간격', 'legacy_outlier_count': '사분위 범위 밖 번호 개수',
+        'legacy_quadrant_max': '4개 구간 중 최대 번호 개수', 'legacy_ac_value': 'AC 값',
+    }
+    names.update({f'legacy_fixed_step_{step}': f'간격 {step}인 등차수열 길이' for step in range(2, 45)})
+    names.update({f'legacy_multiple_{base}': f'{base}의 배수 개수' for base in (2, 3, 4, 5)})
+    names.update({
+        f'legacy_ten_section_{section}': f'{1 + 10 * (section - 1)}~{min(10 * section, 45)} 번호 개수'
+        for section in range(1, 6)
+    })
+    if rule.get('kind') in {'single', 'interaction', 'repeat'} and rule.get('clauses'):
+        from src.core.occurrence_patterns import DESCRIPTIONS
+
+        clauses = []
+        for clause in rule['clauses']:
+            feature = clause.get('feature', '패턴값')
+            name = names.get(feature, DESCRIPTIONS.get(feature, feature))
+            value = clause.get('threshold', '—')
+            op = clause.get('op')
+            if op == 'not_in':
+                values = ', '.join(str(item) for item in clause.get('values', []))
+                clauses.append(f"{name} 값이 과거 관측값 {{{values}}}에 없음")
+            elif op == 'eq':
+                clauses.append(f"{name} = {value}")
+            else:
+                relation = {'lt': '미만', 'gt': '초과', 'le': '이하', 'ge': '이상'}.get(op, f"조건 {op}")
+                clauses.append(f"{name} {value} {relation}")
+        description = ' 그리고 '.join(clauses)
+        if rule['kind'] == 'repeat':
+            length = int(rule.get('length', 1))
+            if strategy == 'occurrence_exclusion':
+                description += f" 상태가 직전 {length}회 연속이며 이번 회차에도 이어짐 ({length + 1}회째)"
+            else:
+                description += f" 상태가 {length}회 연속"
+                if length > 1:
+                    description += f" (직전 {length - 1}회가 같은 상태일 때)"
+        occurrences = rule.get('training_occurrences')
+        opportunities = rule.get('training_opportunities')
+        if occurrences is not None and opportunities is not None:
+            if opportunities:
+                rate = 100.0 * occurrences / opportunities
+                description += f" · 과거 해당 기회 {occurrences}/{opportunities}회 ({rate:.3f}%)"
+            else:
+                description += f" · 과거 해당 기회 {occurrences}/0회 (관측 기회 없음 · 발생률 미상)"
+        if strategy == 'occurrence_exclusion' and rule.get('cutoff_percent') is not None:
+            description += f" · 제외 기준 {rule['cutoff_percent']:g}%"
+        return description
+    if rule.get('feature') == 'interaction':
+        return ' + '.join(_historical_rule_description(clause) for clause in rule.get('clauses', []))
+    if rule.get('feature') == 'number_streak':
+        numbers = ', '.join(str(number) for number in rule.get('forbidden_numbers', []))
+        return f"연속 회차 출현 패턴 · 해당 번호 {numbers or '없음'}"
+    relation = '이하' if rule.get('side') == 'low' else '이상'
+    return f"{names.get(rule.get('feature'), '패턴값')} {rule.get('threshold', '—')} {relation}"
+
+
+def _read_historical_filter_status():
+    """Read published policy/counts and the local latest round; never learn or write."""
+    from collections import Counter
+    from src.core.pool_prediction_factory import get_pool_mode
+    from src.core.historical_filter_policy import HistoricalFilterPolicy
+
+    root = Path(app.config.get('HISTORICAL_STATUS_ROOT', Path(__file__).resolve().parents[2]))
+    status = {'available': False, 'mode': get_pool_mode(), 'latest_round': None, 'stale': None}
+    configured = None
+    try:
+        configured = HistoricalFilterPolicy(
+            None, config_path=root / 'configs' / 'historical_filter_policy.yaml',
+            cache_dir=root / 'cache' / 'historical_filters',
+        )._config()  # Read and validate settings only; never learn or build a pool.
+        status.update({
+            'configured_strategy': configured['strategy'],
+            'configured_cutoff_percent': configured['occurrence-cutoff-percent'],
+            'configured_family_overrides': configured['occurrence-family-overrides'],
+        })
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        status['configuration_error'] = str(exc)
+    db_path = root / 'data' / 'lotto_numbers.db'
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)
+            try:
+                status['latest_round'] = conn.execute('SELECT MAX(round) FROM lotto_numbers').fetchone()[0]
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+    policy_path = root / 'cache' / 'historical_filters' / 'latest.json'
+    if not policy_path.is_file():
+        return {**status, 'reason': 'not_built'}
+    try:
+        policy = json.loads(policy_path.read_text(encoding='utf-8'))
+        cutoff = int(policy['train_until'])
+        fingerprint = str(policy['fingerprint'])
+        rules = policy.get('rules', [])
+        strategy = policy.get('strategy', 'screened_rarity')
+        empirical = strategy == 'occurrence_exclusion'
+        active_rules = [rule for rule in rules if not empirical or rule.get('active_for_prediction', False)]
+        inactive_rules = [rule for rule in rules if empirical and not rule.get('active_for_prediction', False)]
+        candidates = policy.get('candidates', [])
+        reasons = Counter(
+            item.get('reason', 'not_selected') for item in candidates
+            if item.get('status') not in {'active', 'selected'}
+        )
+        labels = {
+            'insufficient_observed_context': '관측 회차 부족',
+            'no_useful_rare_training_tail': '유용한 희귀 범위 없음',
+            'insufficient_conditional_evidence': '연속 출현 근거 부족',
+            'per_filter_loss_budget': '개별 필터 손실 한도 초과',
+            'validation_loss_budget': '검증 손실 한도 초과',
+            'validation_removal_not_useful': '검증 대비 제거 효과 부족',
+            'redundant_or_too_small': '기존 규칙과 중복 또는 제거량 부족',
+            'marginal_loss_not_useful': '추가 제거 효과 부족',
+            'combined_loss_budget': '전체 필터 손실 한도 초과',
+            'holm_validation_failed': '다중 비교 검증 미통과',
+            'training_loss_budget': '학습 손실 한도 초과',
+            'too_little_reference_removal': '참고 표본 제거량 부족',
+            'training_removal_not_useful': '학습 대비 제거 효과 부족',
+            'duplicate_observed_masks': '같은 결과의 중복 패턴',
+            'not_in_training_shortlist': '추가 검증 후보 한도',
+        }
+        combined = policy.get('combined', {})
+        discovery = policy.get('discovery', {})
+        search = policy.get('search', {}) if policy.get('strategy') == 'joint_occurrence' else None
+        if search is not None:
+            discovery = {
+                'generated_pairs': search.get('interaction_pairs_examined', 0),
+                'training_shortlist': search.get('interaction_shortlist', 0),
+            }
+            if policy.get('status') == 'no_validated_advantage':
+                labels['not_selected'] = '공동 설정의 검증 기준 미통과'
+        reasons.update(discovery.get('training_rejection_counts', {}))
+        configuration_changed = bool(status.get('configuration_error'))
+        if configured is not None:
+            configuration_changed = (
+                strategy != configured['strategy']
+                or bool(policy.get('configuration') and policy['configuration'] != configured)
+            )
+        round_stale = cutoff != status['latest_round'] if status['latest_round'] is not None else None
+        status.update({
+            'available': True,
+            'train_until': cutoff,
+            'stale': True if configuration_changed else round_stale,
+            'configuration_changed': configuration_changed,
+            'policy_status': policy.get('status'),
+            'policy_strategy': strategy,
+            'policy_cutoff_percent': policy.get('search', {}).get('cutoff_percent') if empirical else None,
+            'policy_family_overrides': policy.get('search', {}).get('family_overrides', {}) if empirical else {},
+            'joint_search': search,
+            'joint_validation': policy.get('validation', []) if search is not None else [],
+            'learned_feature_count': len(policy.get('feature_statistics', {})),
+            'selected_rule_count': len(rules),
+            'active_rule_count': len(active_rules),
+            'inactive_rule_count': len(inactive_rules),
+            'active_rule_descriptions': [_historical_rule_description(rule, strategy) for rule in active_rules],
+            'inactive_rule_descriptions': [_historical_rule_description(rule, strategy) for rule in inactive_rules],
+            'validation_rejected': combined.get('validation_rejected'),
+            'validation_count': policy.get('validation_count'),
+            'validation_loss': combined.get('validation_loss'),
+            'reference_removal_estimate': combined.get('reference_removal_estimate'),
+            'reference_sample_size': combined.get('reference_sample_size'),
+            'discovery': {
+                'generated_pairs': discovery.get('generated_pairs', 0),
+                'training_shortlist': discovery.get('training_shortlist', 0),
+                'accepted': sum(rule.get('feature') == 'interaction' for rule in rules),
+            },
+            'not_selected_reasons': [
+                {'reason': reason, 'label': labels.get(reason, '추가 검증 기준 미충족'), 'count': count}
+                for reason, count in sorted(reasons.items())
+            ],
+            'pool': None,
+            'pool_current': False,
+        })
+        pool_path = policy_path.with_name('latest_pool.json')
+        if pool_path.is_file():
+            try:
+                pool = json.loads(pool_path.read_text(encoding='utf-8'))
+                if pool.get('policy_fingerprint') == fingerprint and pool.get('train_until') == cutoff:
+                    status['pool'] = pool
+                    status['pool_current'] = status['stale'] is False
+            except (OSError, ValueError, TypeError):
+                pass
+        return status
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {**status, 'available': False, 'reason': 'unreadable'}
+
+
+@app.route('/api/historical-filter-policy')
+def get_historical_filter_policy():
+    """Published automatic-filter status; no model construction or database writes."""
+    try:
+        return jsonify(_read_historical_filter_status())
+    except ValueError:
+        return jsonify({'available': False, 'mode': None, 'reason': 'invalid_mode'})
 
 @app.route('/api/performance')
 def get_performance():
@@ -3485,6 +3802,19 @@ def get_extremeness_pool():
     정책 JSON + curve 파일에서 읽어 반환한다. 파일만 읽으므로 가볍다(풀 재구성 없음).
     데이터가 없으면 가짜값 대신 error=True 반환(데이터 무결성 정책).
     """
+    from src.core.pool_prediction_factory import get_pool_mode
+    if get_pool_mode() == 'historical_filters':
+        status = _read_historical_filter_status()
+        pool = status.get('pool')
+        if not pool or not status.get('pool_current'):
+            return jsonify({'error': True, 'mode': 'historical_filters', 'message': '현재 역사필터 풀 실측 집계 대기'})
+        total = pool.get('total_combinations', pool.get('input_combinations', 0))
+        retained = pool.get('retained_combinations', 0)
+        return jsonify({
+            'error': False, 'mode': 'historical_filters', 'target_K': retained,
+            'total_combinations': total, 'pool_ratio': retained / total if total else None,
+            'round': status['train_until'], 'count_method': 'exact',
+        })
     fresh_dashboard = EnhancedLottoDashboard()
     root = fresh_dashboard.project_root
     TOTAL = 8145060  # C(45,6) 전체 조합 수(수학적 상수)
@@ -3493,8 +3823,10 @@ def get_extremeness_pool():
     try:
         if not os.path.exists(policy_path):
             return jsonify({'error': True, 'message': '극단성 풀 정책 파일(configs/extremeness_pool_policy.json) 없음'})
-        with open(policy_path, 'r', encoding='utf-8') as f:
-            policy = json.load(f)
+        from src.core.extremeness_threshold_selector import load_policy
+        policy = load_policy(policy_path)
+        if not policy:
+            return jsonify({'error': True, 'message': '극단성 풀 정책 또는 곡선 무결성 확인 실패'})
 
         target_K = int(policy.get('effective_target_K') or policy.get('raw_target_K') or 0)
         if target_K <= 0:
@@ -3509,20 +3841,10 @@ def get_extremeness_pool():
             'evidence': policy.get('evidence'),
         }
 
-        # 최신 walk-forward curve 파일에서 target_K에 해당하는 적합도(coverage/lift) 보강
-        results_dir = os.path.join(root, 'results')
-        curve_files = []
-        if os.path.isdir(results_dir):
-            curve_files = sorted(
-                fn for fn in os.listdir(results_dir)
-                if fn.startswith('extremeness_threshold_curve_') and fn.endswith('.json')
-            )
-        if curve_files:
-            with open(os.path.join(results_dir, curve_files[-1]), 'r', encoding='utf-8') as f:
-                cdata = json.load(f)
-            curve = cdata.get('curve', []) if isinstance(cdata, dict) else (cdata if isinstance(cdata, list) else [])
-            if curve:
-                entry = min(curve, key=lambda e: abs(int(e.get('target_K', 0)) - target_K))
+        # Only the curve embedded in the verified policy belongs to this K.
+        curve = policy.get('curve_snapshot', {}).get('curve', [])
+        for entry in curve:
+            if int(entry['target_K']) == target_K:
                 resp.update({
                     'coverage': entry.get('coverage'),
                     'lift': entry.get('lift'),
@@ -3531,10 +3853,11 @@ def get_extremeness_pool():
                     'reliable': entry.get('reliable'),
                     'observed_hits': entry.get('observed_hits'),
                     'expected_random_hits': entry.get('expected_random_hits'),
-                    'curve_round': curve_files[-1],
+                    'curve_round': policy['round'],
                 })
                 if entry.get('pool_ratio') is not None:
                     resp['pool_ratio'] = entry.get('pool_ratio')
+                break
         return jsonify(resp)
     except Exception as e:
         logging.error(f"[API] 극단성 풀 지표 조회 실패: {e}")
@@ -3552,6 +3875,7 @@ def get_winning_statistics(round_num=None):
 @csrf.exempt  # API 엔드포인트는 CSRF 검증 제외 (Rate Limiting으로 보호)
 @limiter.limit("30 per hour")  # Rate limit: 1시간에 30번
 @require_auth  # SEC-002: 외부 접근 시 토큰 인증 필요
+@one_generation_at_a_time
 def generate_new_predictions():
     """캐시된 모델을 활용한 예측 생성 API
 
@@ -3572,36 +3896,50 @@ def generate_new_predictions():
             os.chdir(project_root)
 
         # 필요한 모듈 import
-        from main import generate_final_predictions
         from src.core.db_manager import DatabaseManager
-        from src.core.integrated_filter_manager import IntegratedFilterManager
         from src.core.prediction_tracker import PredictionTracker
-        import pickle
-        import glob
 
         logging.info("[API] 예측 생성 시작...")
 
         # 기존 인스턴스 생성
         db_manager = DatabaseManager()
-        filter_manager = IntegratedFilterManager(db_manager)
 
         # 다음 회차 계산
         from datetime import datetime
         latest_round = db_manager.get_last_round()
         next_round = latest_round + 1
+        prediction_tracker = PredictionTracker()
 
         # [2026-09-27] 판매가 마감된 회차 번호로는 만들지 않는다(토 20:00 이후 새 당첨번호 반영 전).
-        from src.automation.draw_clock import sales_closed_for
-        _closed, _close_at = sales_closed_for(next_round)
-        if _closed:
+        # 저장 직전 검증과 같은 규칙을 먼저 적용해, 풀 계산을 기다린 뒤에야 거절당하지 않게 한다.
+        from src.core.prediction_guard import SalesClosedError, check_sales_window
+        try:
+            check_sales_window(db_manager, latest_round)
+        except SalesClosedError:
             return jsonify({
                 'success': False,
-                'error': f'{next_round}회 판매가 마감됐습니다({_close_at:%m-%d %H:%M}). '
+                'error': f'{next_round}회 판매가 마감됐습니다. '
                          f'당첨번호가 반영되면 다음 회차 예측을 만들 수 있습니다.',
                 'round': int(next_round)
             }), 409
+        except RuntimeError as exc:
+            return jsonify({'success': False, 'error': str(exc), 'round': int(next_round)}), 409
+
+        # 공개 서버는 재빌드 직후와 새 회차 직후에 풀 계산이 몇 분 걸린다. 요청을 붙잡아 두지 않고 알린다.
+        if _is_public_server():
+            _warm_error = _pool_warmer.last_error
+            if not _pool_warmer.ensure(latest_round):
+                _message = f'{next_round}회 예측을 준비하고 있습니다. 3~5분 뒤 다시 눌러 주세요.'
+                if _warm_error:
+                    logging.error(f"[API] 직전 풀 준비 실패, 다시 시도: {_warm_error}")
+                    _message = f'{next_round}회 예측 준비가 실패해 다시 시도하고 있습니다. 몇 분 뒤 다시 눌러 주세요.'
+                return jsonify({'success': False, 'preparing': True, 'error': _message,
+                                'round': int(next_round)}), 409
 
         final_predictions = []
+        _calibrated_selection = False
+        from src.core.pool_prediction_factory import get_pool_predictor, get_pool_mode
+        _pool_mode = get_pool_mode()
 
         # ============================================================
         # [신 아키텍처 2026-05-31] 0단계: 극단성 풀 + 5장 다양성 경로 (production 1차 경로와 동일)
@@ -3611,26 +3949,38 @@ def generate_new_predictions():
         # ============================================================
         if os.environ.get('LOTTO_USE_EXTREMENESS_POOL', '1') != '0':
             try:
-                from src.core.extremeness_pool_predictor import ExtremenessPoolPredictor
                 import random as _random
                 # [지속학습 감사 2026-07-04 P2] 정책 json(SSOT) 상속: 과거엔 K를 env/하드코딩
                 # 1.5M으로 '명시 전달'해 자동 K 재탐색이 effective_target_K를 바꿔도 대시보드
                 # 예측은 옛 K 풀로 만들어지는 잠재 단절이 있었다. env 미지정 시 target_K=None
                 # -> predictor가 정책 json -> env -> 기본값 순으로 해석(main.py와 동일 경로).
                 _k_env = os.environ.get('LOTTO_TARGET_POOL_K')
-                _epp = ExtremenessPoolPredictor(
+                _epp = get_pool_predictor(
                     db_manager, target_K=int(_k_env) if _k_env else None)
                 _epp.build_pool()  # 학습회차+K+가중치 동일 시 디스크 캐시 재사용
                 # [2026-06-05] '새 예측 생성' 버튼을 누를 때마다 다른 5세트가 나오도록 seed 를 매번
                 # 무작위로 바꾼다. (기존 seed=42 고정 -> 매번 동일 5세트 -> 누적 불가 문제 해결)
                 # 풀은 동일(캐시 재사용)하므로 비용 없이 풀 안에서 다른 다양성 조합을 탐색해 누적된다.
-                _seed = _random.randint(1, 2_000_000)
-                _epp_preds = _epp.predict(num_sets=5, seed=_seed)
+                _calibrated_selection = (
+                    _pool_mode == 'historical_filters'
+                    and _epp._historical_policy.get('effective_configuration', {}).get('candidate-selection') == 'calibrated'
+                )
+                # Calibrated selection reuses its verified seed; issued tickets
+                # advance through that same ranking without changing the model.
+                _seed = None if _calibrated_selection else _random.randint(1, 2_000_000)
+                _epp_preds = _epp.predict(
+                    num_sets=5, seed=_seed,
+                    prior_tickets=prediction_tracker.get_issued_combos(next_round),
+                )
                 if _epp_preds:
                     final_predictions.extend(_epp_preds)
-                    logging.info(f"[API] 극단성 풀 경로로 {len(final_predictions)}개 예측 생성 (K={_epp.target_K:,})")
+                    logging.info(f"[API] {_pool_mode} 풀에서 {len(final_predictions)}개 예측 생성 ({_epp.target_K:,}조합)")
+                if _pool_mode == 'historical_filters' and len(final_predictions) < 5:
+                    raise RuntimeError("검증된 역사 필터 풀에서 신규 조합 5개를 확보하지 못했습니다.")
             except Exception as e:
                 import traceback
+                if _pool_mode == 'historical_filters':
+                    raise RuntimeError(f"역사 필터 갱신/적용 실패: {e}") from e
                 logging.warning(f"[API] 극단성 풀 경로 실패 - QuickEngine으로 폴백: {e}")
                 logging.warning(traceback.format_exc())
 
@@ -3735,17 +4085,16 @@ def generate_new_predictions():
                 'round': int(next_round)
             }), 500
 
-        # 예측 저장
-        prediction_tracker = PredictionTracker()
-
         # 예측 형식 변환 (main.py와 동일) - JSON 직렬화를 위해 numpy 타입을 Python 타입으로 변환
         # [2026-07-02] ExtremenessPoolPredictor.predict()는 characteristics를 반환하지 않아
         # 이 경로로 저장된 세트는 특성이 전부 빈 {}였다. main.py 사이클 저장과 동일하게
         # 저장 직전에 특성을 계산해 채운다.
-        try:
-            from main import analyze_number_characteristics as _analyze_chars
-        except ImportError:
-            _analyze_chars = None
+        _analyze_chars = None
+        if not _calibrated_selection:
+            try:
+                from main import analyze_number_characteristics as _analyze_chars
+            except ImportError:
+                _analyze_chars = None
 
         predictions_to_save = []
         for idx, pred in enumerate(final_predictions, 1):
@@ -3756,25 +4105,38 @@ def generate_new_predictions():
             elif isinstance(numbers, list):  # 리스트인 경우 각 요소를 int로 변환
                 numbers = [int(num) for num in numbers]
 
-            characteristics = pred.get('characteristics', {}) if isinstance(pred, dict) else {}
-            if not characteristics and _analyze_chars is not None:
+            stored_characteristics = pred.get('characteristics', {}) if isinstance(pred, dict) else {}
+            characteristics = {}
+            if _analyze_chars is not None:
                 try:
                     characteristics = _analyze_chars(numbers)
                 except Exception:
                     characteristics = {}
+            # Persist both numerical descriptions and the applied policy/seed provenance.
+            characteristics.update(stored_characteristics or {})
+            confidence = pred.get('confidence') if isinstance(pred, dict) else None
 
             predictions_to_save.append({
                 'numbers': numbers,
-                'confidence': float(pred.get('confidence', 0.7)) if isinstance(pred, dict) else 0.7,
+                'confidence': float(confidence) if confidence is not None else None,
                 'source': pred.get('source', 'Dashboard') if isinstance(pred, dict) else 'Dashboard',
                 'characteristics': characteristics
             })
 
         # 저장 (누적 저장)
+        from src.core.prediction_guard import verify_prediction_round
+        try:
+            next_round = verify_prediction_round(
+                db_manager, latest_round, predictions_to_save,
+                _epp._historical_policy if _pool_mode == 'historical_filters'
+                and os.environ.get('LOTTO_USE_EXTREMENESS_POOL', '1') != '0' else None,
+            )
+        except RuntimeError as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 409
         success = prediction_tracker.save_predictions(
             round_num=next_round,
             predictions=predictions_to_save,
-            replace=False  # 기존 예측 유지
+            replace=False, require_new=True
         )
 
         if success:
@@ -3793,7 +4155,7 @@ def generate_new_predictions():
             'predictions': [
                 {
                     'numbers': [int(num) for num in pred['numbers']],  # 각 숫자를 Python int로 변환
-                    'confidence': float(pred.get('confidence', 0.7)),  # numpy float을 Python float으로 변환
+                    'confidence': pred.get('confidence'),
                     'source': pred.get('source', 'Dashboard')
                 }
                 for pred in predictions_to_save
@@ -3865,6 +4227,16 @@ def get_quick_prediction_status():
             'error': str(e)
         }), 500
 
+def _latest_pool_study(cursor):
+    """Pick the pool study with the newest trial, including older v6 databases."""
+    return cursor.execute("""
+        SELECT s.study_id, s.study_name
+        FROM trials t JOIN studies s ON s.study_id = t.study_id
+        WHERE s.study_name = 'pool_optimization_v6' OR s.study_name GLOB 'pool_optimization_v6_validation_v2_*'
+        ORDER BY t.trial_id DESC LIMIT 1
+    """).fetchone()
+
+
 @app.route('/api/optimizer-status')
 @limiter.limit("300 per hour")  # [2026-06-01] read-only 상태 폴링: 기본 limit 초과 방지(로컬 전용)
 def get_optimizer_status():
@@ -3911,33 +4283,28 @@ def get_optimizer_status():
                 if os.path.exists(_pool_db):
                     with sqlite3.connect(_pool_db) as _c:
                         _cur = _c.cursor()
-                        _n = _cur.execute('SELECT COUNT(*) FROM trials').fetchone()
-                        # [2026-06-06] 완료/진행 trial을 읽어 '실행 횟수'(완료 trial)·running을 진실되게
-                        # 채운다. (기존엔 total_runs=0 고정 -> trial이 누적되는데도 '실행 횟수 0' 오표시.)
-                        _done = _cur.execute("SELECT COUNT(*) FROM trials WHERE state='COMPLETE'").fetchone()
-                        _run = _cur.execute("SELECT COUNT(*) FROM trials WHERE state='RUNNING'").fetchone()
-                        # [2026-06-13 stale RUNNING 가드] 강제킬/크래시로 남은 orphan RUNNING이
-                        # '최적화 작동 중'으로 거짓 표시되던 문제 수정. 절대시각 비교(타임존 위험)
-                        # 대신 같은 DB의 상대시각만 사용: RUNNING의 최신 시작이 COMPLETE의 최신
-                        # 완료보다 이후일 때만 '진짜 작동 중'으로 판정(옛 orphan은 이후 COMPLETE가
-                        # 더 늦게 찍혀 자동 배제됨).
-                        _run_start = _cur.execute("SELECT MAX(datetime_start) FROM trials WHERE state='RUNNING'").fetchone()
-                        _done_end = _cur.execute("SELECT MAX(datetime_complete) FROM trials WHERE state='COMPLETE'").fetchone()
-                        _b = _cur.execute('SELECT MAX(value) FROM trial_values').fetchone()
-                    if _n and _n[0]:
-                        _resp['total_trials'] = int(_n[0])
-                    if _done and _done[0] is not None:
-                        _resp['total_runs'] = int(_done[0])      # 완료된 최적화 trial 수(=실행 횟수)
-                    _running_now = False
-                    if _run_start and _run_start[0] is not None:
-                        _latest_complete = _done_end[0] if (_done_end and _done_end[0] is not None) else None
-                        # RUNNING 시작이 마지막 COMPLETE 완료보다 이후 = 현재 진짜 작동 중
-                        _running_now = (_latest_complete is None) or (str(_run_start[0]) > str(_latest_complete))
+                        study = _latest_pool_study(_cur)
+                        if not study:
+                            return jsonify(_resp)
+                        _resp['study_name'] = study[1]
+                        total, done, running, started, completed = _cur.execute("""
+                            SELECT COUNT(*), SUM(state='COMPLETE'), SUM(state='RUNNING'),
+                                   MAX(CASE WHEN state='RUNNING' THEN datetime_start END),
+                                   MAX(CASE WHEN state='COMPLETE' THEN datetime_complete END)
+                            FROM trials WHERE study_id=?
+                        """, (study[0],)).fetchone()
+                        best = _cur.execute("""
+                            SELECT MAX(tv.value) FROM trial_values tv JOIN trials t ON t.trial_id = tv.trial_id
+                            WHERE t.state='COMPLETE' AND t.study_id=?
+                        """, (study[0],)).fetchone()[0]
+                    _resp['total_trials'] = total
+                    _resp['total_runs'] = done
+                    _running_now = bool(started and (completed is None or started > completed))
                     if _running_now:
                         _resp['running'] = True
-                        _resp['current_trial'] = int(_run[0]) if (_run and _run[0]) else 1
-                    if _b and _b[0] is not None:
-                        _resp['best_score'] = float(_b[0])
+                        _resp['current_trial'] = running
+                    if best is not None:
+                        _resp['best_score'] = float(best)
                     _resp['message'] = (
                         '백그라운드 최적화 진행 중 (상주 모드에서 자동 누적).' if _running_now
                         else '백그라운드 최적화 누적 기록 (orphan 제외, 상주 모드 실행 시 계속 증가).')
@@ -3968,13 +4335,16 @@ def get_optimizer_history():
         with sqlite3.connect(db_path) as conn:
             cursor = conn.cursor()
             # Optuna 표준 스키마: trials(number,state,datetime_complete) + trial_values(value)
+            study = _latest_pool_study(cursor)
+            if not study:
+                return jsonify([])
             cursor.execute("""
                 SELECT t.number, tv.value, t.datetime_complete
                 FROM trials t JOIN trial_values tv ON t.trial_id = tv.trial_id
-                WHERE t.state = 'COMPLETE'
+                WHERE t.state = 'COMPLETE' AND t.study_id = ?
                 ORDER BY t.trial_id DESC
                 LIMIT 20
-            """)
+            """, (study[0],))
             history = []
             for number, value, dt in cursor.fetchall():
                 history.append({
@@ -4090,6 +4460,15 @@ def run_enhanced_dashboard_v2(host='127.0.0.1', port=5001):
         print(f"[INFO] Draw watcher: {'on' if _watcher else 'off'}")
     except Exception as _we:
         print(f"[WARN] Draw watcher start failed: {type(_we).__name__}: {_we}")
+
+    # 공개 서버는 켜지자마자 예측 풀을 미리 계산해 첫 사용자가 기다리지 않게 한다.
+    if _is_public_server():
+        try:
+            from src.core.db_manager import DatabaseManager
+            _pool_warmer.ensure(DatabaseManager().get_last_round())
+            print("[INFO] Pool warm-up: started")
+        except Exception as _pe:
+            print(f"[WARN] Pool warm-up start failed: {type(_pe).__name__}: {_pe}")
 
     # SECURITY: debug=False hardcoded to prevent RCE attacks
     # Flask reloader 비활성화 (재시작 방지)

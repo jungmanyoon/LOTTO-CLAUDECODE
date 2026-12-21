@@ -70,6 +70,8 @@ jobs:
 
       - name: 코드 체크아웃
         uses: actions/checkout@v4
+        with:
+          ref: main   # 위에서 기다리는 동안 bulk가 올린 커밋까지 받는다(이벤트 시점 커밋이면 다시 충돌)
 
       - name: Python 3.11 설치 (+ pip 캐시)
         uses: actions/setup-python@v5
@@ -101,20 +103,24 @@ jobs:
           MPLBACKEND: 'Agg'
           # 무거운 8.14M 채점은 러너 2코어에 맞춰 병렬 축소(과부하 방지)
           LOTTO_MAX_WORKERS: '2'
+          # 추첨 감시가 넘긴 회차. 직접 수집이 막혀도 이 회차가 DB 최신이면 이어서 진행한다(예약 실행은 빈 값).
+          LOTTO_DISPATCHED_ROUND: ${{ github.event.inputs.round }}
         run: |
           python main.py --once
         continue-on-error: false
 
       - name: 생성된 예측/DB 결과 커밋
-        if: always()  # 예측이 실패해도 부분 결과가 있으면 남김
+        if: success()
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           # 상태 유지에 필요한 것만: 당첨번호 DB + 예측 결과(작음). 나머지 캐시는 .gitignore.
-          git add -f data/lotto_numbers.db data/predictions/ data/ml_signal.json \
-                     configs/extremeness_pool_policy.json configs/extremeness_weights.json 2>/dev/null || true
+          git add -f data/lotto_numbers.db data/predictions/
+          for path in data/ml_signal.json configs/extremeness_pool_policy.json configs/extremeness_weights.json; do
+            if [ -f "$path" ]; then git add -f -- "$path"; fi
+          done
           if git diff --cached --quiet; then
-            echo "커밋할 변경 없음(새 회차 없음 또는 실패)"
+            echo "커밋할 변경 없음"
           else
             git commit -m "auto(actions): 주간 예측 갱신 [skip ci]"
             # [2026-12-11] 커밋 충돌 방지 (2/2). 예전에는 rebase 실패를 숨기고(2>/dev/null || true)
@@ -134,7 +140,7 @@ jobs:
           fi
 
       - name: HF Space 재빌드 (주간 결과 + 그동안 누적된 bulk 예측 일괄 반영)
-        if: always()
+        if: success()
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |

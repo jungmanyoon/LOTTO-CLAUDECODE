@@ -110,9 +110,13 @@ class TestLottoValidatorAssertions:
         with pytest.raises(ValueError):
             LottoValidator.validate_filter_criteria({}, LottoConstants.FilterTypes.MATCH)
 
+        assert LottoValidator.validate_filter_criteria(
+            {'max_match': 7}, LottoConstants.FilterTypes.MATCH
+        ) == True
+
         with pytest.raises(ValueError):
             LottoValidator.validate_filter_criteria(
-                {'max_match': 7}, LottoConstants.FilterTypes.MATCH
+                {'max_match': 8}, LottoConstants.FilterTypes.MATCH
             )
 
         # CONSECUTIVE 필터 검증

@@ -10,6 +10,10 @@ from typing import List, Dict, Tuple, Optional, Any
 import json
 import os
 import pickle
+if __package__:
+    from .ensemble_snapshot import publish_snapshot
+else:
+    from ensemble_snapshot import publish_snapshot
 from collections import defaultdict
 
 # ML 라이브러리 imports
@@ -48,6 +52,7 @@ class FilteredPoolEnsemblePredictor:
         self.scalers = {}
         self.label_encoder = LabelEncoder()
         self.is_trained = False
+        self.trained_round = None
 
         # 필터링된 풀 관련
         self.combination_to_label = {}  # 조합 -> 레이블 매핑
@@ -148,6 +153,10 @@ class FilteredPoolEnsemblePredictor:
 
         # 유사도 레이블 탐색용 샘플 (무작위 폴백 대신 최대 교집합 근사에 사용; 고정 시드로 재현성).
         # 풀이 수백만 개일 수 있어 전수 탐색은 비현실적 -> 고정 샘플(<=100K)에서 numpy 벡터화로 탐색.
+        self._prepare_similarity_sample(unique_combinations)
+        logging.info(f"필터링된 풀 설정 완료: {self.pool_size}개 조합, {len(unique_combinations)}개 고유 조합")
+
+    def _prepare_similarity_sample(self, unique_combinations):
         if unique_combinations:
             n_sample = min(100_000, len(unique_combinations))
             rng = np.random.RandomState(42)
@@ -159,7 +168,6 @@ class FilteredPoolEnsemblePredictor:
             self._similar_sample_labels = np.array([], dtype=np.int64)
             self._similar_sample_pool = np.empty((0, 6), dtype=np.int8)
 
-        logging.info(f"필터링된 풀 설정 완료: {self.pool_size}개 조합, {len(unique_combinations)}개 고유 조합")
 
     def extract_combination_features(self, combination: List[int]) -> Dict[str, float]:
         """조합의 특징 추출"""
@@ -617,95 +625,78 @@ class FilteredPoolEnsemblePredictor:
         return predictions
 
     def save_models(self):
-        """모델 저장"""
-        # 각 모델 저장
-        for model_name, model in self.models.items():
-            model_path = os.path.join(self.model_dir, f'{model_name}_filtered.pkl')
-            with open(model_path, 'wb') as f:
-                pickle.dump(model, f)
-
-        # 스케일러 저장
-        scaler_path = os.path.join(self.model_dir, 'scalers_filtered.pkl')
-        with open(scaler_path, 'wb') as f:
-            pickle.dump(self.scalers, f)
-
-        # 매핑 정보 저장
-        mapping_path = os.path.join(self.model_dir, 'pool_mapping.pkl')
-        mapping_data = {
+        """Publish models, transforms, pool mappings and training metadata together."""
+        snapshot = {
+            'version': 1,
+            'models': self.models,
+            'scalers': self.scalers,
             'combination_to_label': self.combination_to_label,
             'label_to_combination': self.label_to_combination,
-            'filtered_pool': self.filtered_pool
-        }
-        with open(mapping_path, 'wb') as f:
-            pickle.dump(mapping_data, f)
-
-        # 설정 저장
-        config_path = os.path.join(self.model_dir, 'ensemble_config_filtered.json')
-        config = {
+            'filtered_pool': self.filtered_pool,
             'ensemble_weights': self.ensemble_weights,
             'feature_config': self.feature_config,
             'is_trained': self.is_trained,
             'pool_size': self.pool_size,
-            'trained_round': getattr(self, 'trained_round', None),  # [재시작 최적화 2026-06-01] 학습 회차 도장
-            # [P2-1 2026-06-03] 예측 reindex용 학습 컬럼 순서 영속화. 미저장 시 재사용 경로에서
-            # scaler 차원 불일치(예 81 vs 131)로 예측이 사일런트 0개가 된다.
-            'feature_columns': getattr(self, 'feature_columns', None)
+            'trained_round': self.trained_round,
+            'feature_columns': self.feature_columns,
         }
-        with open(config_path, 'w') as f:
-            json.dump(config, f, indent=2)
+        publish_snapshot(os.path.join(self.model_dir, 'filtered_ensemble_snapshot.pkl'), snapshot)
 
-        logging.debug(f"필터링된 풀 앙상블 모델 저장 완료: {self.model_dir}")
+    def _read_legacy_models(self):
+        # Read every required part before accepting a legacy training stamp.
+        with open(os.path.join(self.model_dir, 'ensemble_config_filtered.json'), encoding='utf8') as stream:
+            snapshot = json.load(stream)
+        with open(os.path.join(self.model_dir, 'pool_mapping.pkl'), 'rb') as stream:
+            snapshot.update(pickle.load(stream))
+        with open(os.path.join(self.model_dir, 'scalers_filtered.pkl'), 'rb') as stream:
+            snapshot['scalers'] = pickle.load(stream)
+        snapshot['models'] = {}
+        for name in ('rf', 'nn', 'xgb') if XGBOOST_AVAILABLE else ('rf', 'nn'):
+            with open(os.path.join(self.model_dir, f'{name}_filtered.pkl'), 'rb') as stream:
+                snapshot['models'][name] = pickle.load(stream)
+        return snapshot
 
     def load_models(self):
-        """모델 로드"""
+        """Reject partial or incompatible generations and leave fresh trainable models."""
+        self.is_trained = False
+        self.trained_round = None
+        path = os.path.join(self.model_dir, 'filtered_ensemble_snapshot.pkl')
         try:
-            # 설정 로드
-            config_path = os.path.join(self.model_dir, 'ensemble_config_filtered.json')
-            if os.path.exists(config_path):
-                with open(config_path, 'r') as f:
-                    config = json.load(f)
-                    self.ensemble_weights = config.get('ensemble_weights', self.ensemble_weights)
-                    self.feature_config = config.get('feature_config', self.feature_config)
-                    self.is_trained = config.get('is_trained', False)
-                    self.pool_size = config.get('pool_size', 0)
-                    self.trained_round = config.get('trained_round', None)  # [재시작 최적화 2026-06-01] 학습 회차
-                    # [P2-1 2026-06-03] 예측 시 81->131 reindex에 필요한 학습 컬럼 순서 복원.
-                    # 구버전 캐시(feature_columns 미저장)는 reindex가 비활성화되어 예측이 사일런트 0개가 되므로,
-                    # is_trained을 내려 재학습(self-heal)을 유도하고 명시 경고를 남긴다(조용한 실패 금지).
-                    self.feature_columns = config.get('feature_columns', None)
-                    if self.is_trained and not self.feature_columns:
-                        logging.warning(
-                            "앙상블 캐시에 feature_columns가 없습니다(구버전 캐시). 예측 차원 불일치"
-                            "(예: 81 vs 131)로 사일런트 0개가 발생하므로 재학습을 유도합니다(self-heal)."
-                        )
-                        self.is_trained = False
-
-            # 매핑 정보 로드
-            mapping_path = os.path.join(self.model_dir, 'pool_mapping.pkl')
-            if os.path.exists(mapping_path):
-                with open(mapping_path, 'rb') as f:
-                    mapping_data = pickle.load(f)
-                    self.combination_to_label = mapping_data['combination_to_label']
-                    self.label_to_combination = mapping_data['label_to_combination']
-                    self.filtered_pool = mapping_data['filtered_pool']
-
-            # 모델들 로드
-            for model_name in ['rf', 'xgb', 'nn']:
-                model_path = os.path.join(self.model_dir, f'{model_name}_filtered.pkl')
-                if os.path.exists(model_path):
-                    with open(model_path, 'rb') as f:
-                        self.models[model_name] = pickle.load(f)
-
-            # 스케일러 로드
-            scaler_path = os.path.join(self.model_dir, 'scalers_filtered.pkl')
-            if os.path.exists(scaler_path):
-                with open(scaler_path, 'rb') as f:
-                    self.scalers = pickle.load(f)
-
-            logging.debug("필터링된 풀 앙상블 모델 로드 완료")
-
-        except Exception as e:
-            logging.warning(f"모델 로드 실패: {e}")
+            if os.path.isfile(path):
+                with open(path, 'rb') as stream:
+                    snapshot = pickle.load(stream)
+                if snapshot['version'] != 1:
+                    raise ValueError('Unsupported filtered ensemble snapshot')
+            else:
+                snapshot = self._read_legacy_models()
+            models = snapshot['models']
+            if models.get('rf') is None or (XGBOOST_AVAILABLE and models.get('xgb') is None):
+                raise ValueError('Missing required model')
+            # The training path can explicitly disable the optional NN after a fit error.
+            if 'nn' not in models or 'features' not in snapshot['scalers']:
+                raise ValueError('Missing model or scaler')
+            if snapshot['is_trained'] and not snapshot.get('feature_columns'):
+                raise ValueError('Missing feature columns')
+            if len(snapshot['filtered_pool']) != snapshot['pool_size']:
+                raise ValueError('Pool size mismatch')
+            self.models = models
+            self.scalers = snapshot['scalers']
+            self.combination_to_label = snapshot['combination_to_label']
+            self.label_to_combination = snapshot['label_to_combination']
+            self._prepare_similarity_sample(self.label_to_combination)
+            self.filtered_pool = snapshot['filtered_pool']
+            self.pool_size = snapshot['pool_size']
+            self.feature_columns = snapshot.get('feature_columns')
+            self.ensemble_weights = snapshot.get('ensemble_weights', self.ensemble_weights)
+            self.feature_config = snapshot.get('feature_config', self.feature_config)
+            self.is_trained = bool(snapshot['is_trained'])
+            self.trained_round = snapshot.get('trained_round') if self.is_trained else None
+        except Exception as exc:
+            logging.warning("필터 풀 앙상블 모델 로드 실패, 재학습 필요: %s", exc)
+            self.models = {}
+            self.scalers = {}
+            self.feature_columns = None
+            self.set_filtered_pool([])
             self._initialize_models()
 
     def update_hyperparameters(self, params=None, xgb_params_legacy=None, nn_params_legacy=None):

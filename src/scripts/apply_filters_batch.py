@@ -139,7 +139,7 @@ def apply_filters_in_batches():
     print(f"통과한 조합: {total_passed:,}개")
     print(f"통과율: {(total_passed/total_processed*100):.2f}%")
     print(f"처리 시간: {elapsed_time:.1f}초")
-    print(f"처리 속도: {total_processed/elapsed_time:.0f}개/초")
+    print(f"처리 속도: {total_processed/max(elapsed_time, 1e-3):.0f}개/초")
     
     # 필터별 예상 통계 (샘플 기반)
     print("\n예상 필터별 제외율 (샘플 기반):")

@@ -6,6 +6,7 @@ Pytest 설정 및 공통 픽스처
 이 파일은 모든 테스트에서 공통으로 사용하는 픽스처와 설정을 정의합니다.
 """
 
+import importlib
 import pytest
 import sys
 import os
@@ -66,7 +67,7 @@ def project_root_dir():
     return project_root
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="function")
 def test_db_dir(tmp_path_factory):
     """테스트용 임시 데이터베이스 디렉토리"""
     db_dir = tmp_path_factory.mktemp("data")
@@ -355,11 +356,6 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "integration" not in item.keywords and "slow" not in item.keywords:
             item.add_marker(pytest.mark.unit)
-import importlib
-import sys
-
-import pytest
-
 
 _ORDER_SENSITIVE_TEST_IMPORTS = {
     "ContinuousImprovementEngine": "src.core.continuous_improvement_engine",
@@ -369,52 +365,37 @@ _ORDER_SENSITIVE_TEST_IMPORTS = {
 }
 
 
-def _clear_all_singleton_meta_instances():
-    """Clear SingletonMeta caches even when a prior test left stale reloaded classes behind."""
-    seen = set()
+def _project_definitions(base, name, method, source):
+    """Find both current and reloaded definitions by their original method file.
 
-    for module in list(sys.modules.values()):
-        module_dict = getattr(module, "__dict__", None)
-        if not module_dict:
+    Both project classes directly subclass their respective base. This finds
+    stale definitions even when a test only holds an alias to an old instance
+    or metaclass. Resolving sys.modules[cls.__module__] could find a replacement.
+    """
+    expected = (project_root / source).resolve()
+    for cls in type.__subclasses__(base):
+        if cls.__name__ != name:
             continue
-
-        for obj in list(module_dict.values()):
-            candidates = []
-            if isinstance(obj, type):
-                candidates.append(type(obj))
-                if getattr(obj, "__name__", None) == "SingletonMeta":
-                    candidates.append(obj)
-
-            for candidate in candidates:
-                marker = id(candidate)
-                if marker in seen:
-                    continue
-                seen.add(marker)
-
-                if getattr(candidate, "__name__", None) != "SingletonMeta":
-                    continue
-
-                instances = getattr(candidate, "_instances", None)
-                if isinstance(instances, dict):
-                    instances.clear()
+        code = getattr(getattr(cls, method, None), "__code__", None)
+        if code is not None and Path(code.co_filename).resolve() == expected:
+            yield cls
 
 
 def _reset_order_sensitive_module_state():
-    _clear_all_singleton_meta_instances()
+    for meta in _project_definitions(type, "SingletonMeta", "__call__", "src/utils/singleton.py"):
+        meta._instances.clear()
+    for manager in _project_definitions(object, "ThresholdManager", "__new__", "src/core/threshold_manager.py"):
+        manager._initialized = False
+        manager._instance = None
 
-    for module in list(sys.modules.values()):
-        module_name = getattr(module, "__name__", "")
-        if module_name.endswith("improved_auto_improvement_manager") and hasattr(module, "_manager_instance"):
-            module._manager_instance = None
-
-        module_dict = getattr(module, "__dict__", None)
-        if not module_dict:
+    source = project_root / "src/optimization/improved_auto_improvement_manager.py"
+    for module in tuple(sys.modules.values()):
+        namespace = getattr(module, "__dict__", None)
+        if not namespace or "_manager_instance" not in namespace:
             continue
-
-        for obj in list(module_dict.values()):
-            if isinstance(obj, type) and getattr(obj, "__name__", None) == "ThresholdManager":
-                if hasattr(obj, "_initialized"):
-                    obj._initialized = False
+        filename = namespace.get("__file__")
+        if isinstance(filename, str) and Path(filename).resolve() == source.resolve():
+            module._manager_instance = None
 
 
 def _refresh_order_sensitive_test_aliases(test_module):

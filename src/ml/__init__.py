@@ -7,22 +7,39 @@ Phase 3.1: ML 아키텍처 재설계
 - BaseMLPredictor: 공통 기능 기본 클래스
 - IFilterAwarePredictor: 필터 인식 예측기 인터페이스
 """
-from .ml_interfaces import (
-    IMLPredictor,
-    IHyperparameterOptimizable,
-    IFilterAwarePredictor,
-    BaseMLPredictor,
-)
-from .lstm_predictor import LSTMPredictor
-from .ensemble_predictor import EnsemblePredictor
+from importlib import import_module
 
 __all__ = [
     # Interfaces
-    'IMLPredictor',
-    'IHyperparameterOptimizable',
-    'IFilterAwarePredictor',
-    'BaseMLPredictor',
+    "IMLPredictor",
+    "IHyperparameterOptimizable",
+    "IFilterAwarePredictor",
+    "BaseMLPredictor",
     # Predictors
-    'LSTMPredictor',
-    'EnsemblePredictor',
+    "LSTMPredictor",
+    "EnsemblePredictor",
 ]
+
+
+_EXPORT_MODULES = {
+    "IMLPredictor": ".ml_interfaces",
+    "IHyperparameterOptimizable": ".ml_interfaces",
+    "IFilterAwarePredictor": ".ml_interfaces",
+    "BaseMLPredictor": ".ml_interfaces",
+    "LSTMPredictor": ".lstm_predictor",
+    "EnsemblePredictor": ".ensemble_predictor",
+}
+
+
+def __getattr__(name):
+    """Load existing public predictors only when they are explicitly requested."""
+    module_name = _EXPORT_MODULES.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module_name, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

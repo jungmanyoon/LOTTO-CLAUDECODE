@@ -112,6 +112,8 @@ def check_model_training():
             'config': 'ensemble_config.json'
         }
         
+        if os.path.isfile(os.path.join(ensemble_dir, 'ensemble_snapshot.pkl')):
+            model_files = {'ensemble snapshot': 'ensemble_snapshot.pkl'}
         for model_name, file_name in model_files.items():
             file_path = os.path.join(ensemble_dir, file_name)
             if os.path.exists(file_path):

@@ -12,9 +12,9 @@
   maximize  score = AUC_sep  +  lambda_lift * lift_lcb  -  lambda_reg * weight_complexity
 
   - AUC_sep : label(과거당첨 vs 무작위) 분리 AUC, score=-extremeness.
-      => 노이즈에 강건한 주신호(표본 큼: 당첨 N + 무작위 M).
+      검증용 당첨번호와 무작위 조합을 비교하며 튜닝에 사용한다.
   - lift_lcb: hold-out 당첨번호의 풀(K) 포함 lift 의 로그 하한(K-fold).
-      => Codex/Gemini 합의: lift는 "선택 신호"가 아닌 약한 "검증 보조항"으로만. (과적합 방지)
+      튜닝에 사용한 수치이므로 독립적인 성능 평가로 해석할 수 없다.
   - weight_complexity: 가중치 분산(L2) 소폭 페널티 (단순/안정 선호).
 
 핵심 전략(사용자 확정): 통과율은 강제 목표가 아니라 참고지표. "극단 최대 제거 후 남은 풀에서
@@ -24,6 +24,7 @@ import os
 import logging
 import math
 import json
+import hashlib
 from typing import Dict, Optional, List
 
 import numpy as np
@@ -57,6 +58,20 @@ def _auc(labels: np.ndarray, scores: np.ndarray) -> float:
     return float((sum_pos - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
 
 
+def _lift_lower_bound(lifts, hits, count, pool_ratio):
+    """Conservative tuning metric, not a post-selection confidence statement."""
+    from scipy.stats import t
+    from src.core.extremeness_threshold_selector import wilson_lower
+
+    # A tie across folds still has sampling uncertainty. Never add an epsilon
+    # to lift itself, which would move the bound above a constant estimate.
+    if len(lifts) < 2 or min(lifts) <= 0 or pool_ratio <= 0:
+        return 0.0
+    logs = np.log(lifts)
+    penalty = t.ppf(0.95, len(logs) - 1) * logs.std(ddof=1) / math.sqrt(len(logs))
+    return min(float(np.exp(logs.mean() - penalty)), wilson_lower(hits, count) / pool_ratio)
+
+
 class PoolOptimizer:
     """ExtremenessScorer 가중치를 Optuna로 최적화 (분리도 + 약한 lift)."""
 
@@ -79,7 +94,7 @@ class PoolOptimizer:
         self.penalty_dims = ExtremenessScorer.PENALTY_DIMS
 
         # 데이터 준비 (1회)
-        rows = [(r, s) for r, s, _ in self.db.get_all_numbers()]
+        rows = sorted((int(r), s) for r, s, _ in self.db.get_all_numbers())
         self.latest_round = max(r for r, _ in rows)
         self._all_rows = rows
         # 무작위 음성 표본 (분리도 AUC용; 시드 고정)
@@ -134,51 +149,28 @@ class PoolOptimizer:
         """주어진 가중치로 분리도 AUC + lift LCB 계산 (K-fold hold-out)."""
         train_until = self.latest_round - self.holdout
 
-        # (1) 분리도 AUC: train 구간 당첨 vs 무작위
-        # [한계 주석] s_pos를 fit에 사용한 win_train으로 측정 → in-sample 평가(낙관적).
-        #   엄밀한 out-of-sample AUC는 hold-out 당첨번호로 측정해야 하나, 이는 목적함수의 본질
-        #   변경 + 누적 study 무효화 + 사용자 확정 전략 영향이 있어 '별도 합의 후' 진행 사항이다.
-        #   (현재 AUC~0.5는 알려진 구조적 한계이며, lift_lcb(hold-out K-fold, 아래 (2))가
-        #    과적합 방지 보조 신호로 작동 중 — MEMORY: walk-forward lift 견고)
-        scorer = self._build_scorer(params)
+        # Both AUC and lift tune parameters. Neither is a final blind evaluation.
         win_train = self._winning(1, train_until)
+        holdout_win = self._winning(train_until + 1, self.latest_round)
+        if len(holdout_win) < self.n_folds or self.n_folds < 2 or not len(win_train):
+            raise ValueError("Pool tuning requires training data and at least two nonempty validation folds")
+        scorer = self._build_scorer(params)
         scorer.fit(win_train)
         self._apply_scale(scorer)
-
-        s_pos = scorer.score(win_train)
+        s_pos = scorer.score(holdout_win)
         s_neg = scorer.score(self._neg)
         labels = np.concatenate([np.ones(len(s_pos)), np.zeros(len(s_neg))])
-        scores = np.concatenate([s_pos, s_neg])
-        auc_sep = _auc(labels, np.concatenate([-s_pos, -s_neg]))  # score=-extremeness
+        auc_sep = _auc(labels, np.concatenate([-s_pos, -s_neg]))
 
         # (2) hold-out lift (K-fold over holdout window)
-        holdout_win = self._winning(train_until + 1, self.latest_round)
-        # 기본값(폴백): if 블록을 건너뛰면 lift도 계산되지 않으므로 사용되지 않음
-        pool_ratio = self.target_K / TOTAL_COMBINATIONS
-        lifts = []
-        if len(holdout_win) >= self.n_folds:
-            # 전수 채점으로 cutoff 산출 (가중 반영된 동일 scorer)
-            # all_combinations()는 params 무관 상수 배열로 ExtremenessScorer가 클래스 레벨
-            # 캐시 -> trial마다 49MB 배열 재생성/GC 압박 제거 (채점 결과는 scorer.score가 담당, 불변)
-            combos = ExtremenessScorer.all_combinations()
-            all_scores = scorer.score(combos)
-            cutoff = ExtremenessScorer.cutoff_for_size(all_scores, self.target_K)
-            # 동점 견고성: 실제 풀비율을 cutoff 이하 실측값으로 보정 (lift 과대평가 방지)
-            pool_ratio = float((all_scores <= cutoff).mean())
-            folds = np.array_split(holdout_win, self.n_folds)
-            for fold in folds:
-                if len(fold) == 0:
-                    continue
-                sf = scorer.score(fold)
-                cov = float((sf <= cutoff).mean())
-                lift = cov / pool_ratio if pool_ratio > 0 else 0.0
-                lifts.append(lift)
-        if lifts:
-            log_lifts = np.log(np.array(lifts) + 1e-9)
-            lift_lcb = float(np.exp(log_lifts.mean() - 1.64 * log_lifts.std() / math.sqrt(len(log_lifts))))
-            lift_mean = float(np.mean(lifts))
-        else:
-            lift_lcb = lift_mean = 1.0
+        combos = ExtremenessScorer.all_combinations()
+        all_scores = scorer.score(combos)
+        cutoff = ExtremenessScorer.cutoff_for_size(all_scores, self.target_K)
+        pool_ratio = float((all_scores <= cutoff).mean())
+        included = s_pos <= cutoff
+        lifts = [float(fold.mean()) / pool_ratio for fold in np.array_split(included, self.n_folds)]
+        lift_mean = float(included.mean()) / pool_ratio
+        lift_lcb = min(lift_mean, _lift_lower_bound(lifts, int(included.sum()), len(included), pool_ratio))
 
         # (3) 정규화 페널티 (가중치 분산)
         fw = np.array([params.get(f"fw_{f}", 1.0) for f in self.cont_features])
@@ -203,6 +195,11 @@ class PoolOptimizer:
             raise RuntimeError("optuna 미설치")
         os.makedirs(os.path.dirname(self.storage_path), exist_ok=True)
         storage = f"sqlite:///{self.storage_path}"
+        # Never resume an old objective or a study tuned on a later snapshot.
+        identity = (self._all_rows, self.target_K, self.holdout, self.n_folds, self.random_negatives,
+                    self.lambda_lift, self.lambda_reg)
+        digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:20]
+        study_name = f"{study_name}_validation_v2_{digest}"
         study = optuna.create_study(
             study_name=study_name, storage=storage,
             direction="maximize", load_if_exists=True,
@@ -259,6 +256,8 @@ class PoolOptimizer:
                 'continuous_features': self.cont_features,
                 'penalty_dims': self.penalty_dims,
                 'best_params': result['best_params'],
+                'train_until': int(self.latest_round),
+                'metrics_scope': 'tuning_validation_only',
                 'metrics': {k: result[k] for k in ('auc_separation', 'lift_mean', 'lift_lcb', 'best_value')},
                 # [코드리뷰 2026-06-27 P3] 비ASCII 차단 정책 통일(extremeness_threshold_selector
                 # save_policy/save_curve와 대칭). 현 내용은 전부 ASCII라 동작 불변, 정책 일관성만 확보.

@@ -32,7 +32,14 @@
 """
 import os
 import json
+import hashlib
+import shutil
+import tempfile
+import threading
+from contextlib import contextmanager
+from pathlib import Path
 import math
+from statistics import NormalDist
 import logging
 from typing import Dict, List, Optional, Sequence
 
@@ -91,25 +98,23 @@ def wilson_lower(x: int, n: int, z: float = 1.96) -> float:
 
 
 # ----------------------------------------------------------------------
-# [2026-06-28 3차 코드리뷰 P2 정직성 갭 수정] 곡선 scorer = 생산 build_pool과 동일(가중)으로 통일.
-#   과거: 이 곡선은 무가중 ExtremenessScorer로 coverage/lift/pool_ratio를 측정했으나, 생산
-#   build_pool(extremeness_pool_predictor.py:_build_scorer)은 weights.json fw_*를 cov_inv=S@cov_inv@S로
-#   주입한 '가중' scorer로 풀을 형성한다 -> 정책이 '실제 출고하는 풀과 다른 풀'의 커버리지로 K를 골랐다.
-#   수정: "measure what you ship" - 곡선도 동일 가중 scorer로 측정. 가중치 부재/손상 시 무가중 폴백하고
-#   scorer 라벨('weighted'/'unweighted')을 정책/곡선에 정직 표기.
-#   주의(정직성): weights.json best_params는 전체데이터 산물을 '고정 하이퍼파라미터'로 주입하므로 미세
-#   하이퍼파라미터 누설(가중쪽 낙관)이 있으나, 이는 생산 predict가 쓰는 바로 그 가중치라 '출고 풀'을
-#   정확히 측정하는 게 목적이다. 참고: walk-forward A/B(validate_weighted_pool_walkforward)상 가중/무가중
-#   커버리지 차이는 비유의(노이즈, 전 K lift_lcb<1)라 선택 K는 사실상 불변(1.5M weak fallback).
+# Use one policy across all folds, with its tuning cutoff before the first
+# evaluated draw. Legacy weights without provenance stay out of the curve.
 # ----------------------------------------------------------------------
-def _load_curve_weights(weights_path=os.path.join('configs', 'extremeness_weights.json')):
+def weights_available_at(weights, cutoff):
+    """A saved tuning result may have seen every draw up to its last validation row."""
+    end = weights.get('train_until') if isinstance(weights, dict) else None
+    return type(end) is int and 0 < end <= cutoff and bool(weights.get('best_params'))
+
+
+def _load_curve_weights(weights_path=os.path.join('configs', 'extremeness_weights.json'), *, cutoff):
     """weights.json best_params 로드. (best_params, label) 반환. 없으면 (None, 'unweighted')."""
     p = weights_path if os.path.isabs(weights_path) else os.path.join(_project_root(), weights_path)
     if os.path.exists(p):
         try:
             with open(p, 'r', encoding='utf-8') as f:
                 wj = json.load(f)
-            if wj and 'best_params' in wj:
+            if weights_available_at(wj, cutoff):
                 return wj['best_params'], 'weighted'
         except Exception as e:
             logger.warning(f"[K선택] 가중치 로드 실패({e}) - 무가중 측정으로 폴백")
@@ -194,7 +199,9 @@ def evaluate_threshold_curve(db_manager,
 
     if grid is None:
         grid = list(DEFAULT_GRID)
-    candidate_grid = [int(k) for k in grid if k <= TOTAL_COMBINATIONS]
+    candidate_grid = sorted({int(k) for k in grid if 0 < k <= TOTAL_COMBINATIONS})
+    if not candidate_grid or folds < 1 or window < 1:
+        raise ValueError("A positive grid, folds and window are required")
 
     # 보고용 작은 K(자동 후보 제외)를 곡선엔 포함하되 reliable=False가 되도록 별도 표시
     report_grid = [k for k in REPORT_ONLY_GRID if k <= TOTAL_COMBINATIONS] if include_report_only else []
@@ -203,6 +210,8 @@ def evaluate_threshold_curve(db_manager,
     rows = _load_winning_rows(db_manager)
     latest_round = max(r for r, _ in rows) if rows else 0
     total_rows = len(rows)
+    if total_rows < 2:
+        raise ValueError("Threshold evaluation needs both training and validation draws")
 
     # 최근 folds*window 회차를 hold-out 풀로 사용. 데이터가 부족하면 fold 수를 줄인다.
     # [코드리뷰 2026-06-27 P3] 'need = folds * window'는 이후 분할이 eff_folds 기반으로 재계산되며
@@ -236,7 +245,9 @@ def evaluate_threshold_curve(db_manager,
 
     combos = ExtremenessScorer.all_combinations()
     # [2026-06-28 P2] 생산 build_pool과 동일한 (가중) scorer로 곡선 측정 (measure what you ship).
-    best_params, scorer_label = _load_curve_weights()
+    first_cutoff = rows[fold_specs[0][0] - 1][0] if fold_specs and fold_specs[0][0] else 0
+    best_params, scorer_label = _load_curve_weights(cutoff=first_cutoff)
+    grid_z = NormalDist().inv_cdf(1 - 0.025 / len(candidate_grid))
 
     for (start_idx, end_idx) in fold_specs:
         train_rows = rows[:start_idx]
@@ -270,7 +281,7 @@ def evaluate_threshold_curve(db_manager,
         coverage = (hits / nk) if nk > 0 else 0.0
         expected_random = nk * pr
         lift = (coverage / pr) if pr > 0 else 0.0
-        cov_lcb = wilson_lower(hits, nk)
+        cov_lcb = wilson_lower(hits, nk, z=grid_z if is_candidate else 1.96)
         lift_lcb = (cov_lcb / pr) if pr > 0 else 0.0
         reliable = bool(
             is_candidate
@@ -305,6 +316,9 @@ def evaluate_threshold_curve(db_manager,
         'report_grid': report_rows,
         # [2026-06-28 P2] 곡선을 어떤 scorer로 측정했는지 정직 표기('weighted'=생산 일치 / 'unweighted'=폴백).
         'scorer': scorer_label,
+        'first_train_until': first_cutoff,
+        'candidate_wilson_z': grid_z,
+        'multiplicity': 'bonferroni_within_grid',
     }
 
 
@@ -422,6 +436,8 @@ def select_target_k(curve_result: Dict,
         # [2026-06-28 P2 정직성] 곡선/선택 metrics를 어떤 scorer로 측정했는지 명시.
         #   'weighted' = 생산 build_pool과 동일 가중 scorer(= 출고하는 풀의 커버리지). 'unweighted' = 폴백.
         'scorer': curve_result.get('scorer', 'unknown'),
+        'multiplicity': curve_result.get('multiplicity'),
+        'evidence_scope': 'retrospective_grid_only',
     }
     return policy
 
@@ -448,7 +464,17 @@ def load_policy(path: str = POLICY_PATH) -> Optional[Dict]:
         return None
     try:
         with open(p, 'r', encoding='utf-8') as f:
-            return json.load(f)
+            policy = json.load(f)
+        if not isinstance(policy, dict):
+            return None
+        if "curve_sha256" not in policy and "curve_snapshot" not in policy:
+            # Legacy policies supply K only. Never attach a report by filename.
+            return policy
+        snapshot = policy["curve_snapshot"]
+        digest = hashlib.sha256(json.dumps(snapshot, ensure_ascii=True, indent=2).encode()).hexdigest()
+        if digest != policy["curve_sha256"] or snapshot.get("latest_round") != policy["round"]:
+            raise ValueError("Policy curve digest or round mismatch")
+        return policy
     except Exception as e:
         logger.warning(f"[K선택] 정책 로드 실패({e}) - None 반환")
         return None
@@ -479,13 +505,70 @@ def save_curve(curve_result: Dict, round_num: Optional[int] = None,
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, f"extremeness_threshold_curve_{round_num}.json")
         tmp = path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
+        with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
             json.dump(curve_result, f, ensure_ascii=True, indent=2)
         os.replace(tmp, path)
         return path
     except Exception as e:
         logger.warning(f"[K선택] 곡선 저장 실패({e})")
         return None
+
+
+_publish_lock = threading.Lock()
+
+
+@contextmanager
+def _writer_lock(directory):
+    # A permanent, empty lock file avoids unlink/recreate races. The operating
+    # system releases the lock if a writer exits without running its cleanup.
+    with _publish_lock, (directory / ".extremeness-publish.lock").open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _publish_selection(curve, policy, policy_path, round_num):
+    """Commit one self-contained policy. The separate curve is only an export."""
+    if curve.get("latest_round") != round_num or policy.get("round") != round_num:
+        raise ValueError("Cannot publish a policy and curve from different draws")
+    target = Path(_abs(policy_path))
+    report_dir = Path(_abs(CURVE_DIR))
+    report = report_dir / f"extremeness_threshold_curve_{round_num}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    with _writer_lock(report_dir), tempfile.TemporaryDirectory(dir=report_dir) as cdir, \
+            tempfile.TemporaryDirectory(dir=target.parent) as pdir:
+        current = load_policy(str(target))
+        if current and type(current.get("round")) is int and current["round"] > round_num:
+            raise ValueError("A newer policy was published while this curve was being computed")
+        staged_curve = save_curve(curve, round_num=round_num, curve_dir=cdir)
+        if not staged_curve:
+            raise OSError("극단성 풀 곡선 저장 실패")
+        staged_policy = Path(pdir) / target.name
+        contents = Path(staged_curve).read_bytes()
+        committed = dict(policy, curve_sha256=hashlib.sha256(contents).hexdigest(), curve_snapshot=json.loads(contents))
+        if not save_policy(committed, str(staged_policy)):
+            raise OSError("극단성 풀 정책 저장 실패")
+        backup = Path(cdir) / "previous.json"
+        if report.exists():
+            shutil.copy2(report, backup)
+        os.replace(staged_curve, report)
+        try:
+            os.replace(staged_policy, target)
+        except OSError:
+            # Do not roll back a different writer's report.
+            if report.exists() and hashlib.sha256(report.read_bytes()).hexdigest() == committed["curve_sha256"]:
+                if backup.exists():
+                    os.replace(backup, report)
+                else:
+                    os.replace(report, staged_curve)
+            raise
+        policy.update(committed)
 
 
 def refresh_policy(db_manager,
@@ -497,7 +580,7 @@ def refresh_policy(db_manager,
                    save: bool = True) -> Dict:
     """현재 DB 데이터로 K를 재탐색하고 정책을 저장하는 고수준 진입점.
 
-    실패해도 기존 정책을 보존(예외를 호출부로 던지지 않고 기존 정책 반환)하도록 방어한다.
+    기존 정책은 보존하되 호출자가 갱신 실패를 완료로 기록하지 않도록 예외를 전달한다.
     selected_at(타임스탬프)은 호출부에서 주입(테스트 결정성). 미지정 시 datetime.now() 사용.
     """
     prev = load_policy(policy_path)
@@ -510,8 +593,9 @@ def refresh_policy(db_manager,
         policy = select_target_k(curve_result, previous_policy=prev, grid=grid,
                                  selected_at=selected_at, round_num=round_num)
         if save:
-            save_curve(curve_result, round_num=round_num)
-            save_policy(policy, policy_path)
+            if curve_result.get("latest_round", round_num) != round_num:
+                raise RuntimeError("곡선 계산 중 당첨 데이터 회차가 변경되었습니다")
+            _publish_selection(curve_result, policy, policy_path, round_num)
         logger.info(
             f"[K선택] 재탐색 완료: effective_K={policy['effective_target_K']:,}, "
             f"evidence={policy['evidence']}, hysteresis={policy['hysteresis']}, "
@@ -520,10 +604,4 @@ def refresh_policy(db_manager,
         return policy
     except Exception as e:
         logger.error(f"[K선택] 재탐색 실패({e}) - 기존 정책 유지")
-        return prev or {
-            'version': 1, 'round': None, 'selected_at': selected_at,
-            'policy': 'fallback', 'raw_target_K': DEFAULT_FALLBACK_K,
-            'effective_target_K': DEFAULT_FALLBACK_K, 'previous_target_K': None,
-            'evidence': 'weak', 'hysteresis': 'none', 'holdout_n': 0,
-            'grid': list(DEFAULT_GRID), 'selected_metrics': {},
-        }
+        raise

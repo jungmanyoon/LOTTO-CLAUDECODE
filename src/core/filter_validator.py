@@ -31,7 +31,7 @@ class FilterValidator:
         self.logger = logging.getLogger(__name__)
         self.validation_results = []
     
-    def validate_winning_numbers(self, round_num: int, winning_numbers: List[int]) -> Dict:
+    def validate_winning_numbers(self, round_num: int, winning_numbers: List[int], *, persist: bool = True) -> Dict:
         """
         당첨번호가 필터를 통과하는지 검증
         
@@ -130,8 +130,9 @@ class FilterValidator:
                 self.logger.debug(f"[INFO] {round_num}회차 당첨번호가 {failed_count}개 필터 기준 벗어남: {', '.join(failed_filter_names)}")
         
         # 결과 저장
-        self.validation_results.append(result)
-        self._save_validation_result(result)
+        if persist:
+            self.validation_results.append(result)
+            self._save_validation_result(result)
         
         return result
     
@@ -210,7 +211,7 @@ class FilterValidator:
         
         # 최적화 제안
         suggestions = {}
-        current_pass_rate = (total_rounds - sum(filter_failures.values())) / total_rounds * 100
+        current_pass_rate = 100 * sum(bool(row['passed_all_filters']) for row in validation_results) / total_rounds
         
         self.logger.info(f"\n[필터 최적화 제안(참고)] - 자동 적용 안 함 (통과율은 참고 지표, 사용자 확정)")
         self.logger.info(f"  현재 통과율: {current_pass_rate:.1f}%")

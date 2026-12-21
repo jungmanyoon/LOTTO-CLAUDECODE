@@ -379,7 +379,7 @@ class MLFilterIntegrationManager:
                     continue
 
                 # 필터 검증
-                validation_result = self.filter_validator.validate_winning_numbers(1, numbers)
+                validation_result = self.filter_validator.validate_winning_numbers(1, numbers, persist=False)
                 pred['filter_passed'] = validation_result['passed_all_filters']
                 pred['failed_filters'] = validation_result.get('failed_filters', [])
 
@@ -403,9 +403,8 @@ class MLFilterIntegrationManager:
         # 통과율 계산
         total_predictions = len(validated_predictions)
         passed_predictions = sum(1 for pred in validated_predictions if pred['filter_passed'])
-        if total_predictions > 0:
-            pass_rate = (passed_predictions / total_predictions) * 100
-            self.performance_stats['filter_pass_rate'] = pass_rate
+        pass_rate = (passed_predictions / total_predictions) * 100 if total_predictions else 0.0
+        self.performance_stats['filter_pass_rate'] = pass_rate
 
         logging.info(f"예측 검증 완료: {total_predictions}개 중 {passed_predictions}개 통과 ({pass_rate:.1f}%)")
 
