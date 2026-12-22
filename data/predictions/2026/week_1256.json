@@ -20152,6 +20152,76 @@
         },
         "prediction_seed": 20260905
       }
+    },
+    {
+      "set": 416,
+      "numbers": [
+        2,
+        12,
+        21,
+        23,
+        34,
+        35
+      ],
+      "confidence": 0.9462,
+      "source": "ExtremePool-Diversity(K=1500K, cover=30/45)",
+      "characteristics": {}
+    },
+    {
+      "set": 417,
+      "numbers": [
+        8,
+        16,
+        28,
+        31,
+        37,
+        39
+      ],
+      "confidence": 0.9455,
+      "source": "ExtremePool-Diversity(K=1500K, cover=30/45)",
+      "characteristics": {}
+    },
+    {
+      "set": 418,
+      "numbers": [
+        7,
+        13,
+        18,
+        30,
+        36,
+        40
+      ],
+      "confidence": 0.9363,
+      "source": "ExtremePool-Diversity(K=1500K, cover=30/45)",
+      "characteristics": {}
+    },
+    {
+      "set": 419,
+      "numbers": [
+        4,
+        6,
+        19,
+        27,
+        29,
+        38
+      ],
+      "confidence": 0.9465,
+      "source": "ExtremePool-Diversity(K=1500K, cover=30/45)",
+      "characteristics": {}
+    },
+    {
+      "set": 420,
+      "numbers": [
+        5,
+        15,
+        22,
+        24,
+        41,
+        44
+      ],
+      "confidence": 0.8808,
+      "source": "ExtremePool-Diversity(K=1500K, cover=30/45)",
+      "characteristics": {}
     }
   ],
   "result": {
