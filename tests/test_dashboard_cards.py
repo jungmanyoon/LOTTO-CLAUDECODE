@@ -63,7 +63,8 @@ LIST_PAGE = """
 const made = {}; const document = {getElementById: id => made[id] = made[id] || {focus: () => { made.focused = id; }}};
 const escapeHtml = String, ballHtml = String, prettySource = String, setTimeout = run => run();
 const filterChip = () => 'chip-ok', renderInsights = () => {};
-const asked = [], waiting = []; const fetchJson = url => { asked.push(url); return new Promise(done => waiting.push(done)); };
+const currentRound = '1256', asked = [], waiting = [];
+const fetchJson = url => { asked.push(url); return new Promise(done => waiting.push(r => done(r.ok ? {ok: true, data: {round: 1256, ...r.data}} : r))); };
 """
 
 
@@ -91,6 +92,9 @@ def test_a_bundle_is_asked_from_the_server_and_explained():
   waiting[3]({ok: true, data: {tickets}}); await old; seen.failed = [cardView.bundle, made.bundleNote.innerHTML];
   const other = pickBundle(5); displayWeekPredictions({all_predictions: issued}); waiting[5]({ok: true, data: {tickets}}); await other;
   seen.moved = cardView.bundle;
+  const good = pickBundle(5); waiting[6]({ok: true, data: {tickets}}); await good;
+  const next = pickBundle(5); waiting[7]({ok: true, data: {tickets, round: 1257}}); await next;
+  seen.next = [cardView.bundle, made.bundleNote.innerHTML, cards()];
   displayWeekPredictions({all_predictions: issued, winning_numbers: {numbers: [1, 2, 3, 4, 5, 6], bonus: 7}});
   seen.drawn = made.predictionsContent.innerHTML.includes('>묶음 고르기<');
   process.stdout.write(JSON.stringify(seen));
@@ -103,6 +107,8 @@ def test_a_bundle_is_asked_from_the_server_and_explained():
     assert "2.4%" in out["same"] and "겹치기 때문에 낮아집니다" in out["same"] and "늘어납니다" not in out["same"]
     assert out["closed"] == [12, "", "최근 발행 순", "bundleToggle"]
     assert out["late"] == [None, "", "섞은 순서"]  # 기다리는 사이 다른 단추를 누르면 늦게 온 묶음은 버린다.
+    # 화면을 켜 둔 사이 서버가 다음 회차로 넘어가면 그 번호를 보이지 않고, 앞 묶음도 거둔다.
+    assert out["next"][0] is None and "새 회차가 시작됐습니다" in out["next"][1] and out["next"][2] == 12
     assert out["failed"][0] is None and "번호를 하나 빼" in out["failed"][1] and out["moved"] is None
 
 
@@ -313,8 +319,8 @@ def bundle_server(client, monkeypatch):
             calls["built"] += 1
             self._train_until = calls["latest"]
 
-        def bundle(self, count, include):
-            calls["asked"].append((count, include))
+        def bundle(self, count, include=()):
+            calls["asked"].append((count, list(include)))
             if isinstance(calls["tickets"], Exception):
                 raise calls["tickets"]
             return calls["tickets"]
@@ -336,7 +342,7 @@ def test_bundle_api_reuses_one_pool_per_round(bundle_server):
     reply = client.get("/api/bundle?count=5&include=17,7")
     assert reply.status_code == 200 and reply.get_json() == {"round": 1256, "tickets": calls["tickets"]}
     client.get("/api/bundle?count=20")
-    assert calls["asked"] == [(5, [7, 17]), (20, [])] and calls["built"] == 1
+    assert calls["asked"] == [(5, []), (5, [7, 17]), (20, [])] and calls["built"] == 1  # 처음 한 번은 준비용이다.
     calls["latest"] = 1256  # 새 회차가 들어오면 그 회차의 후보로 다시 만든다.
     assert client.get("/api/bundle?count=10").get_json()["round"] == 1257 and calls["built"] == 2
 
@@ -345,8 +351,9 @@ def test_bundle_api_explains_why_it_cannot_answer(bundle_server, monkeypatch):
     from src.core.prediction_guard import SalesClosedError
 
     client, calls = bundle_server
-    for query in ("", "?count=7", "?count=5&include=46"):
+    for query in ("", "?count=7", "?count=5&include=46", "?count=5&include=1,2,3,4,5,6"):
         assert client.get("/api/bundle" + query).status_code == 400
+    assert calls["asked"] == []
     calls["closed"] = SalesClosedError("마감")
     closed = client.get("/api/bundle?count=5")
     assert closed.status_code == 409 and "1256회 판매가 마감" in closed.get_json()["error"]

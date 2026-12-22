@@ -2077,7 +2077,7 @@ HTML_TEMPLATE_V2 = """
             <h1 class="site-intro">
                 역대 로또 기록을 뒤져 <b>거의 나온 적 없는 극단적인 번호 조합을 걸러내고</b>,
                 남은 조합에서 서로 겹치지 않게 뽑은 추천 번호입니다.
-                <b>묶음 고르기</b>를 누르면 그중에서도 사람들이 덜 사는 조합을 골라, 1등일 때 당첨금을 덜 나눠 갖습니다.
+                <b>묶음 고르기</b>를 누르면 그중에서도 사람들이 덜 사는 것으로 추정되는 조합을 골라 줍니다. 1등이면 덜 나눠 가질 가능성이 큽니다.
                 실제로 산 사람들과 비교한 성적도 아래에 그대로 공개합니다.
                 <span class="si-disc">당첨을 보장하지 않습니다. 로또는 매 회차 독립 추첨입니다.</span>
                 <span class="si-watch" id="watchNote" aria-live="polite"></span>
@@ -2684,8 +2684,11 @@ HTML_TEMPLATE_V2 = """
             note.innerHTML = '<p>고르는 중...</p>';
             const r = await fetchJson('/api/bundle?count=' + n + '&include=' + [...cardView.picked].join(','), { timeout: 90000 });
             if (asked !== bundleAsked) return;  // 그사이 다른 단추를 눌렀거나 회차를 바꿨다.
-            if (!r.ok) {
-                note.innerHTML = '<p>' + escapeHtml(r.error) + '</p>';
+            // 화면을 켜 둔 사이 서버가 다음 회차로 넘어갔으면 그 번호를 이 회차 것처럼 보이지 않는다.
+            const moved = r.ok && r.data.round !== Number(currentRound);
+            if (!r.ok || moved) {
+                showAllCards();
+                note.innerHTML = '<p>' + escapeHtml(moved ? '새 회차가 시작됐습니다. 화면을 새로고침해 주세요.' : r.error) + '</p>';
                 return;
             }
             // 후보 전체에서 바로 고른 조합이라 카드에 다른 방식이라는 표시를 붙이지 않는다.
@@ -2696,12 +2699,12 @@ HTML_TEMPLATE_V2 = """
             const lines = bundle.map(p => p.numbers.join(', ')).join('\\n');
             const crowd = Math.round(bundle.reduce((sum, p) => sum + p.crowding, 0) / n * 100);
             note.innerHTML = '<p id="bundleChance">확률을 세는 중...</p>' +
-                '<p><b>1등일 때 함께 당첨되는 게임은 평균의 ' + crowd + '%로 추정</b>합니다. 그만큼 당첨금을 덜 나눠 갖습니다. 이 묶음은 저장되지 않으니 복사해 두세요.</p>' +
+                '<p><b>1등일 때 함께 당첨되는 게임은 평균의 ' + crowd + '%로 추정</b>합니다. 낮을수록 당첨금을 덜 나눠 갖습니다. 이 묶음은 저장되지 않으니 복사해 두세요.</p>' +
                 '<div class="pick-row"><button class="btn" data-numbers="' + escapeHtml(lines) + '" data-label="' + n + '장" onclick="copyNumbers(this)">' + n + '장 모두 복사</button>' +
                 '<button class="btn" onclick="closeBundle()">발행 목록 보기</button></div>';
             // 세는 데 잠깐 걸리므로 고른 번호를 먼저 그린다.
             setTimeout(() => {
-                if (cardView.bundle !== bundle) return;
+                if (asked !== bundleAsked) return;
                 const chance = chanceOfAny(bundle.map(p => p.numbers)), any = 1 - Math.pow(1 - ONE_TICKET, n);
                 document.getElementById('bundleChance').innerHTML = '<b>한 장이라도 5등 이상일 확률은 ' + (chance * 100).toFixed(1) + '%</b>입니다(아무렇게나 고른 ' + n + '장은 ' +
                     (any * 100).toFixed(1) + '%). ' + (chance > any
@@ -4128,6 +4131,8 @@ def get_bundle():
     include = {int(n) for n in request.args.get('include', '').split(',') if n.isdecimal()}
     if count not in (5, 10, 20) or not all(1 <= n <= 45 for n in include):
         return jsonify({'error': '장수나 번호가 올바르지 않습니다.'}), 400
+    if len(include) > 5:  # 6개를 정하면 조합이 하나뿐이다. 후보를 훑기 전에 끝낸다.
+        return jsonify({'error': '번호는 5개까지 넣을 수 있습니다. 몇 개 빼 보세요.'}), 400
     db = DatabaseManager()
     latest = db.get_last_round()
     try:
@@ -4139,12 +4144,14 @@ def get_bundle():
     if _is_public_server() and not _pool_warmer.ensure(latest):
         return jsonify({'error': '묶음을 준비하고 있습니다. 1~3분 뒤 다시 눌러 주세요.', 'preparing': True}), 409
     try:
-        with _bundle_lock:
+        with _bundle_lock:  # 회차마다 한 번 준비할 때만 줄을 세우고, 고르는 일은 동시에 한다.
             if _bundle_predictor is None or _bundle_predictor._train_until != latest:
                 predictor = get_pool_predictor(db)
                 predictor.build_pool()
+                predictor.bundle(count)
                 _bundle_predictor = predictor
-            tickets = _bundle_predictor.bundle(count, sorted(include))
+            predictor = _bundle_predictor
+        tickets = predictor.bundle(count, sorted(include))
     except Exception as exc:
         logging.exception("[API] 묶음 고르기 실패")
         return jsonify({'error': f'묶음을 고르지 못했습니다: {exc}'}), 500
