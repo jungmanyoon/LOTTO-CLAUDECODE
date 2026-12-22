@@ -52,6 +52,7 @@ from src.filters.average_filter import AverageFilter
 from src.filters.section_filter import SectionFilter
 from src.logger import setup_logging
 from src.core.db_manager import DatabaseManager
+from src.core.prediction_tracker import analyze_number_characteristics
 from src.meta_data_manager import MetaDataManager
 from src.data_collector import DataCollector
 from src.core.combination_manager import CombinationManager
@@ -1904,63 +1905,6 @@ def generate_pattern_based_numbers(db_manager, count):
             pattern_numbers.append(sorted(random.sample(range(1, 46), 6)))
     
     return pattern_numbers
-
-
-def analyze_number_characteristics(numbers):
-    """번호 조합의 특성 분석"""
-    characteristics = {}
-    try:
-        # numpy array를 리스트로 변환
-        if hasattr(numbers, 'tolist'):
-            numbers = numbers.tolist()
-        # numpy int를 Python int로 변환
-        numbers = [int(n) for n in numbers]
-        
-        # 홀짝 비율
-        odd_count = sum(1 for n in numbers if n % 2 == 1)
-        even_count = 6 - odd_count
-        
-        # 번호 구간 분포
-        sections = [0] * 5  # 1-9, 10-19, 20-29, 30-39, 40-45
-        for num in numbers:
-            if num <= 9:
-                sections[0] += 1
-            elif num <= 19:
-                sections[1] += 1
-            elif num <= 29:
-                sections[2] += 1
-            elif num <= 39:
-                sections[3] += 1
-            else:
-                sections[4] += 1
-        
-        # 연속 번호
-        consecutive = 0
-        for i in range(len(numbers) - 1):
-            if numbers[i + 1] - numbers[i] == 1:
-                consecutive += 1
-        
-        # 합계와 평균
-        total_sum = sum(numbers)
-        avg = total_sum / 6
-        
-        # 특성 저장
-        characteristics = {
-            'odd_even_ratio': f"{odd_count}:{even_count}",
-            'sum_total': total_sum,
-            'average': round(avg, 1),
-            'consecutive_count': consecutive,
-            'section_distribution': sections
-        }
-        
-        logging.info(f"   홀/짝: {odd_count}/{even_count} | 합계: {total_sum} | 평균: {avg:.1f}")
-        logging.info(f"   구간분포: {sections} | 연속: {consecutive}개")
-        
-        return characteristics
-        
-    except Exception as e:
-        logging.error(f"특성 분석 실패: {str(e)}")
-        return characteristics
 
 
 def parse_args():

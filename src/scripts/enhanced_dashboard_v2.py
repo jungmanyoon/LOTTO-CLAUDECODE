@@ -4204,7 +4204,7 @@ def generate_new_predictions():
 
         # 필요한 모듈 import
         from src.core.db_manager import DatabaseManager
-        from src.core.prediction_tracker import PredictionTracker
+        from src.core.prediction_tracker import PredictionTracker, analyze_number_characteristics
 
         logging.info("[API] 예측 생성 시작...")
 
@@ -4307,13 +4307,6 @@ def generate_new_predictions():
         # [2026-07-02] ExtremenessPoolPredictor.predict()는 characteristics를 반환하지 않아
         # 이 경로로 저장된 세트는 특성이 전부 빈 {}였다. main.py 사이클 저장과 동일하게
         # 저장 직전에 특성을 계산해 채운다.
-        _analyze_chars = None
-        if not _calibrated_selection:
-            try:
-                from main import analyze_number_characteristics as _analyze_chars
-            except ImportError:
-                _analyze_chars = None
-
         predictions_to_save = []
         for idx, pred in enumerate(final_predictions, 1):
             # 숫자 리스트를 Python int로 변환 (numpy int32 등을 처리)
@@ -4324,12 +4317,7 @@ def generate_new_predictions():
                 numbers = [int(num) for num in numbers]
 
             stored_characteristics = pred.get('characteristics', {}) if isinstance(pred, dict) else {}
-            characteristics = {}
-            if _analyze_chars is not None:
-                try:
-                    characteristics = _analyze_chars(numbers)
-                except Exception:
-                    characteristics = {}
+            characteristics = {} if _calibrated_selection else analyze_number_characteristics(numbers)
             # Persist both numerical descriptions and the applied policy/seed provenance.
             characteristics.update(stored_characteristics or {})
             confidence = pred.get('confidence') if isinstance(pred, dict) else None

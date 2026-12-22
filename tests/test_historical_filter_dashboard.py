@@ -473,6 +473,34 @@ def test_calibrated_generation_preserves_nullable_scores_and_policy_seed(status_
     assert all(item["characteristics"]["calibrated_selection"]["train_until"] == 1239 for item in saved)
 
 
+def test_score_generation_stores_characteristics_without_loading_main(status_dashboard, monkeypatch):
+    """main 을 불러오면 TensorFlow 까지 따라와, 서버가 켜진 뒤 첫 단추가 수십 초 걸리고 메모리를 약 400MB 더 쓴다."""
+    from src.core import db_manager, pool_prediction_factory, prediction_tracker
+
+    client, _, _, _ = status_dashboard
+    tracker = Mock()
+    tracker.get_issued_combos.return_value, tracker.save_predictions.return_value = [], True
+    tickets = [{"numbers": [i, i + 1, 20, 30, 41, 45], "confidence": 0.8, "source": "ExtremePool"} for i in range(1, 10, 2)]
+    predictor = SimpleNamespace(target_K=1500000, build_pool=lambda: None, predict=lambda **kwargs: tickets)
+    monkeypatch.setattr(db_manager, "DatabaseManager", lambda: SimpleNamespace(
+        get_last_round=lambda: 1239, get_numbers_by_round=lambda r: (r, "", "2099-01-03")))
+    monkeypatch.setattr(prediction_tracker, "PredictionTracker", lambda: tracker)
+    monkeypatch.setattr(pool_prediction_factory, "get_pool_predictor", Mock(return_value=predictor))
+    monkeypatch.setattr(pool_prediction_factory, "get_pool_mode", lambda: "score")
+    real_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        assert name != "main", "화면 서버가 main 을 불러왔다"
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    response = client.post("/api/generate-predictions")
+    assert response.status_code == 200, response.get_json()
+    saved = tracker.save_predictions.call_args.kwargs["predictions"]
+    assert saved[0]["characteristics"] == {"odd_even_ratio": "3:3", "sum_total": 139, "average": 23.2,
+                                           "consecutive_count": 1, "section_distribution": [2, 0, 1, 1, 2]}
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="JavaScript render verification requires Node.js")
 def test_cards_and_log_table_display_missing_confidence_without_zero_percent():
     from src.scripts.enhanced_dashboard_v2 import HTML_TEMPLATE_V2

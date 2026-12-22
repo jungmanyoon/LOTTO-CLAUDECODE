@@ -19,6 +19,63 @@ from src.core.prediction_eligibility import load_eligible_predictions
 _FIXED_SELECTION_NOTES = ("score_interpretation", "blend", "tie_priority")
 
 
+def analyze_number_characteristics(numbers):
+    """번호 조합의 특성 분석"""
+    characteristics = {}
+    try:
+        # numpy array를 리스트로 변환
+        if hasattr(numbers, 'tolist'):
+            numbers = numbers.tolist()
+        # numpy int를 Python int로 변환
+        numbers = [int(n) for n in numbers]
+
+        # 홀짝 비율
+        odd_count = sum(1 for n in numbers if n % 2 == 1)
+        even_count = 6 - odd_count
+
+        # 번호 구간 분포
+        sections = [0] * 5  # 1-9, 10-19, 20-29, 30-39, 40-45
+        for num in numbers:
+            if num <= 9:
+                sections[0] += 1
+            elif num <= 19:
+                sections[1] += 1
+            elif num <= 29:
+                sections[2] += 1
+            elif num <= 39:
+                sections[3] += 1
+            else:
+                sections[4] += 1
+
+        # 연속 번호
+        consecutive = 0
+        for i in range(len(numbers) - 1):
+            if numbers[i + 1] - numbers[i] == 1:
+                consecutive += 1
+
+        # 합계와 평균
+        total_sum = sum(numbers)
+        avg = total_sum / 6
+
+        # 특성 저장
+        characteristics = {
+            'odd_even_ratio': f"{odd_count}:{even_count}",
+            'sum_total': total_sum,
+            'average': round(avg, 1),
+            'consecutive_count': consecutive,
+            'section_distribution': sections
+        }
+
+        logging.info(f"   홀/짝: {odd_count}/{even_count} | 합계: {total_sum} | 평균: {avg:.1f}")
+        logging.info(f"   구간분포: {sections} | 연속: {consecutive}개")
+
+        return characteristics
+
+    except Exception as e:
+        logging.error(f"특성 분석 실패: {str(e)}")
+        return characteristics
+
+
 def _compact_portfolio(summary):
     """배치 적중 확률표에서 핵심 값만 남긴다. 나머지는 같은 5장으로 다시 계산된다.
 
