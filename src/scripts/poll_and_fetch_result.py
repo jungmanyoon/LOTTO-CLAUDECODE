@@ -103,14 +103,14 @@ def ensure_statistics(round_num: int) -> bool:
     """
     import sqlite3
 
-    from src.scripts.backfill_winning_statistics import DB as STATS_DB, fetch_all_stats
+    from src.scripts.backfill_winning_statistics import DB as STATS_DB, fetch_all_stats, is_complete
 
     def saved() -> bool:
         with sqlite3.connect(STATS_DB) as conn:
             row = conn.execute(
-                "SELECT total_sales FROM lotto_statistics WHERE round = ?", (round_num,)
+                "SELECT total_sales, third_prize FROM lotto_statistics WHERE round = ?", (round_num,)
             ).fetchone()
-        return bool(row and row[0])
+        return bool(row) and is_complete({'total_sales': row[0], 'third_prize': row[1]})
 
     if saved():
         log.info(f"{round_num}회 공식 통계 저장 확인 (성적표 반영 가능)")
@@ -119,7 +119,7 @@ def ensure_statistics(round_num: int) -> bool:
     log.warning(f"{round_num}회 공식 통계가 비어 있습니다 - 즉시 재수집합니다")
     try:
         stats = fetch_all_stats().get(round_num)
-        if not stats or not stats.get('total_sales'):
+        if not is_complete(stats):
             log.warning(f"{round_num}회 통계가 아직 게시되지 않았습니다 - 주간 실행에서 재시도")
             return False
         from src.core.specialized_databases import LottoNumbersDB

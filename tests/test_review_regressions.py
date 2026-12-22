@@ -47,6 +47,27 @@ def test_failed_grading_rolls_back_and_retries(issued, operation):
     assert tracker.get_unchecked_rounds() == []
 
 
+def test_a_slower_check_without_prizes_does_not_erase_the_official_amounts(issued):
+    """두 실행이 같은 회차를 대조할 때, 금액 없이 계산한 쪽이 나중에 저장해도 공식 금액이 남는다."""
+    tracker, checker, _ = issued
+    published = {"second_prize": 53000000, "third_prize": 1300000}
+    commit = checker._commit_results
+
+    def overtaken(*args):
+        checker._commit_results = commit
+        checker.db_manager.lotto_db.get_statistics.return_value = published
+        assert checker.check_all_predictions_for_round(20)["status"] == "checked"
+        return commit(*args)
+
+    checker.db_manager.lotto_db.get_statistics.return_value = None
+    checker._commit_results = overtaken
+    assert checker.check_all_predictions_for_round(20)["status"] == "checked"
+    with sqlite3.connect(tracker.db_path) as conn:
+        assert conn.execute("SELECT prize_amount FROM prediction_results ORDER BY prediction_id").fetchall() == [
+            (53000000,), (1300000,)]
+        assert conn.execute("SELECT total_prize FROM weekly_performance").fetchall() == [(54300000,)]
+
+
 def test_wait_for_missing_bonus_then_grade(issued):
     tracker, checker, _ = issued
     checker.db_manager.get_numbers_with_bonus.return_value = []

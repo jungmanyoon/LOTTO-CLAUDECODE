@@ -178,7 +178,7 @@ class ResultChecker:
             best_rank = min([r for r in rank_distribution if rank_distribution[r] > 0], default=0)
             best_match = max([m for m in match_distribution if match_distribution[m] > 0], default=0)
             self._commit_results(round_num, actual_numbers, bonus_number, results, len(predictions) + excluded_count,
-                                 best_rank, rank_distribution, total_prize, avg_matches, best_match)
+                                 best_rank, rank_distribution, avg_matches, best_match)
 
             # [지속학습 감사 2026-07-04 P2] JSON 백업(week_*.json)에도 대조 결과 반영.
             # 과거 _update_json_result는 호출처 0인 죽은 메서드라 백업 파일의 result.checked가
@@ -320,7 +320,7 @@ class ResultChecker:
         return changed
 
     def _commit_results(self, round_num, numbers, bonus, results, expected_count,
-                        best_rank, ranks, prize, average, best_match):
+                        best_rank, ranks, average, best_match):
         """Persist all eligible grades and the completion flag in one transaction."""
         with sqlite3.connect(self.prediction_tracker.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -328,14 +328,19 @@ class ResultChecker:
             if count != expected_count:
                 raise RuntimeError("대조 중 예측 목록이 변경되어 다시 확인해야 합니다")
             actual = ",".join(map(str, numbers))
+            total_prize = 0  # 저장된 금액으로 합한다. 다른 실행이 먼저 채운 금액을 덮어쓰지 않는다.
             for item in results:
                 key = (round_num, item["prediction_id"])
                 existing = conn.execute(
-                    "SELECT actual_numbers, bonus_number FROM prediction_results WHERE round=? AND prediction_id=? "
-                    "ORDER BY id DESC LIMIT 1", key,
+                    "SELECT actual_numbers, bonus_number, prize_amount, id FROM prediction_results "
+                    "WHERE round=? AND prediction_id=? ORDER BY id DESC LIMIT 1", key,
                 ).fetchone()
-                if existing == (actual, bonus):
+                if existing and existing[:2] == (actual, bonus):
+                    if item["prize"] and not existing[2]:
+                        conn.execute("UPDATE prediction_results SET prize_amount=? WHERE id=?", (item["prize"], existing[3]))
+                    total_prize += existing[2] or item["prize"]
                     continue
+                total_prize += item["prize"]
                 conn.execute(
                     """INSERT INTO prediction_results
                     (round,prediction_id,actual_numbers,bonus_number,match_count,bonus_match,rank,prize_amount)
@@ -349,7 +354,7 @@ class ResultChecker:
                 """UPDATE weekly_performance SET checked=1, best_match=?, best_rank=?,
                    rank_1_count=?, rank_2_count=?, rank_3_count=?, rank_4_count=?, rank_5_count=?,
                    total_prize=?, accuracy_rate=?, updated_at=CURRENT_TIMESTAMP WHERE round=?""",
-                (best_match, best_rank, *(ranks[i] for i in range(1, 6)), prize, average, round_num),
+                (best_match, best_rank, *(ranks[i] for i in range(1, 6)), total_prize, average, round_num),
             )
             if updated.rowcount != 1:
                 raise RuntimeError("대조 완료 상태 저장 실패")

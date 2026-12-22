@@ -83,3 +83,19 @@ def test_a_prize_published_after_the_check_is_filled_in_later(database, tmp_path
         assert conn.execute("SELECT prize_amount FROM prediction_results ORDER BY id").fetchall() == [
             (1328049,), (5000,), (0,), (1500000,)]
         assert conn.execute("SELECT * FROM weekly_performance ORDER BY round").fetchall() == [(1, 1333049), (2, 1500000)]
+
+
+def test_statistics_without_prizes_are_collected_again(database, monkeypatch):
+    """판매액이 먼저 게시되고 당첨금이 비어 있으면 끝난 것으로 보지 않는다."""
+    from src.scripts import backfill_winning_statistics as backfill
+    from src.scripts.poll_and_fetch_result import ensure_statistics
+
+    monkeypatch.setattr(backfill, "DB", database.db_path)
+    database.insert_numbers_with_bonus(1, [1, 2, 3, 4, 5, 6], 7, "2026-01-03")
+    partial = {"total_sales": 1000, "third_prize": 0}
+    database.insert_statistics(1, partial)
+    monkeypatch.setattr(backfill, "fetch_all_stats", lambda: {1: partial})
+    assert backfill.missing_rounds() == [1] and ensure_statistics(1) is False
+    monkeypatch.setattr(backfill, "fetch_all_stats", lambda: {1: {"total_sales": 1000, "third_prize": 1328049}})
+    assert ensure_statistics(1) is True and backfill.missing_rounds() == []
+    assert database.get_statistics(1)["third_prize"] == 1328049

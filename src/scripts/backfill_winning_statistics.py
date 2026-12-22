@@ -44,12 +44,17 @@ HEADERS = {
 DB = os.path.join(ROOT, 'data', 'lotto_numbers.db')
 
 
+def is_complete(stats) -> bool:
+    """판매액과 당첨금이 모두 게시된 통계인지. 3등은 모든 회차에 당첨자가 있어 0원이면 아직 게시 전이다."""
+    return bool(stats and stats.get('total_sales') and stats.get('third_prize'))
+
+
 def missing_rounds(limit=None):
     with sqlite3.connect(DB) as conn:
         rows = conn.execute("""
             SELECT round FROM lotto_numbers
             WHERE round NOT IN (
-                SELECT round FROM lotto_statistics WHERE total_sales > 0
+                SELECT round FROM lotto_statistics WHERE total_sales > 0 AND third_prize > 0
             )
             ORDER BY round DESC
         """).fetchall()
@@ -110,7 +115,7 @@ def backfill_missing(limit=None, quiet=False) -> int:
     ok = skipped = 0
     for rnd in todo:
         s = stats.get(rnd)
-        if not s or not s['total_sales']:
+        if not is_complete(s):
             skipped += 1
             continue
         try:
