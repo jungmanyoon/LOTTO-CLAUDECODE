@@ -212,7 +212,7 @@ def fit(means, overall, size, rows, use=slice(None)):
 def _valid(model):
     values = np.asarray(model["coefficients"], dtype=np.float64)
     return values.shape == (WIDTH,) and np.isfinite(values).all() and np.isfinite(float(model["constant"])) \
-        and int(model["trained_until"]) >= FIRST_ROUND
+        and type(model["rounds"]) is type(model["trained_until"]) is int and model["trained_until"] >= FIRST_ROUND
 
 
 def load_model(cutoff=None, path=None):

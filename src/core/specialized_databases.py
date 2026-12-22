@@ -335,14 +335,17 @@ class LottoNumbersDB(BaseDatabase):
                         raise
 
     def fill_first_types(self, statistics: Dict[int, Dict[str, Any]]) -> int:
-        """이미 저장된 회차에 1등 자동, 수동, 반자동 수만 채운다. 채운 회차 수를 돌려준다."""
-        rows = [(s['first_auto'], s['first_manual'], s['first_semi'], round_num)
+        """이미 저장된 회차에 1등 자동, 수동, 반자동 수만 채운다. 채운 회차 수를 돌려준다.
+
+        합이 저장된 1등 게임 수와 다르면(집계 전 응답은 모두 0이다) 채우지 않고 다음에 다시 받는다.
+        """
+        rows = [(s['first_auto'], s['first_manual'], s['first_semi'], round_num, s['first_auto'] + s['first_manual'] + s['first_semi'])
                 for round_num, s in statistics.items() if s.get('first_auto') is not None]
         with self._create_connection() as conn:
             cursor = conn.cursor()
             self._add_type_columns(cursor)
             cursor.executemany("""UPDATE lotto_statistics SET first_auto = ?, first_manual = ?, first_semi = ?
-                                  WHERE round = ? AND first_auto IS NULL""", rows)
+                                  WHERE round = ? AND first_auto IS NULL AND first_winners = ?""", rows)
             conn.commit()
             return cursor.rowcount
 

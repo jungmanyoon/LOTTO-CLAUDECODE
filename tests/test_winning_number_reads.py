@@ -129,6 +129,11 @@ def test_first_prize_types_are_saved_and_filled_in_for_older_rounds(database, mo
         assert conn.execute("SELECT round, first_auto, first_manual, first_semi FROM lotto_statistics "
                             "ORDER BY round").fetchall() == [(261, None, None, None), (262, 10, 4, 0), (263, 10, 4, 0)]
     assert not backfill.types_missing() and backfill.backfill_missing(quiet=True) == 0 and asked == [1]
+    # 집계 전 응답은 1등 수까지 모두 0이다. 이미 14게임으로 저장된 회차에는 채우지 않고 다음에 다시 받는다.
+    with sqlite3.connect(database.db_path) as conn:
+        conn.execute("UPDATE lotto_statistics SET first_auto = NULL WHERE round = 263")
+    assert database.fill_first_types({263: {"first_auto": 0, "first_manual": 0, "first_semi": 0}}) == 0
+    assert backfill.types_missing() and database.fill_first_types({263: full[263]}) == 1
 
 
 def test_opening_the_database_does_not_change_its_tables(database):

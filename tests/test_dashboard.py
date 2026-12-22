@@ -134,6 +134,10 @@ class TestEnhancedLottoDashboard:
         dashboard.predictions_db_path = str(empty_db)
         rounds = dashboard.get_all_rounds()
         assert rounds == []
+        # 읽지 못한 것은 '예측이 없다'와 다르다. 빈 목록으로 돌려주면 화면이 다시 시도하지 않는다.
+        dashboard.predictions_db_path = str(tmp_path / "broken.db")
+        with pytest.raises(sqlite3.OperationalError):
+            dashboard.get_all_rounds()
 
     def test_check_matches(self, dashboard):
         """번호 일치 확인 테스트"""
@@ -663,16 +667,11 @@ class TestIntegration:
             assert response.status_code == 200
 
     def test_api_error_handling(self, client):
-        """API 에러 핸들링 테스트"""
-        with patch('src.scripts.enhanced_dashboard_v2.get_dashboard') as mock_dash:
-            # 예외 발생 시뮬레이션
-            mock_instance = Mock()
-            mock_instance.get_all_rounds.side_effect = Exception("DB Error")
-            mock_dash.return_value = mock_instance
-
+        """회차 목록을 읽지 못하면 빈 목록이 아니라 오류로 답한다."""
+        with patch('src.scripts.enhanced_dashboard_v2.EnhancedLottoDashboard') as mock_dash:
+            mock_dash.return_value.get_all_rounds.side_effect = sqlite3.OperationalError("database is locked")
             response = client.get('/api/rounds')
-            # 에러 발생 시에도 응답은 반환되어야 함
-            assert response.status_code in [200, 500]
+        assert response.status_code == 500 and "읽지 못했습니다" in response.get_json()["error"]
 
 
 class TestJSONResponse:

@@ -267,13 +267,17 @@ const run = async (reply, moved, drawn) => { seen.length = 0; answer = reply; lo
   meanwhile = () => { if (moved) weekRequest++; }; await generateNewPredictions(btn); return seen.slice(1).join(' / '); };
 (async () => {
   const good = {status: 200, body: {success: true, round: 1256}}, bad = {status: 500, body: {error: '실패'}};
+  const closed = {status: 409, body: {error: '판매 마감'}}, shut = await run(closed, false); seen.length = 0; select.value = ''; await generateNewPredictions(btn);
+  const unlisted = seen.slice(1).join(' / ');
   process.stdout.write(JSON.stringify({made: await run(good, false, true), rounds: allRounds, left: await run(good, false, undefined),
-    bad: await run(bad, false), badMoved: await run(bad, true), cut: await run(null, true), odd: await run({status: 200, body: null}, false), button: btn}));
+    bad: await run(bad, false), badMoved: await run(bad, true), cut: await run(null, true), shut, unlisted, odd: await run({status: 200, body: null}, false), button: btn}));
 })();""")
     assert out["made"] == "알림: 1256회차 예측 생성 완료 / 1256회 열기 / 강조" and out["rounds"] == [1256, 1255, 1254]
     assert out["left"].endswith("1256회 열기")  # 여는 사이 다른 회차로 옮겼으면 그 회차 카드를 새 예측처럼 강조하지 않는다.
     assert out["bad"] == "알림: 예측 생성 실패 / 생성 실패 / 화면: 실패"
     assert (out["badMoved"], out["cut"]) == ("알림: 예측 생성 실패", "알림: 오류 발생")  # 옮겨 간 화면은 덮지 않는다.
+    assert out["shut"] == "알림: 지금은 새 예측을 만들지 않습니다 / 1255회 열기"
+    assert out["unlisted"] == "알림: 지금은 새 예측을 만들지 않습니다 / 화면: 판매 마감"  # 회차 목록이 없어도 만드는 중 화면에 멈추지 않는다.
     assert "화면: 알 수 없는 오류" in out["odd"] and out["button"] == {"textContent": "새 예측", "disabled": False}
 
 
@@ -383,6 +387,7 @@ renderInsights(data(null), [{matches: 1}]);
 process.stdout.write(JSON.stringify([known, made.officialBody.innerHTML]));""")
     known, unknown = out
     assert "1등 (자동 10 · 수동 4)" in known and "당첨 게임 수" in known and "14명" not in known
+    assert "판매 게임 중 비율" in known and "확률" not in known  # 그 회차에 실제로 맞은 비율이지 당첨 확률이 아니다.
     assert "자동" not in unknown
 
 

@@ -401,19 +401,9 @@ class EnhancedLottoDashboard:
         }
     
     def get_all_rounds(self) -> List[int]:
-        """모든 회차 번호 조회"""
-        try:
-            with sqlite3.connect(self.predictions_db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("""
-                    SELECT DISTINCT round 
-                    FROM predictions 
-                    ORDER BY round DESC
-                """)
-                return [row[0] for row in cursor.fetchall()]
-        except Exception as e:
-            self.logger.error(f"회차 조회 실패: {e}")
-            return []
+        """예측이 있는 회차 번호. 빈 목록은 '예측이 없다'는 뜻이므로 읽지 못하면 오류를 그대로 올린다."""
+        with sqlite3.connect(self.predictions_db_path) as conn:
+            return [row[0] for row in conn.execute("SELECT DISTINCT round FROM predictions ORDER BY round DESC")]
     
     def get_predictions_by_round(self, round_num: int) -> Dict:
         """특정 회차의 모든 예측 조회"""
@@ -2876,7 +2866,7 @@ HTML_TEMPLATE_V2 = """
                     });
                     document.getElementById('officialBody').innerHTML =
                         '<div class="table-scroll" style="max-height:none;"><table class="data-table"><thead><tr>' +
-                        '<th>등수</th><th style="text-align:right;">당첨 게임 수</th><th style="text-align:right;">공식 확률</th><th style="text-align:right;">내 예측 비율</th>' +
+                        '<th>등수</th><th style="text-align:right;">당첨 게임 수</th><th style="text-align:right;">판매 게임 중 비율</th><th style="text-align:right;">내 예측 중 비율</th>' +
                         '</tr></thead><tbody>' + rrows + '</tbody></table></div>' +
                         '<div style="margin-top:10px;font-size:12px;color:var(--muted);">총 판매 ' + g.toLocaleString() + '게임 기준 · 내 예측 ' + total + '세트의 등수 분포 비교</div>';
                 } else {
@@ -3566,9 +3556,11 @@ HTML_TEMPLATE_V2 = """
                 try { result = await res.json(); } catch (e) {}
                 if (res.status === 409) {
                     // [2026-09-27] 판매 마감 뒤(당첨번호 반영 전)에는 만들지 않는다. 보던 화면은 그대로 둔다.
+                    const why = (result && result.error) || '판매가 마감됐습니다.';
                     stopGenSkeleton();
-                    toast('지금은 새 예측을 만들지 않습니다', (result && result.error) || '판매가 마감됐습니다.', 'warn');
-                    await loadWeekData();
+                    toast('지금은 새 예측을 만들지 않습니다', why, 'warn');
+                    if (document.getElementById('roundSelect').value) await loadWeekData();
+                    else setState('predictionsContent', 'empty', why);  // 회차 목록을 받지 못한 화면에서 눌렀다.
                     return;
                 }
                 if (!res.ok) {
@@ -3626,8 +3618,11 @@ def get_rounds():
     """회차 목록 API"""
     # 최신 데이터를 위해 새 인스턴스 생성
     fresh_dashboard = EnhancedLottoDashboard()
-    rounds = fresh_dashboard.get_all_rounds()
-    return jsonify(rounds)
+    try:
+        return jsonify(fresh_dashboard.get_all_rounds())
+    except sqlite3.Error:
+        logging.exception("[API] 회차 목록 조회 실패")
+        return jsonify({'error': '회차 목록을 읽지 못했습니다. 잠시 뒤 다시 시도해 주세요.'}), 500
 
 @app.route('/api/predictions/<int:round_num>')
 def get_predictions(round_num):

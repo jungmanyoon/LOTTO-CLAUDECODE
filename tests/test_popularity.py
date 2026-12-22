@@ -100,7 +100,8 @@ def test_saved_model_is_used_only_when_it_is_sound_and_not_from_the_future(tmp_p
     assert popularity.load_model(cutoff=1255, path=str(path))["trained_until"] == 1255
     assert popularity.load_model(cutoff=1254, path=str(path)) is None
     for broken in ("{", "[]", json.dumps({**model(), "coefficients": [0.0]}),
-                   json.dumps({**model(), "constant": float("nan")})):
+                   json.dumps({**model(), "constant": float("nan")}), json.dumps({**model(), "trained_until": "1255"}),
+                   json.dumps({**model(), "rounds": None})):
         path.write_text(broken, encoding="utf-8")
         assert popularity.load_model(path=str(path)) is None
     assert "읽지 못해" in caplog.text
