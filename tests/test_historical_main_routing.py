@@ -84,10 +84,13 @@ def isolated_main(monkeypatch):
     settings = {"automatic-thresholds": True, "candidate-selection": "calibrated"}
     read_config = Mock(return_value=settings)
     signal_extractor = Mock(return_value=None)
+    save_signal = Mock()
     predictor = Mock()
     predictor.target_K = 8145060
     predictor._historical_policy = policy
-    predictor.predict.return_value = [{"numbers": [1, 2, 3, 4, 5, 6], "source": "HistoricalFilter"}]
+    predictor.predict.return_value = [
+        {"numbers": list(range(start, start + 6)), "source": "HistoricalFilter"} for start in range(1, 31, 6)
+    ]
     factory = Mock(return_value=predictor)
     mode = ["historical_filters"]
     modules = {
@@ -102,6 +105,7 @@ def isolated_main(monkeypatch):
         "src.core.extremeness_pool_predictor": {
             "ExtremenessPoolPredictor": SimpleNamespace(_ml_number_signal=signal_extractor)
         },
+        "src.core.weekly_signal": {"save_weekly_signal": save_signal},
         "src.core.prediction_tracker": {"PredictionTracker": lambda: SimpleNamespace(get_issued_combos=lambda rnd: [])},
     }
     for name, attrs in modules.items():
@@ -124,6 +128,7 @@ def isolated_main(monkeypatch):
         settings=settings,
         read_config=read_config,
         signal_extractor=signal_extractor,
+        save_signal=save_signal,
     )
 
 
@@ -234,15 +239,23 @@ def test_startup_defers_policy_until_data_collection_is_complete(isolated_main):
     context.env["generate_final_predictions"].assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["policy", "pool", "prediction", "empty"])
-def test_historical_final_failures_never_reach_legacy_fallback(isolated_main, failure):
+@pytest.mark.parametrize("failure", ["policy", "pool", "prediction", "empty", "short"])
+@pytest.mark.parametrize("mode", ["historical_filters", "score"])
+def test_final_failures_never_publish_numbers_from_another_method(isolated_main, mode, failure):
     context = isolated_main
+    context.mode[0] = mode
+    if mode == "score":
+        if failure == "policy":
+            pytest.skip("점수 방식은 이력 필터 정책을 쓰지 않는다")
+        context.env["os"].environ["LOTTO_REFRESH_K_ON_PREDICT"] = "0"
     if failure == "policy":
         context.ensure.side_effect = RuntimeError("policy failed")
     elif failure == "pool":
         context.predictor.build_pool.side_effect = RuntimeError("pool failed")
     elif failure == "prediction":
         context.predictor.predict.side_effect = RuntimeError("prediction failed")
+    elif failure == "short":
+        context.predictor.predict.return_value = context.predictor.predict.return_value[:4]
     else:
         context.predictor.predict.return_value = []
     with pytest.raises(RuntimeError):
@@ -372,7 +385,7 @@ def test_causal_prediction_does_not_inject_or_save_unproven_external_signal(isol
     run_statements(final_prediction_block(context.tree), context.env)
     context.predictor.predict.assert_called_once_with(num_sets=5, ml_predictions=None, prior_tickets=[])
     context.signal_extractor.assert_not_called()
-    context.env["__builtins__"]["open"].assert_not_called()
+    context.save_signal.assert_not_called()
 
 
 def test_explicit_legacy_selection_keeps_existing_ml_signal_input(isolated_main):
@@ -383,6 +396,19 @@ def test_explicit_legacy_selection_keeps_existing_ml_signal_input(isolated_main)
     run_statements(final_prediction_block(context.tree), context.env)
     context.predictor.predict.assert_called_once_with(num_sets=5, ml_predictions=bundle, prior_tickets=[])
     context.signal_extractor.assert_called_once_with(bundle)
+    context.save_signal.assert_not_called()
+
+
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_weekly_signal_is_saved_for_the_next_round_and_failure_is_visible(isolated_main, save_fails):
+    context = isolated_main
+    context.env["_causal_pool_mode"] = False
+    signal = context.signal_extractor.return_value = [0.5] * 45
+    context.save_signal.side_effect = OSError("disk full") if save_fails else None
+    run_statements(final_prediction_block(context.tree), context.env)
+    context.save_signal.assert_called_once_with(1240, signal)
+    assert len(context.env["final_predictions"]) == 5
+    assert context.env["logging"].warning.called is save_fails
 
 
 @pytest.mark.parametrize("confidence", [None, 0.7])

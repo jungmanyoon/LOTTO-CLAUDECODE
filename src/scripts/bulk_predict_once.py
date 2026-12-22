@@ -15,30 +15,12 @@ if ROOT not in sys.path:
 os.environ.setdefault('TF_CPP_MIN_LOG_LEVEL', '3')
 
 
-def _weekly_signal(next_round):
-    import json
-    import numpy as np
-
-    path = os.path.join(ROOT, 'data', 'ml_signal.json')
-    if not os.path.isfile(path):
-        return None
-    try:
-        with open(path, encoding='utf-8') as handle:
-            record = json.load(handle)
-        if int(record.get('round', -1)) == next_round:
-            signal = np.array(record.get('signal'), dtype=np.float64)
-            if signal.shape == (45,) and np.isfinite(signal).all():
-                return signal
-    except (AttributeError, OSError, TypeError, ValueError) as exc:
-        logging.warning("[bulk] 주간 보조 신호 생략: %s", exc)
-    return None
-
-
 def main():
     from src.core.db_manager import DatabaseManager
     from src.core.pool_prediction_factory import get_pool_predictor
     from src.core.prediction_tracker import PredictionTracker
     from src.core.prediction_guard import SalesClosedError, check_sales_window, verify_prediction_round
+    from src.core.weekly_signal import load_weekly_signal
 
     db = DatabaseManager()
     latest = db.get_last_round()
@@ -61,7 +43,7 @@ def main():
         print(f"[bulk] 보정 후보 순위 적용 ({selection['mode']}, 기준 {latest}회)")
     else:
         seed = int(time.time() * 1000) % 2_000_000
-        ml_signal = _weekly_signal(next_round)
+        ml_signal = load_weekly_signal(next_round)
 
     tracker = PredictionTracker()
 

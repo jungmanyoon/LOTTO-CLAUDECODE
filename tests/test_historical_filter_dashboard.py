@@ -465,7 +465,9 @@ def test_calibrated_generation_preserves_nullable_scores_and_policy_seed(status_
     payload = response.get_json()
     assert payload["success"] is True and payload["round"] == 1240
     assert [item["confidence"] for item in payload["predictions"]] == [confidence] * 5
-    predictor.predict.assert_called_once_with(num_sets=5, seed=None, prior_tickets=[[1, 2, 3, 4, 5, 6]])
+    predictor.predict.assert_called_once_with(
+        num_sets=5, seed=None, ml_signal=None, prior_tickets=[[1, 2, 3, 4, 5, 6]]
+    )
     saved = tracker.save_predictions.call_args.kwargs["predictions"]
     assert [item["confidence"] for item in saved] == [confidence] * 5
     assert all(item["characteristics"]["calibrated_selection"]["train_until"] == 1239 for item in saved)

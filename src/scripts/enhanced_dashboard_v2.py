@@ -3939,12 +3939,13 @@ def generate_new_predictions():
         final_predictions = []
         _calibrated_selection = False
         from src.core.pool_prediction_factory import get_pool_predictor, get_pool_mode
+        from src.core.weekly_signal import load_weekly_signal
         _pool_mode = get_pool_mode()
 
         # ============================================================
         # [신 아키텍처 2026-05-31] 0단계: 극단성 풀 + 5장 다양성 경로 (production 1차 경로와 동일)
-        # - main.py와 동일하게 ExtremenessPoolPredictor 사용 -> 대시보드/메인 예측 정합 확보
-        # - 디스크 캐시(0.2s 재사용)로 웹 버튼 응답 속도 확보. 실패 시 QuickEngine으로 폴백.
+        # - main.py, 매시 발행과 같은 풀, 같은 주간 ML 신호를 쓴다(누를 때마다 seed만 다르다).
+        # - 디스크 캐시(0.2s 재사용)로 웹 버튼 응답 속도 확보. 실패하면 실패로 응답한다.
         # - 비활성화: 환경변수 LOTTO_USE_EXTREMENESS_POOL=0
         # ============================================================
         if os.environ.get('LOTTO_USE_EXTREMENESS_POOL', '1') != '0':
@@ -3970,109 +3971,24 @@ def generate_new_predictions():
                 _seed = None if _calibrated_selection else _random.randint(1, 2_000_000)
                 _epp_preds = _epp.predict(
                     num_sets=5, seed=_seed,
+                    ml_signal=None if _calibrated_selection else load_weekly_signal(next_round),
                     prior_tickets=prediction_tracker.get_issued_combos(next_round),
                 )
-                if _epp_preds:
-                    final_predictions.extend(_epp_preds)
-                    logging.info(f"[API] {_pool_mode} 풀에서 {len(final_predictions)}개 예측 생성 ({_epp.target_K:,}조합)")
-                if _pool_mode == 'historical_filters' and len(final_predictions) < 5:
-                    raise RuntimeError("검증된 역사 필터 풀에서 신규 조합 5개를 확보하지 못했습니다.")
+                if not _epp_preds or len(_epp_preds) != 5:
+                    raise RuntimeError("풀에서 신규 조합 5개를 확보하지 못했습니다.")
+                final_predictions.extend(_epp_preds)
+                logging.info(f"[API] {_pool_mode} 풀에서 {len(final_predictions)}개 예측 생성 ({_epp.target_K:,}조합)")
             except Exception as e:
-                import traceback
-                if _pool_mode == 'historical_filters':
-                    raise RuntimeError(f"역사 필터 갱신/적용 실패: {e}") from e
-                logging.warning(f"[API] 극단성 풀 경로 실패 - QuickEngine으로 폴백: {e}")
-                logging.warning(traceback.format_exc())
-
-        # QuickPredictionEngine 우선 사용 (ML 학습은 너무 오래 걸림)
-        # NOTE: 극단성 풀 경로가 이미 5세트를 채웠으면 이 블록은 건너뜀(보충 전용).
-        logging.info(f"[API] QuickPredictionEngine으로 {next_round}회차 예측 생성 시작...")
-
-        # 1단계: QuickPredictionEngine으로 빠른 예측 생성 (극단성 풀 폴백/보충)
-        if len(final_predictions) < 5:
-          try:
+                # 풀 계산이 실패했을 때 다른 방식의 번호로 채우면 극단 조합 제거가 빠진 번호가 나간다.
+                logging.error(f"[API] {_pool_mode} 풀 예측 실패: {e}")
+                raise RuntimeError(f"예측 풀 갱신/적용 실패: {e}") from e
+        else:
+            # LOTTO_USE_EXTREMENESS_POOL=0 으로 풀을 직접 끈 경우에만 쓰는 구 경로
             from src.core.quick_prediction_engine import QuickPredictionEngine
-            quick_engine = QuickPredictionEngine()
-            quick_predictions = quick_engine.generate_quick_predictions(
-                num_sets=5,
-                db_manager=db_manager,
-                use_ml_cache=True  # 캐시된 ML 예측 사용
-            )
-
-            for pred in quick_predictions:
-                pred_numbers = pred.get('numbers', pred) if isinstance(pred, dict) else pred
-                if isinstance(pred, dict):
-                    final_predictions.append(pred)
-                else:
-                    final_predictions.append({
-                        'numbers': list(pred_numbers),
-                        'confidence': 0.7,
-                        'source': 'QuickEngine'
-                    })
-
-            logging.info(f"[API] QuickPredictionEngine으로 {len(final_predictions)}개 예측 생성 완료")
-          except Exception as e:
-            import traceback
-            logging.warning(f"[API] QuickPredictionEngine 실패: {e}")
-            logging.warning(traceback.format_exc())
-
-        # 2단계: 부족한 예측은 필터 풀에서 보충
-        if len(final_predictions) < 5:
-            try:
-                from src.core.quick_prediction_engine import QuickPredictionEngine
-                quick_engine = QuickPredictionEngine()
-                quick_predictions = quick_engine.generate_quick_predictions(
-                    num_sets=5 - len(final_predictions),
-                    db_manager=db_manager,
-                    use_ml_cache=True  # 캐시된 ML 예측 사용
-                )
-
-                existing_numbers = [tuple(p['numbers']) for p in final_predictions]
-                for pred in quick_predictions:
-                    if len(final_predictions) >= 5:
-                        break
-                    pred_numbers = pred.get('numbers', pred) if isinstance(pred, dict) else pred
-                    if tuple(pred_numbers) not in existing_numbers:
-                        if isinstance(pred, dict):
-                            final_predictions.append(pred)
-                        else:
-                            final_predictions.append({'numbers': list(pred_numbers), 'confidence': 0.6, 'source': 'QuickEngine'})
-                        existing_numbers.append(tuple(pred_numbers))
-
-                logging.info(f"[API] QuickPredictionEngine으로 {len(quick_predictions)}개 보충")
-            except Exception as e:
-                logging.warning(f"[API] QuickPredictionEngine 실패: {e}")
-                import traceback
-                logging.warning(traceback.format_exc())
-
-        # 예측이 여전히 부족하면 다양한 출처로 보충
-        if len(final_predictions) < 5:
-            sources = ['Statistical', 'Pattern-Based', 'Frequency', 'Random-Pool']
-            import random
-            for i in range(5 - len(final_predictions)):
-                # 필터링된 조합에서 랜덤 선택
-                try:
-                    filtered_combos = db_manager.combinations_db.get_filtered_combinations(next_round) or []
-                    if not filtered_combos:
-                        filtered_combos = db_manager.combinations_db.get_filtered_combinations(latest_round) or []
-                    if filtered_combos:
-                        existing_numbers = [tuple(p['numbers']) for p in final_predictions]
-                        for _ in range(100):  # 최대 100번 시도
-                            combo_str = random.choice(filtered_combos[:1000])
-                            numbers = sorted([int(x) for x in combo_str.split(',')])
-                            if tuple(numbers) not in existing_numbers:
-                                final_predictions.append({
-                                    'numbers': numbers,
-                                    # [F1 2026-06-13 NO FAKE DATA] 과거: 0.5+random.uniform(0.1,0.3)로
-                                    #  표시용 신뢰도를 무작위 조작(가짜 지표). 이 경로는 극단풀+QuickEngine이
-                                    #  모두 5세트 미달일 때만 도달하는 최후 폴백이며, 실제 산출 근거가 없으므로
-                                    #  무작위 대신 중립값(0.5) + 폴백 출처 라벨로 정직하게 표시한다.
-                                    'confidence': 0.5,
-                                    'source': f"{sources[i % len(sources)]} (fallback)"
-                                })
-                                break
-                except Exception as e:
-                    logging.warning(f"[API] 보충 예측 생성 실패: {e}")
+            for pred in QuickPredictionEngine().generate_quick_predictions(
+                    num_sets=5, db_manager=db_manager, use_ml_cache=True):
+                final_predictions.append(pred if isinstance(pred, dict) else {
+                    'numbers': list(pred), 'confidence': None, 'source': 'QuickEngine'})
 
         logging.info(f"[API] 최종 {len(final_predictions)}개 예측 생성 완료 (회차: {next_round})")
 

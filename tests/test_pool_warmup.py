@@ -73,7 +73,8 @@ class _Predictor:
     def build_pool(self):
         return self.target_K
 
-    def predict(self, num_sets, seed, prior_tickets):
+    def predict(self, num_sets, seed, prior_tickets, ml_signal=None):
+        type(self).seen_signal = ml_signal
         time.sleep(0.2)
         start = len(prior_tickets) + 1
         return [{"numbers": list(range(start + i, start + i + 6)), "source": "t"} for i in range(num_sets)]
@@ -135,3 +136,29 @@ def test_public_server_answers_at_once_while_the_pool_is_being_prepared(dashboar
 def test_local_dashboard_does_not_need_the_warmer(dashboard, monkeypatch):
     monkeypatch.setattr(dashboard, "_pool_warmer", None)
     assert _press(dashboard)[0] == 200
+
+
+def test_button_uses_the_same_weekly_signal_as_the_hourly_job(dashboard, monkeypatch):
+    signal = object()
+    asked = []
+    monkeypatch.setattr("src.core.pool_prediction_factory.get_pool_mode", lambda: "score")
+    monkeypatch.setattr("src.core.weekly_signal.load_weekly_signal", lambda rnd: asked.append(rnd) or signal)
+    assert _press(dashboard)[0] == 200
+    assert _Predictor.seen_signal is signal and asked == [1256]
+
+
+@pytest.mark.parametrize("broken", ["pool", "short"])
+def test_pool_failure_is_reported_instead_of_filled_with_other_numbers(dashboard, monkeypatch, broken):
+    def build_pool(self):
+        raise RuntimeError("pool broken")
+
+    if broken == "pool":
+        monkeypatch.setattr(_Predictor, "build_pool", build_pool)
+    else:
+        monkeypatch.setattr(_Predictor, "predict", lambda self, **kwargs: [])
+    monkeypatch.setattr("src.core.pool_prediction_factory.get_pool_mode", lambda: "score")
+    engine = "src.core.quick_prediction_engine.QuickPredictionEngine"
+    monkeypatch.setattr(engine, lambda *a, **k: pytest.fail("다른 방식의 번호로 대체하면 안 된다"))
+    code, body = _press(dashboard)
+    assert code == 500 and body["success"] is False and "풀" in body["error"]
+    assert _Tracker.issued == []

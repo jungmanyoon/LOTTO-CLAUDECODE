@@ -3630,7 +3630,7 @@ def main():
             filtered_count = db_manager.combinations_db.get_filtered_combinations_count(latest_round)
             logging.info(f"  - 회차 {latest_round}: {filtered_count:,}개 조합")
 
-            if filtered_count == 0 and _fast_extreme:
+            if filtered_count == 0 and (_fast_extreme or filter_manager is None):
                 # [최적화 2026-06-01] fast 극단성 풀 모드에서는 구 16필터 풀이 없는 게 정상.
                 # 자동복구로 apply_filters(full)를 돌리면 스킵한 의미가 사라지므로 차단한다.
                 # 백테스트의 예측/매치 계산은 구 필터 풀과 무관(LSTM/Ensemble/MC가 생성),
@@ -4150,35 +4150,27 @@ def main():
                         raise RuntimeError("검증된 작업의 완료 상태 저장 실패")
                 logging.info(f"[최종 예측] {_pool_mode} 경로 사용 (생존 {_epp.target_K:,}조합"
                              f"{f', 기발행 {len(_prior)}장 회피' if _prior else ''})")
-                # [2026-07-04] bulk 대량 예측용 ML 신호(45벡터) 저장. bulk_predict_once.py가 이걸
-                # 재사용해 ML 모델 재실행 없이 '정식 예측(ML 보조신호 포함)'을 100% 재현한다.
-                # 근거: ML 신호는 회차 고정=결정적이라 이 주간 1회 계산이 그 회차 내내 유효하다.
+                # [2026-07-04] ML 신호(45개) 저장. 매시 발행과 대시보드가 이 값을 읽어 같은 가중을 쓴다.
+                # 신호는 회차가 같으면 변하지 않으므로 주간 1회 계산이 그 회차 내내 유효하다.
+                # 저장에 실패해도 이번 5장은 유효하다. 다만 이후 발행의 가중이 빠지므로 경고로 남긴다.
                 try:
-                    import json  # [2026-07-04 fix] main.py 상단에 json 미import -> NameError로 저장이
-                                 # 조용히 스킵되던 것 방지(로컬 import). 그래서 ml_signal.json이 안 생겼음.
+                    from src.core.weekly_signal import save_weekly_signal
                     _sig = None if _causal_pool_mode else ExtremenessPoolPredictor._ml_number_signal(_ml_preds_bundle)
                     if _sig is not None:
-                        _sig_round = _prediction_cutoff + 1
-                        _sig_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                                 'data', 'ml_signal.json')
-                        with open(_sig_path, 'w', encoding='utf-8') as _sf:
-                            json.dump({'round': int(_sig_round),
-                                       'signal': [float(x) for x in _sig]}, _sf)
-                        logging.info(f"[최종 예측] bulk용 ML 신호 저장 (round={_sig_round}, 45번호 선호도)")
+                        save_weekly_signal(_prediction_cutoff + 1, _sig)
+                        logging.info(f"[최종 예측] ML 신호 저장 (round={_prediction_cutoff + 1}, 45번호 선호도)")
                 except Exception as _se:
-                    logging.debug(f"[최종 예측] bulk용 ML 신호 저장 생략: {_se}")
+                    logging.warning(f"[최종 예측] ML 신호 저장 실패 - 이후 발행은 보조 가중 없이 진행됩니다: {_se}")
             except Exception as _e:
-                if _pool_mode == 'historical_filters':
-                    logging.error(f"[최종 예측] 개별 이력 필터 예측 실패: {_e}")
-                    raise
-                logging.error(f"[최종 예측] 극단성 풀 경로 실패 - 구 경로로 폴백: {_e}")
-                final_predictions = None
+                # 풀을 만들지 못했는데 다른 방식의 번호를 내보내면 극단 조합 제거가 빠진 채 나간다. 실패로 끝낸다.
+                logging.error(f"[최종 예측] {_pool_mode} 풀 예측 실패: {_e}")
+                raise
 
-            if _pool_mode == 'historical_filters' and not final_predictions:
-                raise RuntimeError("개별 이력 필터 통과 풀에서 예측을 만들지 못했습니다")
+            if not final_predictions or len(final_predictions) != 5:
+                raise RuntimeError(f"{_pool_mode} 풀에서 서로 다른 5세트를 확보하지 못했습니다")
 
-        # 폴백(또는 비활성화): 기존 ML-우선 하이브리드 경로
-        if not final_predictions:
+        # LOTTO_USE_EXTREMENESS_POOL=0 으로 풀을 직접 끈 경우에만 쓰는 구 ML-우선 경로
+        if not _use_extreme_pool:
             final_predictions = generate_final_predictions(
                 db_manager=db_manager,
                 filter_manager=filter_manager,
@@ -4241,7 +4233,7 @@ def main():
                 f"blind 백테스트 성적 (blind 특성상 ML 가중 제외 측정, 표시 5세트는 ML 가중 포함):")
             logging.info(
                 f"   - 등수적중률 {_pbt['rank_hit_rate']*100:.1f}% vs 무작위 {_pbt['rand_all_hit']*100:.1f}% "
-                f"= 무작위 대비 {_pbt['lift_rounds_vs_all']:+d}회 우위 (평균 best-match {_pbt['mean_bm']:.2f})")
+                f"(무작위와 차이 {_pbt['lift_rounds_vs_all']:+d}회, 평균 best-match {_pbt['mean_bm']:.2f})")
             logging.info(
                 "   - 참고: 이 성적은 과거 비교 결과이며 미래 당첨확률의 향상이나 최적성을 보장하지 않습니다.")
 
