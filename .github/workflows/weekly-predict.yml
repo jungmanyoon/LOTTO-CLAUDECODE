@@ -103,6 +103,8 @@ jobs:
           MPLBACKEND: 'Agg'
           # 무거운 8.14M 채점은 러너 2코어에 맞춰 병렬 축소(과부하 방지)
           LOTTO_MAX_WORKERS: '2'
+          # 옛 16필터 전수 계산(815만 개)은 최종 5장에 쓰이지 않는다. 켜 두면 주간 작업만 길어진다.
+          LOTTO_FAST_EXTREMENESS_ONLY: '1'
           # 추첨 감시가 넘긴 회차. 직접 수집이 막혀도 이 회차가 DB 최신이면 이어서 진행한다(예약 실행은 빈 값).
           LOTTO_DISPATCHED_ROUND: ${{ github.event.inputs.round }}
         run: |
