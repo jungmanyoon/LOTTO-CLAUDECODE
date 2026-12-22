@@ -14698,7 +14698,7 @@
         "match_count": 5,
         "bonus_match": false,
         "rank": 3,
-        "prize": 1500000
+        "prize": 1290287
       },
       {
         "set": 262,
@@ -17533,7 +17533,7 @@
         "match_count": 5,
         "bonus_match": false,
         "rank": 3,
-        "prize": 1500000
+        "prize": 1290287
       },
       {
         "set": 667,
@@ -19273,6 +19273,6 @@
       }
     ],
     "best_rank": 3,
-    "total_prize": 3705000
+    "total_prize": 3285574
   }
 }
