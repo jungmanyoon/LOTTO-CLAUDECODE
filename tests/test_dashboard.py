@@ -295,14 +295,14 @@ class TestFlaskApp:
 
     @pytest.mark.parametrize('public', [False, True])
     def test_visitors_cannot_write_files_on_the_server(self, client, monkeypatch, public):
-        """화면 저장은 방문자 컴퓨터로 내려받는다. 서버에 파일을 올리는 주소는 없다."""
+        """화면 저장은 방문자 브라우저의 인쇄(PDF) 기능을 쓴다. 서버에 파일을 올리는 주소는 없다."""
         if public:
             monkeypatch.setenv('LOTTO_DASHBOARD_PUBLIC', '1')
         from io import BytesIO
         response = client.post('/api/save-screenshot', data={'screenshot': (BytesIO(b'x'), 'a.png')})
         assert response.status_code == 404
         page = client.get('/').get_data(as_text=True)
-        assert 'save-screenshot' not in page and "link.download = 'lotto_dashboard.png'" in page
+        assert 'save-screenshot' not in page and 'onclick="window.print()"' in page
 
     def test_every_timer_and_button_calls_a_function_that_exists(self, client):
         """지운 함수를 예약이나 단추가 계속 부르면 화면 스크립트가 거기서 멈춘다."""

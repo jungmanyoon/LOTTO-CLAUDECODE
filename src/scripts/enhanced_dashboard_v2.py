@@ -1515,7 +1515,6 @@ HTML_TEMPLATE_V2 = """
     <meta property="og:type" content="website">
     <!-- 파일 추가 없이 동작하도록 인라인 SVG 파비콘을 쓴다(외부 요청 0). -->
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f7cff'/%3E%3Ctext x='16' y='23' font-size='19' font-family='sans-serif' font-weight='700' fill='white' text-anchor='middle'%3EL%3C/text%3E%3C/svg%3E">
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable.min.css">
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
     <script>
@@ -1885,12 +1884,12 @@ HTML_TEMPLATE_V2 = """
       @keyframes toastIn { from { opacity: 0; transform: translateX(40px); } to { opacity: 1; transform: translateX(0); } }
       @keyframes toastOut { to { opacity: 0; transform: translateX(40px); } }
 
-      /* 저장 오버레이 */
-      .save-overlay { position: fixed; inset: 0; z-index: 9998; display: none; place-items: center;
-        background: color-mix(in srgb, var(--bg) 70%, transparent); backdrop-filter: blur(3px); }
-      .save-overlay.active { display: grid; }
-      .save-msg { background: var(--elev); border: 1px solid var(--border); padding: 26px 34px; border-radius: var(--r-lg); text-align: center; box-shadow: var(--shadow-2); }
-      .save-msg .spinner { width: 30px; height: 30px; margin: 0 auto 12px; border-radius: 50%; border: 3px solid var(--inset); border-top-color: var(--accent); animation: spin .85s linear infinite; }
+      /* 인쇄와 PDF 저장: 보이는 색 그대로 */
+      @media print {
+        * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+        .app-nav { display: none; }
+        .hero, .pred-card { break-inside: avoid; }
+      }
 
       /* ========== 반응형 ========== */
       /* ========== 고지 푸터 (2026-08-06) ========== */
@@ -1985,13 +1984,6 @@ HTML_TEMPLATE_V2 = """
     <div class="toast-host" id="toastHost"></div>
 
     <!-- 저장 오버레이 -->
-    <div class="save-overlay" id="saveOverlay">
-        <div class="save-msg">
-            <div class="spinner"></div>
-            <p style="font-size:14px; color:var(--text-2);">화면을 저장하는 중입니다...</p>
-        </div>
-    </div>
-
     <!-- 상단 네비 -->
     <nav class="app-nav">
         <div class="brand">
@@ -2006,7 +1998,7 @@ HTML_TEMPLATE_V2 = """
             <button class="btn" onclick="loadRoundData()">조회</button>
             <button class="btn" onclick="loadLatestRound()">최신</button>
             <button class="btn btn-primary" id="genBtn" onclick="generateNewPredictions(this)">새 예측 생성</button>
-            <button class="btn btn-icon" title="화면 저장" onclick="saveScreenshot()" aria-label="저장">
+            <button class="btn btn-icon" title="인쇄 또는 PDF로 저장" onclick="window.print()" aria-label="인쇄 또는 PDF로 저장">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
             </button>
             <button class="btn btn-icon" id="themeBtn" title="테마 전환" onclick="toggleTheme()" aria-label="테마 전환"></button>
@@ -3248,30 +3240,6 @@ HTML_TEMPLATE_V2 = """
             t.innerHTML = '<table class="data-table"><thead><tr><th>날짜</th><th style="text-align:center;">시도(회)</th>' +
                 '<th style="text-align:center;">필터기준값</th><th style="text-align:center;">점수</th><th style="text-align:center;">평균맞은개수</th>' +
                 '</tr></thead><tbody>' + rows + '</tbody></table>';
-        }
-
-        // ===== 화면 저장 =====
-        async function saveScreenshot() {
-            const overlay = document.getElementById('saveOverlay');
-            overlay.classList.add('active');
-            try {
-                const el = document.getElementById('dashboardContainer');
-                const bg = getComputedStyle(document.body).backgroundColor;
-                const canvas = await html2canvas(el, { scale: 2, logging: false, useCORS: true, backgroundColor: bg,
-                    windowWidth: el.scrollWidth, windowHeight: el.scrollHeight });
-                const blob = await new Promise(done => canvas.toBlob(done, 'image/png'));
-                if (!blob) throw new Error('이미지 변환 실패');
-                const link = document.createElement('a');
-                link.href = URL.createObjectURL(blob);
-                link.download = 'lotto_dashboard.png';
-                link.click();
-                setTimeout(() => URL.revokeObjectURL(link.href), 10000);
-                toast('화면을 저장했습니다', '내려받기 폴더의 ' + link.download, 'ok');
-            } catch (e) {
-                toast('저장 실패', '화면 캡처 중 오류가 발생했습니다.', 'err');
-            } finally {
-                overlay.classList.remove('active');
-            }
         }
 
         // ===== 새 예측 생성 (AI-네이티브 로딩) =====
