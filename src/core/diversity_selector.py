@@ -133,9 +133,10 @@ def combo_triples(combo: Sequence[int]) -> List[int]:
             for i in range(4) for j in range(i + 1, 5) for k in range(j + 1, 6)]
 
 
-# 두 장이 번호 s개를 공유할 때 '둘 다 4개 이상 맞는' 추첨 결과의 수는 s=2부터 36, 369, 1434 이다
-# (814만 가지 전수 기준). 이를 공유한 2, 3, 4개 묶음의 수로 풀어 쓴 계수다.
+# 두 장이 번호 s개를 공유할 때 '둘 다 4개 이상 맞는' 추첨 결과의 수는 s=2부터 36, 369, 1434 이고
+# s=5는 4320 이다(814만 가지 전수 기준). 이를 공유한 2~5개 묶음의 수로 풀어 쓴 계수다.
 SHARED_WIN_COEFFICIENTS = {2: 36, 3: 261, 4: 174}
+SHARED_FIVE_COEFFICIENT = 480
 
 
 def shared_win_cost(pool, issued, chunk_size: int = 100_000) -> np.ndarray:
@@ -155,12 +156,23 @@ def shared_win_cost(pool, issued, chunk_size: int = 100_000) -> np.ndarray:
         for columns in combinations(range(6), size):
             np.add.at(table, issued[:, columns] @ place, 1)
         tables[size] = (place, table)
+    # 5개 묶음은 표가 800MB 를 넘으므로, 4개 묶음이 다섯 번 이상 겹친 조합에서만 찾아본다.
+    five_columns, five_place = list(combinations(range(6), 5)), 46 ** np.arange(5, dtype=np.int64)
+    fives, five_counts = np.unique(
+        np.concatenate([issued[:, columns] @ five_place for columns in five_columns]), return_counts=True)
     for start in range(0, len(pool), chunk_size):
         rows = np.sort(np.asarray(pool[start:start + chunk_size], dtype=np.int64), axis=1)
         for size, weight in SHARED_WIN_COEFFICIENTS.items():
             place, table = tables[size]
+            shared = np.zeros(len(rows), dtype=np.int64)
             for columns in combinations(range(6), size):
-                cost[start:start + chunk_size] += weight * table[rows[:, columns] @ place]
+                shared += table[rows[:, columns] @ place]
+            cost[start:start + chunk_size] += weight * shared
+        near = np.flatnonzero(shared >= 5)
+        for columns in five_columns:
+            keys = rows[near][:, columns] @ five_place
+            at = np.minimum(np.searchsorted(fives, keys), len(fives) - 1)
+            cost[start + near] += SHARED_FIVE_COEFFICIENT * five_counts[at] * (fives[at] == keys)
     return cost
 
 

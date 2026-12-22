@@ -1,4 +1,5 @@
 """역대 0회 모습 제거와, 발행분끼리 같은 추첨에 몰리지 않게 고르는 순위의 시험."""
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -27,7 +28,8 @@ def test_never_seen_covers_new_counts_new_extremes_and_repeated_winners():
 def test_shared_win_cost_counts_draws_where_both_tickets_match_four():
     draws = ExtremenessScorer.all_combinations()
     base = [1, 2, 3, 4, 5, 6]
-    others = [[1, 7, 8, 9, 10, 11], [1, 2, 7, 8, 9, 10], [1, 2, 3, 7, 8, 9], [1, 2, 3, 4, 7, 8]]
+    others = [[1, 7, 8, 9, 10, 11], [1, 2, 7, 8, 9, 10], [1, 2, 3, 7, 8, 9], [1, 2, 3, 4, 7, 8],
+              [1, 2, 3, 4, 5, 7]]
     member = np.zeros(46, dtype=np.int8)
     member[base] = 1
     base_wins = member[draws].sum(axis=1) >= 4
@@ -37,7 +39,7 @@ def test_shared_win_cost_counts_draws_where_both_tickets_match_four():
         assert shared_win_cost(np.array([other]), [base])[0] == (base_wins & (member[draws].sum(axis=1) >= 4)).sum()
     assert shared_win_cost(np.array(others), [base, base]).tolist() == [
         2 * v for v in shared_win_cost(np.array(others), [base]).tolist()]
-    assert shared_win_cost(np.array(others), []).tolist() == [0, 0, 0, 0]
+    assert shared_win_cost(np.array(others), []).tolist() == [0] * 5
 
 
 def test_pool_skips_never_seen_tickets_and_refills_to_the_requested_size():
@@ -89,16 +91,46 @@ def test_only_issued_tickets_narrow_the_candidates(predictor, monkeypatch, issue
     assert seen == [expected or len(predictor._pool_combos)]
 
 
-def test_curve_does_not_count_a_winner_the_real_pool_would_have_skipped(monkeypatch):
+def curve_hits(monkeypatch, winners, combos, score, size):
     from src.core import extremeness_threshold_selector as selector
 
     rows = [(i + 1, ticket.tolist()) for i, ticket in enumerate(random_tickets(400, 1))]
-    rows += [(401, [3, 11, 18, 26, 32, 41]), (402, [1, 2, 3, 4, 5, 6])]
-    combos = random_tickets(1000, 4)
+    rows += [(401 + i, winner) for i, winner in enumerate(winners)]
     monkeypatch.setattr(selector, "_load_winning_rows", lambda db: rows)
     monkeypatch.setattr(selector, "_load_curve_weights", lambda **kwargs: (None, "unweighted"))
     monkeypatch.setattr(selector, "_make_curve_scorer",
-                        lambda *args: SimpleNamespace(score=lambda c: np.zeros(len(c), dtype=np.float32)))
+                        lambda *args: SimpleNamespace(score=score))
     monkeypatch.setattr(ExtremenessScorer, "all_combinations", classmethod(lambda cls: combos))
-    row = selector.evaluate_threshold_curve(None, grid=[500], folds=1, window=2, include_report_only=False)["curve"][0]
+    return selector.evaluate_threshold_curve(None, grid=[size], folds=1, window=len(winners),
+                                             include_report_only=False)["curve"][0]
+
+
+def test_curve_counts_winners_exactly_as_the_real_pool_would(monkeypatch):
+    plain, strange = [3, 11, 18, 26, 32, 41], [1, 2, 3, 4, 5, 6]
+    row = curve_hits(monkeypatch, [plain, strange], random_tickets(1000, 4),
+                     lambda c: np.zeros(len(c), dtype=np.float32), 500)
     assert row["observed_hits"] == 1
+    # 1순위가 0회 모습이면 실제 풀은 2순위로 채운다. 곡선도 그 2순위 당첨을 세야 한다.
+    row = curve_hits(monkeypatch, [plain], np.array([strange, plain]),
+                     lambda c: np.asarray(c)[:, 0].astype(np.float32), 1)
+    assert (row["observed_hits"], row["pool_ratio"]) == (1, 0.5)
+
+
+def test_pool_cache_is_not_reused_after_the_selection_code_changes(monkeypatch, tmp_path):
+    from src.core import occurrence_patterns
+
+    rows = [(i + 1, ",".join(map(str, t)), 45) for i, t in enumerate(random_tickets(400, 1).tolist())]
+    predictor = ExtremenessPoolPredictor(SimpleNamespace(get_all_numbers=lambda: rows), target_K=50,
+                                         cache_dir=str(tmp_path / "cache"))
+    monkeypatch.setattr(ExtremenessScorer, "all_combinations", classmethod(lambda cls: random_tickets(3000, 5)))
+    source = tmp_path / "rules.py"
+    source.write_text("a = 1")
+    stamp = source.stat().st_mtime
+    monkeypatch.setattr(occurrence_patterns, "__file__", str(source))
+    names = []
+    for text in ("a = 1", "a = 1", "a = 2"):
+        source.write_text(text)
+        os.utime(source, (stamp, stamp))
+        predictor.build_pool(train_until=400)
+        names.append(max((tmp_path / "cache").glob("*.npz"), key=lambda path: path.stat().st_mtime_ns).name)
+    assert names[0] == names[1] != names[2]

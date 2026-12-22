@@ -52,7 +52,7 @@ def compress_response(response):
     """화면과 JSON 을 gzip 으로 보낸다. 한 회차 발행분이 수백 KB 라 휴대폰에서 오래 걸렸다."""
     if (response.direct_passthrough or response.status_code != 200 or 'Content-Encoding' in response.headers
             or response.mimetype not in ('text/html', 'application/json')
-            or 'gzip' not in request.headers.get('Accept-Encoding', '').lower()):
+            or not request.accept_encodings['gzip']):
         return response
     body = response.get_data()
     if len(body) > 1024:
@@ -2166,7 +2166,7 @@ HTML_TEMPLATE_V2 = """
     </footer>
 
     <script>
-        let currentRound = null;
+        let currentRound = null, weekRequest = 0;
         let allRounds = [];
         let genStatusTimer = null;
 
@@ -2414,10 +2414,12 @@ HTML_TEMPLATE_V2 = """
             const roundNum = document.getElementById('roundSelect').value;
             if (!roundNum) { toast('회차를 선택해주세요', '', 'warn'); return; }
             currentRound = roundNum;
+            const asked = ++weekRequest;
             setStatus('load', roundNum + '회차 로딩 중');
             setState('predictionsContent', 'loading', '예측을 불러오는 중...');
 
             const r = await fetchJson('/api/week-predictions/' + roundNum);
+            if (asked !== weekRequest) return;  // 그사이 다른 회차를 골랐으면 늦게 온 응답은 버린다.
             if (!r.ok) {
                 setStatus('error', '로드 실패');
                 setState('winningSection', 'error', '당첨번호를 불러올 수 없습니다.');

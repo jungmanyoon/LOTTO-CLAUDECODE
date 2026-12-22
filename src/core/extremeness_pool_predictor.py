@@ -218,7 +218,12 @@ class ExtremenessPoolPredictor:
         history = sorted((int(r), s) for r, s, _ in self.db.get_all_numbers() if int(r) <= train_until)
         weight_json = self._load_weight_params() if sel_method == 'mahalanobis' else None
         self.weights_applied = bool(weight_json and 'best_params' in weight_json)
-        identity = json.dumps([history, weight_json], sort_keys=True)
+        # 수정 시각은 배포나 복사로 같아질 수 있으므로 후보를 정하는 코드의 내용도 키에 넣는다.
+        sources = []
+        for path in (_pred_py, _scorer_py, occurrence_patterns.__file__):
+            with open(path, 'rb') as source:
+                sources.append(hashlib.sha256(source.read()).hexdigest())
+        identity = json.dumps([history, weight_json, sources], sort_keys=True)
         wver = f"{wver}_{hashlib.sha256(identity.encode()).hexdigest()[:20]}"
         cache_path = os.path.join(self._project_root(), self.cache_dir,
                                   f"extremeness_pool_{sel_method}_{train_until}_{self.target_K}_w{wver}.npz")
@@ -349,8 +354,7 @@ class ExtremenessPoolPredictor:
                 break
             take = min(len(scores), take * 2)
         pool_idx = kept[ExtremenessScorer.select_pool(scores[kept], size)]
-        cutoff = scores[ExtremenessScorer.select_pool(scores, size)].max()
-        removed = int((scores[idx[blocked]] <= cutoff).sum())
+        removed = int(np.isin(ExtremenessScorer.select_pool(scores, size), idx[blocked]).sum())
         self.logger.info(f"[극단풀] 역대 0회 모습 {removed:,}개를 후보에서 빼고 다음 순위로 채움")
         return pool_idx, removed
 

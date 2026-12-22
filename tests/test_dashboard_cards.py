@@ -129,8 +129,29 @@ def test_page_is_compressed_only_for_browsers_that_ask(client):
     packed = client.get("/", headers={"Accept-Encoding": "gzip, br"})
     assert "Content-Encoding" not in plain.headers and packed.headers["Content-Encoding"] == "gzip"
     assert "Accept-Encoding" in packed.headers["Vary"]
+    assert "Content-Encoding" not in client.get("/", headers={"Accept-Encoding": "gzip;q=0"}).headers
     assert int(packed.headers["Content-Length"]) == len(packed.data) < len(plain.data) / 3
     assert "로또 오라클" in gzip.decompress(packed.data).decode("utf-8")
+
+
+@needs_node
+def test_a_late_answer_for_another_round_is_dropped():
+    out = run_page_script("async function loadWeekData()", "// 필터 경고", """
+let currentRound = null, weekRequest = 0;
+const select = {}, document = {getElementById: () => select}, waiting = {}, shown = [], states = [];
+const setStatus = (kind, text) => states.push(text), setState = () => {}, toast = () => states.push('실패');
+const displayWinningNumbers = (_, round) => shown.push(round), displayFilterWarning = () => {}, displayKpis = () => {};
+const displayWeekPredictions = data => shown.push(data.id);
+const fetchJson = url => new Promise(done => waiting[url.split('/').pop()] = done);
+""", """
+(async () => {
+  select.value = '1255'; const first = loadWeekData();
+  select.value = '1256'; const second = loadWeekData();
+  waiting['1256']({ok: true, data: {id: 'new'}}); await second;
+  waiting['1255']({ok: false}); await first;
+  process.stdout.write(JSON.stringify({shown, last: states.at(-1)}));
+})();""")
+    assert out == {"shown": ["1256", "new"], "last": "1256회차 · 정상"}
 
 
 def test_reading_the_page_repeatedly_is_not_blocked(client):

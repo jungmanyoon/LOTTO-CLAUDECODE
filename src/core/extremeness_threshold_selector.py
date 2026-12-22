@@ -196,7 +196,7 @@ def evaluate_threshold_curve(db_manager,
             lift, coverage_lcb, lift_lcb, reliable}
     """
     from src.core.extremeness_scorer import ExtremenessScorer
-    from src.core.occurrence_patterns import never_seen
+    from src.core.occurrence_patterns import never_seen, static_values
 
     if grid is None:
         grid = list(DEFAULT_GRID)
@@ -250,7 +250,16 @@ def evaluate_threshold_curve(db_manager,
     best_params, scorer_label = _load_curve_weights(cutoff=first_cutoff)
     grid_z = NormalDist().inv_cdf(1 - 0.025 / len(candidate_grid))
 
-    for (start_idx, end_idx) in fold_specs:
+    # 실제 풀은 역대 0회 모습의 조합을 빼고 다음 순위로 채운다. 조합의 특징은 fold 와 무관하므로 한 번만 구한다.
+    winners = np.array([nums for _, nums in rows], dtype=np.int16)
+    blocked = np.zeros((len(fold_specs), len(combos)), dtype=bool)
+    for i in range(0, len(combos), 500_000):
+        part = combos[i:i + 500_000]
+        values = static_values(part)
+        for fold, (start_idx, _) in enumerate(fold_specs):
+            blocked[fold, i:i + 500_000] = never_seen(part, winners[:start_idx], values)
+
+    for fold, (start_idx, end_idx) in enumerate(fold_specs):
         train_rows = rows[:start_idx]
         holdout_rows = rows[start_idx:end_idx]
         if not train_rows or not holdout_rows:
@@ -264,13 +273,13 @@ def evaluate_threshold_curve(db_manager,
         scorer = _make_curve_scorer(db_manager, best_params, win_train)
         scores = scorer.score(combos)
         s_holdout = scorer.score(win_holdout)
-        # 실제 풀은 역대 0회 모습의 조합을 뺀다. 그런 당첨번호는 풀에 없었던 것으로 센다.
-        s_holdout[never_seen(win_holdout, win_train)] = np.inf
+        held_out = ~never_seen(win_holdout, win_train)
+        allowed = scores[~blocked[fold]]  # 경계도 남는 조합끼리만 비교해 정한다.
 
         for k in eval_grid:
-            cutoff = ExtremenessScorer.cutoff_for_size(scores, k)
-            pr = float((scores <= cutoff).mean())  # 동점 견고: 실측 풀비율
-            hits = int((s_holdout <= cutoff).sum())
+            cutoff = ExtremenessScorer.cutoff_for_size(allowed, k)
+            pr = float((allowed <= cutoff).sum() / len(scores))  # 동점 견고: 실측 풀비율
+            hits = int(((s_holdout <= cutoff) & held_out).sum())
             cov_hits[k] += hits
             n_total_k[k] += fold_n
             pool_ratio_acc[k] += pr * fold_n

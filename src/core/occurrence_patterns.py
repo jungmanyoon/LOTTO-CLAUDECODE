@@ -148,11 +148,12 @@ def static_values(tickets, names=None):
     return {name: output[name] for name in names}
 
 
-def never_seen(tickets, history):
+def never_seen(tickets, history, values=None):
     """역대 당첨번호(history)에 한 번도 없던 모습의 조합이면 True.
 
     개수처럼 끊어지는 값은 나온 적 없는 값일 때, 합계처럼 이어지는 값은 역대 최솟값과 최댓값을
     벗어날 때 해당한다. 과거 1등과 여섯 개가 모두 같은 조합도 나온 적이 없으므로 포함한다.
+    values 는 tickets 의 static_values 를 이미 구했을 때 넘겨 다시 계산하지 않게 한다.
     """
     tickets = np.sort(_as_combinations(tickets), axis=1)
     history = np.sort(_as_combinations(history), axis=1)
@@ -160,7 +161,8 @@ def never_seen(tickets, history):
         raise ValueError("Never-seen patterns need winning history")
     place = 46 ** np.arange(6, dtype=np.int64)
     blocked = np.isin(tickets.astype(np.int64) @ place, history.astype(np.int64) @ place)
-    seen, values = static_values(history), static_values(tickets)
+    seen = static_values(history)
+    values = static_values(tickets) if values is None else values
     for name, past in seen.items():
         if name in CATEGORICAL:
             blocked |= ~np.isin(values[name], past)
