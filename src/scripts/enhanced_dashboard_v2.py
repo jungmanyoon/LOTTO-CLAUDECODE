@@ -10,6 +10,7 @@ import sys
 import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+import gzip
 import json
 import sqlite3
 import random
@@ -44,6 +45,22 @@ logging.basicConfig(
 )
 
 app = Flask(__name__)
+
+
+@app.after_request
+def compress_response(response):
+    """화면과 JSON 을 gzip 으로 보낸다. 한 회차 발행분이 수백 KB 라 휴대폰에서 오래 걸렸다."""
+    if (response.direct_passthrough or response.status_code != 200 or 'Content-Encoding' in response.headers
+            or response.mimetype not in ('text/html', 'application/json')
+            or 'gzip' not in request.headers.get('Accept-Encoding', '').lower()):
+        return response
+    body = response.get_data()
+    if len(body) > 1024:
+        response.set_data(gzip.compress(body, 6))
+        response.headers['Content-Encoding'] = 'gzip'
+        response.vary.add('Accept-Encoding')
+    return response
+
 
 # Werkzeug (Flask 내부 서버) 로그 레벨을 WARNING으로 설정
 # API 요청 로그 (GET /api/...) 감소
@@ -91,11 +108,10 @@ csrf = CSRFProtect(app)
 limiter = Limiter(
     app=app,
     key_func=get_remote_address,
-    default_limits=[
-        "100 per day",      # 하루 100 요청
-        "20 per hour",      # 시간당 20 요청
-        "5 per minute"      # 분당 5 요청
-    ],
+    # 읽기 주소의 기본 한도. 화면을 한 번 열면 주소 15개를 부르고 열어 두면 1분마다 다시 묻는다.
+    # 분당 5번, 시간당 20번이던 때는 새로고침 여섯 번이나 20분이면 화면이 비었다.
+    # 예측 생성과 토큰 발급은 아래에서 따로 더 좁게 막는다.
+    default_limits=["120 per minute"],
     storage_uri="memory://",
     strategy="fixed-window"
 )
@@ -1393,7 +1409,6 @@ class EnhancedLottoDashboard:
             'error': True,
             'error_message': error_message,
             'round': round_num,
-            'predictions_by_date': {},
             'all_predictions': [],
             'winning_numbers': None,
             'total_predictions': 0,
@@ -1422,20 +1437,19 @@ class EnhancedLottoDashboard:
                 
                 # 해당 회차의 모든 예측을 조회 (간단하게 변경)
                 cursor.execute("""
-                    SELECT round, id, set_number, numbers, confidence, source, 
-                           characteristics, prediction_date
+                    SELECT round, id, set_number, numbers, confidence, source, prediction_date
                     FROM predictions
                     WHERE round = ?
                     ORDER BY prediction_date DESC, set_number
                 """, (round_num,))
                 
                 # 날짜별로 그룹화
-                predictions_by_date = {}
+                dates = set()
                 all_predictions = []
                 naive_timezone = legacy_prediction_timezone(conn)
                 
                 for row in cursor.fetchall():
-                    date_str = row[7][:10] if row[7] else 'Unknown'  # YYYY-MM-DD 형식만 추출
+                    date_str = row[6][:10] if row[6] else 'Unknown'  # YYYY-MM-DD 형식만 추출
                     
                     pred_data = {
                         'round': row[0],
@@ -1444,17 +1458,13 @@ class EnhancedLottoDashboard:
                         'numbers': [int(n) for n in row[3].split(',')],
                         'confidence': row[4],
                         'source': row[5],
-                        'characteristics': json.loads(row[6]) if row[6] else {},
-                        'datetime': self._convert_to_kst(row[7]),  # KST로 변환
+                        'datetime': self._convert_to_kst(row[6]),  # KST로 변환
                         'date': date_str,
-                        'eligibility': classify_prediction_timestamp(row[7], current_draw_date, naive_timezone),
+                        'eligibility': classify_prediction_timestamp(row[6], current_draw_date, naive_timezone),
                     }
                     pred_data['performance_eligible'] = pred_data['eligibility'] == 'eligible'
                     
-                    if date_str not in predictions_by_date:
-                        predictions_by_date[date_str] = []
-                    
-                    predictions_by_date[date_str].append(pred_data)
+                    dates.add(date_str)
                     all_predictions.append(pred_data)
                 
                 # 당첨번호 조회
@@ -1483,12 +1493,12 @@ class EnhancedLottoDashboard:
 
                 return {
                     'round': round_num,
-                    'predictions_by_date': predictions_by_date,
                     'all_predictions': all_predictions,
                     'winning_numbers': winning_numbers,
                     'winning_statistics': winning_statistics,
                     'total_predictions': len(all_predictions),
-                    'date_count': len(predictions_by_date),
+                    'date_count': len(dates),
+                    'previous_winning': None if winning_numbers else self.get_winning_numbers(round_num - 1),
                     'filter_validation': filter_validation
                 }
                 
@@ -1537,6 +1547,7 @@ HTML_TEMPLATE_V2 = """
            떨어지면서 '추 첨 예 정', '산 사 람 들'처럼 낱글자가 벌어져 보였다.
            폴백 끝에 Pretendard를 끼워 한글만 본문 서체로 떨어지게 한다. */
         --font-mono: 'JetBrains Mono','SFMono-Regular',Consolas,'Pretendard Variable',Pretendard,monospace;
+        --accent-strong: #2F6BF6;  /* 흰 글자를 얹는 바탕(대비 4.5 이상) */
         --r-sm: 8px; --r-md: 12px; --r-lg: 16px; --r-pill: 999px;
         --gap: 16px;
         /* 로또 공 공식 색상대 */
@@ -1551,10 +1562,10 @@ HTML_TEMPLATE_V2 = """
            기존 --good #06B6A8은 2.39:1로 크게 미달했고, 하필 성적 숫자에 쓰여 잘 안 읽혔다.
            --muted #7B8492도 3.56:1이라 본문 기준 미달 -> 둘 다 어둡게 조정. */
         --text: #14161B; --text-2: #3A4250; --muted: #5F6875;
-        --accent: #2F6BF6; --accent-2: #6E9BFF; --accent-weak: rgba(47,107,246,.10);
-        --good: #0A7D73; --good-weak: rgba(10,125,115,.12);
-        --warn: #E8910B; --warn-weak: rgba(232,145,11,.12);
-        --bad: #EC3B53; --bad-weak: rgba(236,59,83,.10);
+        --accent: #2459D6; --accent-2: #6E9BFF; --accent-weak: rgba(36,89,214,.10);
+        --good: #087067; --good-weak: rgba(8,112,103,.12);
+        --warn: #8F5600; --warn-weak: rgba(232,145,11,.12);
+        --bad: #C9253E; --bad-weak: rgba(236,59,83,.10);
         --shadow-1: 0 1px 3px rgba(20,30,55,.06), 0 1px 2px rgba(20,30,55,.04);
         --shadow-2: 0 8px 28px rgba(20,30,55,.10);
         --ball-bg-mix: #ffffff; --ball-text: #15171c; --ball-mode-solid: 1;
@@ -1564,7 +1575,7 @@ HTML_TEMPLATE_V2 = """
         --bg: #07080B; --bg-grad1: #0E1018; --bg-grad2: #07080B;
         --elev: #121319; --elev-2: #171922; --inset: #1C1F29;
         --border: rgba(255,255,255,.08); --border-strong: rgba(255,255,255,.16);
-        --text: #ECEEF3; --text-2: #B4BcC9; --muted: #6C7585;
+        --text: #ECEEF3; --text-2: #B4BCC9; --muted: #8C96A6;
         --accent: #4D8DFF; --accent-2: #7FB0FF; --accent-weak: rgba(77,141,255,.14);
         --good: #1BD4C2; --good-weak: rgba(27,212,194,.12);
         --warn: #FBBF24; --warn-weak: rgba(251,191,36,.12);
@@ -1583,7 +1594,7 @@ HTML_TEMPLATE_V2 = """
           radial-gradient(1200px 600px at 80% -10%, var(--bg-grad1), transparent 60%),
           var(--bg-grad2);
         background-attachment: fixed;
-        min-height: 100vh;
+        min-height: 100vh; word-break: keep-all; overflow-wrap: anywhere;
         -webkit-font-smoothing: antialiased;
         transition: background-color .25s ease, color .25s ease;
       }
@@ -1616,9 +1627,8 @@ HTML_TEMPLATE_V2 = """
       }
       .brand-name { font-size: 16px; font-weight: 800; letter-spacing: -.3px; }
       .brand-badge {
-        font: 700 10px/1 var(--font-mono); color: var(--accent);
-        background: var(--accent-weak); padding: 4px 8px; border-radius: var(--r-pill);
-        letter-spacing: .04em;
+        font: 700 12px/1 var(--font-sans); color: var(--accent);
+        background: var(--accent-weak); padding: 5px 9px; border-radius: var(--r-pill);
       }
       .nav-spacer { flex: 1; }
       .nav-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
@@ -1641,7 +1651,7 @@ HTML_TEMPLATE_V2 = """
 
       /* 폼 컨트롤 */
       select, .btn {
-        height: 38px; font-family: inherit; font-size: 13px; font-weight: 600;
+        height: 40px; font-family: inherit; font-size: 13px; font-weight: 600;
         border-radius: var(--r-sm); border: 1px solid var(--border);
         background: var(--elev); color: var(--text-2);
         cursor: pointer; outline: none; transition: all .15s ease;
@@ -1657,11 +1667,11 @@ HTML_TEMPLATE_V2 = """
       .btn:disabled { opacity: .5; cursor: not-allowed; transform: none; }
       .btn-primary {
         color: #fff; border-color: transparent;
-        background: linear-gradient(135deg, var(--accent), var(--accent-2));
+        background: var(--accent-strong);
         box-shadow: 0 4px 16px var(--accent-weak);
       }
-      .btn-primary:hover { filter: brightness(1.06); background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
-      .btn-icon { width: 38px; padding: 0; display: grid; place-items: center; }
+      .btn-primary:hover { filter: brightness(1.06); background: var(--accent-strong); }
+      .btn-icon { width: 40px; padding: 0; display: grid; place-items: center; }
       .btn-icon svg { width: 17px; height: 17px; }
 
       /* ========== 벤토 레이아웃 ========== */
@@ -1681,12 +1691,11 @@ HTML_TEMPLATE_V2 = """
         box-shadow: var(--shadow-1);
       }
       .card-h {
-        display: flex; align-items: center; gap: 9px;
-        font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
-        color: var(--muted); margin-bottom: 16px;
+        display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px;
+        font-size: 15px; font-weight: 700; color: var(--text); margin-bottom: 14px;
       }
       .card-h .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
-      .card-h .sub { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 600; color: var(--text-2); font-size: 12px; }
+      .card-h .sub { margin-left: auto; font-weight: 500; color: var(--muted); font-size: 12px; }
 
       /* ========== 당첨번호 hero ========== */
       .hero {
@@ -1704,9 +1713,13 @@ HTML_TEMPLATE_V2 = """
       .hero-balls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
       .hero-plus { font: 700 22px/1 var(--font-mono); color: var(--muted); margin: 0 2px; }
       .hero-note { color: var(--text-2); font-size: 14px; line-height: 1.7; }
+      .hero-dday { margin-left: 6px; padding: 4px 9px; border-radius: var(--r-pill); font: 700 13px/1 var(--font-sans);
+        color: var(--accent); background: var(--accent-weak); vertical-align: 2px; }
+      .hero-last { font-size: 13px; color: var(--muted); margin-bottom: 10px; }
+      .hero-act { margin-top: 16px; }
       .hero-mini { display: flex; gap: 22px; margin-top: 18px; padding-top: 16px; border-top: 1px dashed var(--border); flex-wrap: wrap; }
-      .hero-mini .mv { font: 700 20px/1 var(--font-mono); color: var(--text); }
-      .hero-mini .ml { font-size: 11px; color: var(--muted); margin-top: 4px; }
+      .hero-mini .mv { font: 700 20px/1 var(--font-sans); color: var(--text); }
+      .hero-mini .ml { font-size: 12px; color: var(--muted); margin-top: 4px; }
 
       /* ========== 로또 공 ========== */
       .ball {
@@ -1738,10 +1751,11 @@ HTML_TEMPLATE_V2 = """
         font: 700 9px/1 var(--font-mono); display: grid; place-items: center;
         background: var(--accent); color: #fff; border: 2px solid var(--elev);
       }
-      .ball.is-hit { outline: 2px solid var(--good); outline-offset: 2px; }
+      .ball.is-hit { outline: 2px solid var(--good); outline-offset: 0; }
 
       /* ========== KPI 미니 ========== */
       .kpi-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+      .kpi:last-child:nth-child(odd) { grid-column: 1 / -1; }
       .kpi {
         background: var(--elev-2); border: 1px solid var(--border);
         border-radius: var(--r-md); padding: 15px 16px;
@@ -1750,7 +1764,7 @@ HTML_TEMPLATE_V2 = """
       .kpi:hover { transform: translateY(-2px); box-shadow: var(--shadow-1); border-color: var(--border-strong); }
       .kpi .v { font: 700 26px/1 var(--font-mono); letter-spacing: -1px; color: var(--text); }
       .kpi .v small { font-size: 13px; color: var(--muted); font-weight: 600; }
-      .kpi .l { font-size: 11px; color: var(--muted); font-weight: 600; margin-top: 7px; }
+      .kpi .l { font-size: 12px; color: var(--muted); font-weight: 600; margin-top: 7px; }
       .kpi.accent .v { color: var(--accent); }
       .kpi.good .v { color: var(--good); }
       .kpi .trk { height: 3px; border-radius: var(--r-pill); background: var(--inset); margin-top: 9px; overflow: hidden; }
@@ -1760,49 +1774,57 @@ HTML_TEMPLATE_V2 = """
       /* ========== 예측 카드 ========== */
       .pred-summary { font-size: 13px; color: var(--text-2); margin-bottom: 16px; display: flex; gap: 16px; flex-wrap: wrap; }
       .pred-summary b { color: var(--text); font-family: var(--font-mono); }
-      .pred-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 13px; }
+      .pred-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
       .pred-card {
         background: var(--elev-2); border: 1px solid var(--border);
-        border-radius: var(--r-md); padding: 16px 17px;
-        transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
-        animation: rise .4s ease both;
+        border-radius: var(--r-md); padding: 12px 14px;
+        transition: box-shadow .18s ease, border-color .18s ease;
       }
-      .pred-card:hover { transform: translateY(-3px); box-shadow: var(--shadow-2); border-color: var(--accent); }
-      @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
-      .pc-top { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
-      .pc-set { font: 800 13px/1 var(--font-mono); letter-spacing: .06em; color: var(--text); }
-      /* '극단 제거 풀 (30/45)'처럼 한글 배지라 mono/자간을 쓰지 않는다 */
-      .pc-src {
-        font: 700 10.5px/1 var(--font-sans);
-        padding: 5px 9px; border-radius: var(--r-pill);
-        background: var(--accent-weak); color: var(--accent);
-      }
+      .pred-card:hover { border-color: var(--accent); }
+      .pc-top { display: flex; align-items: center; gap: 8px; min-height: 22px; margin-bottom: 6px; }
+      .pc-set { font: 700 13px/1 var(--font-mono); color: var(--text); }
+      .pc-meta { font-size: 12px; color: var(--muted); white-space: nowrap; }
+      .pc-top .pc-meta:last-child { margin-left: auto; }
+      .pc-copy { margin-left: auto; padding: 0 10px; font-size: 12px; flex: none; }
+      .pc-src { font: 700 12px/1 var(--font-sans); padding: 5px 9px; border-radius: var(--r-pill);
+        background: var(--accent-weak); color: var(--accent); }
       .pc-src.s-ml { background: var(--good-weak); color: var(--good); }
-      .pc-src.s-pool { background: var(--accent-weak); color: var(--accent); }
       .pc-src.s-monte { background: var(--warn-weak); color: var(--warn); }
-      .pc-ring { margin-left: auto; }
-      .ring {
-        --p: 0; width: 40px; height: 40px; border-radius: 50%;
-        display: grid; place-items: center;
-        background: conic-gradient(var(--accent) calc(var(--p) * 1%), var(--inset) 0);
-      }
-      .ring::before { content: ''; grid-area: 1/1; width: 30px; height: 30px; border-radius: 50%; background: var(--elev-2); }
-      .ring span { grid-area: 1/1; font: 700 10px/1 var(--font-mono); color: var(--text-2); }
-      .pc-balls { display: flex; gap: 8px; flex-wrap: wrap; }
-      .pc-foot { display: flex; align-items: center; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); flex-wrap: wrap; }
-      .pc-wait { font-size: 12px; color: var(--muted); }
+      .pc-balls { display: flex; align-items: center; gap: 5px; }
+      .pc-balls .ball { width: auto; height: auto; flex: 0 1 38px; aspect-ratio: 1; font-size: 14px; }
+
+      /* 번호로 찾기 */
+      .pick-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+      .pick-count { margin-left: auto; font-size: 13px; color: var(--text-2); }
+      .pick-panel { margin-bottom: 14px; padding: 14px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--elev-2); }
+      .pick-panel p { font-size: 13px; color: var(--text-2); margin-bottom: 10px; }
+      .num-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); gap: 6px; }
+      .num-btn { height: 44px; padding: 0; font-family: var(--font-mono); }
+      .num-btn[aria-pressed="true"] { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; }
+      .card-more { margin-top: 14px; text-align: center; }
+      .type-note { font-size: 12px; color: var(--muted); line-height: 1.6; margin-top: 14px; }
+
+      .score-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; margin-bottom: 12px; }
+
+      /* 무엇을 걸러냈나 */
+      .pat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; align-items: start; }
+      .pat-grid .disc-body { padding: 0 6px 6px; }
+      .pat-grid td, .pat-grid th { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+      .pat-grid td:first-child, .pat-grid th:first-child { text-align: left; }
+      .pat-grid tr.never td { color: var(--bad); }
 
       /* 칩/배지 */
-      .chip { font: 700 11.5px/1 var(--font-sans); padding: 5px 9px; border-radius: var(--r-pill); }
+      .chip { font: 700 12px/1 var(--font-sans); padding: 5px 9px; border-radius: var(--r-pill); }
       .chip-ok { background: var(--good-weak); color: var(--good); }
       .chip-warn { background: var(--warn-weak); color: var(--warn); }
       .chip-bad { background: var(--bad-weak); color: var(--bad); }
       .chip-neutral { background: var(--inset); color: var(--muted); }
-      .match-badge { font: 700 11px/1 var(--font-mono); padding: 5px 9px; border-radius: var(--r-pill); background: var(--inset); color: var(--text-2); }
+      .match-badge { font: 700 12px/1 var(--font-sans); padding: 5px 9px; border-radius: var(--r-pill); background: var(--inset); color: var(--text-2); }
       .match-badge.hi { background: var(--good-weak); color: var(--good); }
-      .rank-badge { font: 700 11px/1 var(--font-mono); padding: 5px 9px; border-radius: var(--r-pill); color: #fff; }
-      .rk-1 { background: #E0A100; } .rk-2 { background: #9AA3AF; } .rk-3 { background: #C77B3B; }
-      .rk-4 { background: var(--good); } .rk-5 { background: var(--accent); }
+      .rank-badge { font: 700 12px/1 var(--font-sans); padding: 5px 9px; border-radius: var(--r-pill); color: #fff; }
+      .rk-1 { background: #E0A100; } .rk-2 { background: #9AA3AF; } .rk-3 { background: #D08A4C; }
+      .rk-1, .rk-2, .rk-3 { color: #14161D; }
+      .rk-4 { background: var(--good); color: var(--bg); } .rk-5 { background: var(--accent-strong); }
 
       /* ========== 분포 차트 ========== */
       .bar-chart { display: flex; gap: 7px; align-items: flex-end; height: 150px; padding: 14px 8px 26px; }
@@ -1811,14 +1833,14 @@ HTML_TEMPLATE_V2 = """
         background: linear-gradient(180deg, var(--accent), color-mix(in srgb, var(--accent) 45%, transparent));
         position: relative; transition: height 1s cubic-bezier(.22,1,.36,1); }
       .bar.hi { background: linear-gradient(180deg, var(--good), color-mix(in srgb, var(--good) 45%, transparent)); }
-      .bar-v { position: absolute; top: -18px; left: 50%; transform: translateX(-50%); font: 700 11px/1 var(--font-mono); color: var(--text-2); }
-      .bar-l { position: absolute; bottom: -22px; left: 50%; transform: translateX(-50%); font: 500 11px/1 var(--font-mono); color: var(--muted); white-space: nowrap; }
+      .bar-v { white-space: nowrap; position: absolute; top: -18px; left: 50%; transform: translateX(-50%); font: 700 12px/1 var(--font-mono); color: var(--text-2); }
+      .bar-l { position: absolute; bottom: -22px; left: 50%; transform: translateX(-50%); font: 500 12px/1 var(--font-mono); color: var(--muted); white-space: nowrap; }
 
       /* 미니 통계 행 */
       .stat-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 11px; }
       .stat-cell { background: var(--elev-2); border: 1px solid var(--border); border-radius: var(--r-md); padding: 14px; text-align: center; }
       .stat-cell .v { font: 700 22px/1 var(--font-mono); letter-spacing: -.5px; color: var(--accent); }
-      .stat-cell .l { font-size: 11px; color: var(--muted); margin-top: 6px; font-weight: 600; }
+      .stat-cell .l { font-size: 12px; color: var(--muted); margin-top: 6px; font-weight: 600; }
 
       /* details (진행적 공개) */
       details.disc { background: var(--elev); border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden; }
@@ -1836,7 +1858,7 @@ HTML_TEMPLATE_V2 = """
       /* 데이터 테이블(로그) */
       .data-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
       /* [2026-08-06] 표 헤더는 한글이라 mono/대문자변환/넓은자간이 '회 차'처럼 글자를 흩뜨렸다. */
-      .data-table th { text-align: left; padding: 9px 11px; font: 700 11.5px/1 var(--font-sans);
+      .data-table th { text-align: left; padding: 9px 11px; font: 700 12px/1 var(--font-sans);
         color: var(--muted); border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--elev); }
       .data-table td { padding: 9px 11px; border-bottom: 1px solid var(--border); color: var(--text-2); vertical-align: middle; }
       .data-table tr:last-child td { border-bottom: none; }
@@ -1858,8 +1880,8 @@ HTML_TEMPLATE_V2 = """
       .state-err { color: var(--bad); }
 
       /* 스켈레톤(예측 생성 중) */
-      .skel-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 13px; }
-      .skel { background: var(--elev-2); border: 1px solid var(--border); border-radius: var(--r-md); padding: 16px; height: 132px; position: relative; overflow: hidden; }
+      .skel-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+      .skel { background: var(--elev-2); border: 1px solid var(--border); border-radius: var(--r-md); padding: 16px; height: 92px; position: relative; overflow: hidden; }
       .skel::after { content: ''; position: absolute; inset: 0;
         background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 8%, transparent), transparent);
         transform: translateX(-100%); animation: shimmer 1.3s infinite; }
@@ -1902,7 +1924,7 @@ HTML_TEMPLATE_V2 = """
       .app-footer b { color: var(--text-2); font-weight: 600; }
       .app-footer .ft-strong { font-size: 13px; font-weight: 700; color: var(--text-2); margin-bottom: 10px; }
       .app-footer .ft-em { font-family: var(--font-mono); color: var(--text-2); }
-      .app-footer .ft-mini { font-size: 11px; opacity: .85; margin-top: 12px; }
+      .app-footer .ft-mini { font-size: 12px; opacity: .85; margin-top: 12px; }
 
       /* ========== 서비스 소개 (첫 화면) ========== */
       .site-intro {
@@ -1934,13 +1956,28 @@ HTML_TEMPLATE_V2 = """
         .span-5 { grid-column: span 12; }
         .span-3, .span-4 { grid-column: span 6; }
       }
+      @media (max-width: 400px) { .brand-badge { display: none; } }
       @media (max-width: 720px) {
         .bento { padding: 14px; gap: 13px; }
         .app-nav { height: auto; padding: 10px 14px; flex-wrap: wrap; }
         .span-3, .span-4, .span-6 { grid-column: span 12; }
         .ball { width: 40px; height: 40px; font-size: 14px; }
-        .nav-controls { width: 100%; }
-        select { flex: 1; }
+        /* 첫 줄: 이름과 작은 단추 둘. 둘째 줄: 회차 선택과 새 예측. */
+        .nav-controls { display: contents; }
+        .nav-controls .btn-icon { order: 1; }
+        .status-pill { order: 2; width: 100%; }
+        .status-pill.is-ok { display: none; }
+        #roundSelect { order: 3; flex: 1; }
+        #genBtn { order: 4; flex: 1; }
+        select, .btn { height: 44px; } .btn-icon { width: 44px; }
+        .pc-copy { height: 42px; min-width: 48px; }
+        .card { padding: 16px 14px; }
+        .card-h .sub { margin-left: 0; flex-basis: 100%; }
+        .site-intro { font-size: 13px; }
+        /* 휴대폰에서는 추천 번호를 지표보다 먼저 보여준다. */
+        #kpiSection { order: 1; } #statsSection { order: 2; }
+        .hero-balls { gap: 5px; flex-wrap: nowrap; } .hero-plus { margin: 0; font-size: 18px; }
+        .hero-balls .ball { width: auto; height: auto; flex: 0 1 40px; aspect-ratio: 1; }
 
         /* [모바일 레이아웃 수정 2026-08-06]
            좁은 화면에서 8열 표를 그대로 그리면 '예측 번호' 칸이 눌려 공 6개가 세로로 쌓였다.
@@ -1957,7 +1994,7 @@ HTML_TEMPLATE_V2 = """
         }
         .data-table.rwd tbody td::before {
           content: attr(data-label);
-          font: 700 10.5px/1 var(--font-mono); letter-spacing: .05em;
+          font: 700 12px/1 var(--font-mono); letter-spacing: .05em;
           color: var(--muted); text-transform: uppercase; flex-shrink: 0;
         }
         /* 번호 줄은 라벨 없이 전체 폭을 쓴다 */
@@ -1966,15 +2003,15 @@ HTML_TEMPLATE_V2 = """
         .data-table.rwd tbody td.c-nums > div {
           flex-wrap: nowrap !important; justify-content: flex-start; gap: 5px !important;
         }
-        .data-table.rwd .ball.sm { width: 26px; height: 26px; font-size: 11px; }
-        .data-table.rwd tbody td.c-src { font-size: 11px; color: var(--muted); }
+        .data-table.rwd .ball.sm { width: 26px; height: 26px; font-size: 12px; }
+        .data-table.rwd tbody td.c-src { font-size: 12px; color: var(--muted); }
         .data-table.rwd tbody td.c-src span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         /* 추첨 전이라 값이 없는 줄은 모바일에서 숨겨 카드 높이를 줄인다 */
         .data-table.rwd tbody td.pre-draw { display: none; }
         .table-scroll { max-height: 60vh; }
         /* 숫자만 있는 좁은 표(성적표/실구매자 비교)는 카드화하지 않고 폰트만 줄인다.
            단 칸이 눌려 글자가 세로로 깨지지 않도록 줄바꿈을 막는다. */
-        .data-table.compact { font-size: 11.5px; }
+        .data-table.compact { font-size: 12px; }
         .data-table.compact th, .data-table.compact td { padding: 7px 5px; white-space: nowrap; }
       }
     </style>
@@ -1994,9 +2031,7 @@ HTML_TEMPLATE_V2 = """
         <div class="nav-spacer"></div>
         <div class="nav-controls">
             <span class="status-pill" id="statusPill"><span class="status-dot"></span><span id="statusText">연결 확인 중</span></span>
-            <select id="roundSelect"><option value="">회차 선택...</option></select>
-            <button class="btn" onclick="loadRoundData()">조회</button>
-            <button class="btn" onclick="loadLatestRound()">최신</button>
+            <select id="roundSelect" aria-label="회차 선택" onchange="loadWeekData()"><option value="">회차 선택...</option></select>
             <button class="btn btn-primary" id="genBtn" onclick="generateNewPredictions(this)">새 예측 생성</button>
             <button class="btn btn-icon" title="인쇄 또는 PDF로 저장" onclick="window.print()" aria-label="인쇄 또는 PDF로 저장">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
@@ -2053,26 +2088,8 @@ HTML_TEMPLATE_V2 = """
             </div>
         </section>
 
-        <section class="card span-12" id="historicalPolicySection">
-            <div class="card-h"><span class="dot"></span>자동 필터 재검증<span class="sub" id="historicalPolicySub"></span></div>
-            <div id="historicalPolicyBody"><div class="state">필터 적용 현황을 불러오는 중...</div></div>
-        </section>
-
         <!-- Row 3: 통계 영역 -->
         <section class="span-12" id="statsSection" style="display:grid; grid-template-columns: repeat(12,1fr); gap: var(--gap);">
-            <div class="card span-5" id="distCard">
-                <div class="card-h"><span class="dot"></span>맞춘 개수 분포</div>
-                <div id="distChart"><div class="state">데이터 대기 중</div></div>
-            </div>
-            <div class="card span-4" id="backtestCard">
-                <div class="card-h"><span class="dot"></span>백테스트 성능</div>
-                <div id="backtestGrid"><div class="state"><div class="spinner"></div><p>로딩 중...</p></div></div>
-            </div>
-            <div class="card span-3" id="optimizerCard">
-                <div class="card-h"><span class="dot"></span>자동 튜닝 현황 (Optuna)</div>
-                <div id="optimizerStatusGrid"><div class="state"><div class="spinner"></div></div></div>
-            </div>
-
             <!-- [정직 성적표 2026-08-06] 실제 발행분 x 실제 당첨번호 대조 결과.
                  이 숫자들은 DB에 이미 있었는데 화면 어디에도 안 보여서(성적 요약은 미추첨 회차에서
                  렌더 안 됨, 누적치는 접힌 서랍 안) 사용자가 실적을 알 수 없었다. 항상 보이게 승격. -->
@@ -2082,17 +2099,26 @@ HTML_TEMPLATE_V2 = """
                  기준선으로 타당하다. 배수가 여러 개 뜨면 헷갈리므로 카드를 하나로 통합했다. -->
             <div class="card span-12" id="scoreCard">
                 <div class="card-h"><span class="dot"></span>성적표<span class="sub" id="scoreSub"></span></div>
-                <div id="scoreBody"><div class="state">데이터 대기 중</div></div>
+                <div id="scoreBody"><div class="state"><div class="spinner"></div><p>성적을 불러오는 중...</p></div></div>
             </div>
 
-            <!-- [지속학습 가시화 2026-07-04] 회차별 실측 추이 - "회차가 쌓일수록 좋아지는가" 확인용 -->
-            <div class="card span-12" id="trendCard">
-                <div class="card-h"><span class="dot"></span>회차별 실측 추이<span class="sub" id="trendSub"></span></div>
-                <div id="trendChart"><div class="state">데이터 대기 중</div></div>
-            </div>
+                <div class="card span-6" id="distCard">
+                    <div class="card-h"><span class="dot"></span>맞춘 개수 분포</div>
+                    <div id="distChart"><div class="state"><div class="spinner"></div></div></div>
+                </div>
+                <!-- [지속학습 가시화 2026-07-04] 회차별 실측 추이 - "회차가 쌓일수록 좋아지는가" 확인용 -->
+                <div class="card span-6" id="trendCard">
+                    <div class="card-h"><span class="dot"></span>회차별 실측 추이<span class="sub" id="trendSub"></span></div>
+                    <div id="trendChart"><div class="state"><div class="spinner"></div></div></div>
+                </div>
+
+            <section class="card span-12" id="historicalPolicySection">
+                <div class="card-h"><span class="dot"></span>무엇을 걸러냈나<span class="sub" id="historicalPolicySub"></span></div>
+                <div id="historicalPolicyBody"><div class="state">걸러낸 내역을 불러오는 중...</div></div>
+            </section>
 
             <div class="span-12" id="discWrap" style="display:flex; flex-direction:column; gap: var(--gap);">
-                <details class="disc" id="logDetails">
+                <details class="disc" id="logDetails" ontoggle="renderLogWhenOpen()">
                     <summary>전체 예측 로그 (회차별 상세)</summary>
                     <div class="disc-body" id="logBody"></div>
                 </details>
@@ -2104,6 +2130,14 @@ HTML_TEMPLATE_V2 = """
                     <summary>최적화 이력 / 시스템 분석</summary>
                     <div class="disc-body">
                         <div id="basicStatsGrid" style="margin-bottom:16px;"></div>
+                        <div id="backtestCard" style="margin-bottom:16px;">
+                            <div class="card-h"><span class="dot"></span>백테스트 성능</div>
+                            <div id="backtestGrid"></div>
+                        </div>
+                        <div id="optimizerCard" style="margin-bottom:16px;">
+                            <div class="card-h"><span class="dot"></span>자동 튜닝 현황 (Optuna)</div>
+                            <div id="optimizerStatusGrid"></div>
+                        </div>
                         <div id="optimizerHistoryTable"></div>
                     </div>
                 </details>
@@ -2126,7 +2160,7 @@ HTML_TEMPLATE_V2 = """
            당첨번호와 판매 통계는 동행복권 공개 자료를 인용했으며,
            공식 확인은 <span class="ft-em">dhlottery.co.kr</span>에서 하시기 바랍니다.</p>
         <p><b>19세 미만은 복권을 구매할 수 없습니다.</b>
-           도박문제 전문상담 <b>080-800-0501</b></p>
+           도박문제 전문상담 <b style="white-space:nowrap;">080-800-0501</b></p>
         <p class="ft-mini">회원가입·로그인이 없고 개인정보를 수집하지 않습니다.
            브라우저 저장소는 화면 테마(다크/라이트) 기억에만 사용합니다.</p>
     </footer>
@@ -2271,9 +2305,11 @@ HTML_TEMPLATE_V2 = """
         }
 
         // ===== 초기화 =====
-        window.onload = async function () {
+        // 글꼴 서버가 느려도 기다리지 않게 load 가 아니라 DOMContentLoaded 에서 시작한다.
+        document.addEventListener('DOMContentLoaded', async function () {
             applyThemeIcon();
             loadHistoricalFilterStatus();
+            showStatistics();  // 회차와 무관한 기록이라 회차 자료를 기다리지 않는다.
             setStatus('load', '데이터 로딩 중');
             await loadRounds();
             await loadLatestRound();
@@ -2285,7 +2321,7 @@ HTML_TEMPLATE_V2 = """
             setInterval(loadHistoricalFilterStatus, 60000);
             refreshWatch();
             setInterval(() => { if (document.visibilityState === 'visible') refreshWatch(); }, 60000);
-        };
+        });
 
         // [2026-09-27] 추첨 감시 상태. 서버가 새 당첨번호를 반영하면 열려 있는 화면도 바로 최신 회차로 바꾼다.
         let watchLastRound = null;
@@ -2317,6 +2353,7 @@ HTML_TEMPLATE_V2 = """
             if (note) note.textContent = watchText(s);
             if (watchLastRound !== null && s.last_round && s.last_round > watchLastRound) {
                 toast(s.last_round + '회 당첨번호가 반영됐습니다', '이번 주 결과를 불러옵니다.', 'ok');
+                showStatistics();
                 await loadRounds();
                 await loadLatestRound();
             }
@@ -2366,7 +2403,11 @@ HTML_TEMPLATE_V2 = """
             }
         }
 
-        async function loadRoundData() { await loadWeekData(); }
+        async function openRound(round) {
+            document.getElementById('roundSelect').value = round;
+            await loadWeekData();
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
 
         // 회차(주간) 데이터 로드
         async function loadWeekData() {
@@ -2386,11 +2427,10 @@ HTML_TEMPLATE_V2 = """
             }
             const data = r.data || {};
             setStatus('ok', roundNum + '회차 · 정상');
-            displayWinningNumbers(data.winning_numbers, roundNum);
+            displayWinningNumbers(data.winning_numbers, roundNum, data.previous_winning);
             displayFilterWarning(data.filter_validation);
             displayWeekPredictions(data);
             displayKpis(data);
-            showStatistics();
         }
 
         // 필터 경고
@@ -2413,25 +2453,41 @@ HTML_TEMPLATE_V2 = """
         }
 
         // 당첨번호 hero
-        function displayWinningNumbers(winning, roundNum) {
+        function winningBalls(winning) {
+            return '<div class="hero-balls">' + (winning.numbers || []).map(n => ballHtml(n)).join('') +
+                '<span class="hero-plus">+</span>' + ballHtml(winning.bonus, { bonus: true }) + '</div>';
+        }
+        // 다음 추첨일 = 지난 추첨일 + 7일. 남은 날은 보는 사람의 오늘 날짜로 센다.
+        function nextDraw(lastDate) {
+            const m = /^(\\d{4})-(\\d{2})-(\\d{2})/.exec(lastDate || '');
+            if (!m) return null;
+            const d = new Date(+m[1], +m[2] - 1, +m[3] + 7), now = new Date();
+            const left = Math.round((d - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 864e5);
+            return {
+                text: (d.getMonth() + 1) + '월 ' + d.getDate() + '일(토) 20:35 추첨',
+                left: left > 0 ? left + '일 남음' : left === 0 ? '오늘 추첨' : ''
+            };
+        }
+        function displayWinningNumbers(winning, roundNum, previous) {
             const sec = document.getElementById('winningSection');
             if (!winning) {
+                const next = previous ? nextDraw(previous.date) : null;
                 sec.innerHTML =
-                    '<div class="hero-top"><div class="hero-round">제 <b>' + escapeHtml(roundNum) + '</b>회</div>' +
-                    '<div class="hero-date">추첨 예정 · 토 20:35</div></div>' +
-                    // [2026-08-06] '5세트'는 하드코딩이라 실제 표시 개수(4개)와 어긋났다.
-                    // 같은 화면에 세트 수가 5 / 280 / 4로 세 종류가 떠 혼란을 줬으므로 개수를 뺀다.
-                    '<div class="hero-note">아직 추첨되지 않은 회차입니다.<br>아래에서 이번 회차 추천 번호를 확인하세요.</div>';
+                    '<div class="hero-top"><div class="hero-round">제 <b>' + escapeHtml(roundNum) + '</b>회' +
+                    (next && next.left ? '<span class="hero-dday">' + next.left + '</span>' : '') + '</div>' +
+                    '<div class="hero-date">' + (next ? next.text : '추첨 예정') + '</div></div>' +
+                    (previous
+                        ? '<div class="hero-last">지난 ' + escapeHtml(previous.round) + '회 당첨번호</div>' + winningBalls(previous) +
+                          '<div class="hero-act"><button class="btn" onclick="openRound(' + Number(previous.round) + ')">지난 회차 성적 보기</button></div>'
+                        : '<div class="hero-note">아직 추첨되지 않은 회차입니다.</div>');
                 return;
             }
-            let balls = '';
-            (winning.numbers || []).forEach(n => { balls += ballHtml(n); });
-            balls += '<span class="hero-plus">+</span>' + ballHtml(winning.bonus, { bonus: true });
             sec.innerHTML =
                 '<div class="hero-top"><div class="hero-round">제 <b>' + escapeHtml(winning.round) + '</b>회 당첨번호</div>' +
-                '<div class="hero-date">' + escapeHtml(winning.date || '') + '</div></div>' +
-                '<div class="hero-balls">' + balls + '</div>' +
-                '<div class="hero-mini" id="heroMini"></div>';
+                '<div class="hero-date">' + escapeHtml(winning.date || '') + '</div></div>' + winningBalls(winning) +
+                '<div class="hero-mini" id="heroMini"></div>' +
+                (allRounds && allRounds.length && Number(roundNum) !== Number(allRounds[0])
+                    ? '<div class="hero-act"><button class="btn" onclick="loadLatestRound()">이번 회차 추천 번호 보기</button></div>' : '');
         }
 
         // 예측 카드 + 로그 테이블 + 통계용 데이터 보관
@@ -2451,91 +2507,135 @@ HTML_TEMPLATE_V2 = """
             //   주인공), 추첨 전엔 'AI 예측'(예측이 주인공). 아래 카드 정렬/성적요약과 맥락 일치.
             const _title = document.getElementById('predictionsTitle');
             if (_title) _title.textContent = win ? '이번 회차 예측 성적' : '이번 회차 추천 번호';
-            summary.innerHTML = win
-                ? ('총 <b>' + (data.total_predictions || preds.length) + '</b>세트 · 잘 맞은 순')
-                : ('예측기간 <b>' + (data.date_count || 0) + '</b>일 · 총 <b>' + (data.total_predictions || preds.length) + '</b>세트');
+            summary.textContent = win ? '잘 맞은 순' : '최근 발행 순';
 
-            // [2026-08-06 수정] 기존에는 '마지막 날짜 그룹'으로 먼저 좁힌 뒤 그 안에서만 정렬해서,
-            // 회차 전체의 최고 성적 세트가 구조적으로 화면에 못 올라왔다.
-            // (예: 1233회 498장 중 4개 일치 세트는 7/12 생성분이라 마지막 날짜 그룹에 없어 절대 안 보임)
-            // 추첨이 끝난 회차는 '그 회차 전체'에서 잘 맞은 순으로 뽑는다.
-            let featuredCards;
-            if (win) {
-                featuredCards = preds.filter(p => p.performance_eligible !== false)
-                    .sort((a, b) => (b.matches || 0) - (a.matches || 0));
-            } else {
-                // 추첨 전에는 최신 생성분을 보여준다(어떤 번호가 새로 나왔는지가 관심사).
-                const byDate = {};
-                preds.forEach(p => { const k = p.date || '-'; (byDate[k] = byDate[k] || []).push(p); });
-                const dateKeys = Object.keys(byDate).sort();
-                featuredCards = byDate[dateKeys[dateKeys.length - 1]] || preds;
+            // 추첨이 끝난 회차는 그 회차 전체에서 잘 맞은 순, 추첨 전에는 서버가 준 순서(최근 발행 먼저)다.
+            const order = win
+                ? preds.filter(p => p.performance_eligible !== false).sort((a, b) => (b.matches || 0) - (a.matches || 0))
+                : preds.slice();
+            cardView = { order: order, picked: new Set(), shown: CARD_PAGE, win: win };
+            let numbers = '';
+            for (let n = 1; n <= 45; n++) {
+                numbers += '<button class="btn num-btn" aria-pressed="false" onclick="toggleNumber(this, ' + n + ')">' + n + '</button>';
             }
-            // 예측 카드
-            let cards = '';
-            featuredCards.slice(0, 12).forEach((pred, i) => {
-                // [2026-08-06] 저장값 confidence는 0.5 + 0.45*백분위 형태라 어떤 조합도 50 미만이
-                // 나올 수 없었다(최악의 조합도 화면엔 50). 표시할 때 진짜 백분위(0~100)로 되돌린다.
-                // DB 저장값은 기록 호환을 위해 그대로 둔다.
-                const _raw = pred.confidence;
-                const conf = typeof _raw === 'number' && Number.isFinite(_raw)
-                    ? Math.max(0, Math.min(100, Math.round((_raw - 0.5) / 0.45 * 100))) : null;
-                const confidenceHtml = conf === null
-                    ? '<span class="pc-ring" title="전형성·당첨확률 추정 미제공. 모델 점수는 후보 순위용입니다.">미제공</span>'
-                    : '<span class="pc-ring" title="전형성: 역대 분포 근접도이며 당첨확률이 아닙니다."><span class="ring" style="--p:' + conf + '"><span>' + conf + '</span></span></span>';
-                let balls = '';
-                (pred.numbers || []).forEach(n => {
-                    const hit = win && win.numbers && win.numbers.includes(n);
-                    const bonus = win && n === win.bonus;
-                    balls += ballHtml(n, { hit: hit, bonus: bonus });
-                });
-                const srcRaw = pred.source || '';
-                const srcKind = srcRaw.startsWith('ML') ? 's-ml' : /monte/i.test(srcRaw) ? 's-monte' : 'pool';
-                // [HF 배포 2026-07-04] 기술적 source(예: ExtremePool-Diversity(K=1500K,cover=30/45))를
-                // 일반 사용자용 쉬운 라벨로 치환. 원본 전체는 아래 title(마우스 호버) 에 그대로 보존.
-                let srcLabel;
-                if (srcRaw.startsWith('HistoricalFilter')) {
-                    srcLabel = '역사 패턴 필터';
-                } else if (srcRaw.startsWith('ExtremePool')) {
-                    const _cm = srcRaw.match(/cover=(\d+)/);
-                    srcLabel = '극단 제거 풀' + (_cm ? ' (' + _cm[1] + '/45)' : '');
-                } else if (srcRaw.startsWith('ML')) {
-                    srcLabel = 'ML 예측';
-                } else if (/monte/i.test(srcRaw)) {
-                    srcLabel = '몬테카를로';
-                } else {
-                    srcLabel = (srcRaw.split('/')[0]) || 'AI';
-                }
-                srcLabel = escapeHtml(srcLabel);
-                let foot;
-                if (win) {
-                    const m = pred.matches || 0;
-                    foot = '<span class="match-badge ' + (m >= 3 ? 'hi' : '') + '">' + m + '개 일치</span>' +
-                        (pred.rank ? '<span class="rank-badge rk-' + pred.rank + '">' + pred.rank + '등</span>' : '') +
-                        filterChip(pred.numbers, srcRaw);
-                } else {
-                    foot = '<span class="pc-wait">추첨 대기</span>' + filterChip(pred.numbers, srcRaw);
-                }
-                cards +=
-                    '<div class="pred-card" style="animation-delay:' + (i * 0.04) + 's">' +
-                    '<div class="pc-top"><span class="pc-set">SET ' + (i + 1) + '</span>' +
-                    '<span class="pc-src ' + (srcKind === 'pool' ? 's-pool' : srcKind) + '" title="' + escapeHtml(srcRaw) + '">' + srcLabel + '</span>' +
-                    confidenceHtml + '</div>' +
-                    '<div class="pc-balls">' + balls + '</div>' +
-                    '<div class="pc-foot">' + foot + '</div></div>';
-            });
-            // [2026-08-06] 'AI 점수'는 사실과 달랐다. 이 값의 계산에 ML 기여는 0%이고,
-            // 순수하게 '역대 당첨번호 분포에서 얼마나 극단적이지 않은가'만 본다. 이름을 '전형성'으로
-            // 통일한다(아래 예측 로그 표와 같은 이름). 당첨 확률로 오인되지 않도록 문구를 앞세운다.
-            content.innerHTML = '<div style="font-size:11.5px;color:var(--muted);margin-bottom:12px;line-height:1.6;">' +
-                '각 카드 우측 원형 수치 = <b style="color:var(--text-2);">전형성</b> — ' +
-                '역대 당첨번호 분포에 얼마나 가까운지(극단적이지 않은지)를 백분위로 나타낸 값입니다. ' +
-                '<b>당첨 확률이 아닙니다.</b> 미제공 표시는 해당 수치를 계산하지 않았다는 뜻입니다.</div><div class="pred-grid">' + cards + '</div>';
+            // 모두가 같은 첫 12장만 보고 고르지 않도록 섞어 보기와 번호로 찾기를 함께 둔다.
+            content.innerHTML =
+                '<div class="pick-bar">' +
+                '<button class="btn" id="pickToggle" aria-expanded="false" aria-controls="pickPanel" onclick="togglePicker()">번호로 찾기</button>' +
+                '<button class="btn" onclick="shuffleCards()">섞어 보기</button>' +
+                '<span class="pick-count" id="pickCount" aria-live="polite">' + order.length.toLocaleString() + '장</span></div>' +
+                '<div class="pick-panel" id="pickPanel" hidden><p>번호를 누르면 그 번호가 모두 든 조합만 남습니다.</p>' +
+                '<div class="num-grid">' + numbers + '</div></div>' +
+                '<div class="pred-grid" id="cardGrid">' + cardsHtml(order.slice(0, CARD_PAGE)) + '</div>' +
+                '<div class="card-more" id="cardMore">' + moreHtml(order.length) + '</div>' +
+                '<p class="type-note"><b>전형성</b>은 역대 당첨번호 분포에 얼마나 가까운지를 0~100으로 나타낸 값이며 ' +
+                '<b>당첨 확률이 아닙니다.</b> 미제공은 계산하지 않았다는 뜻입니다.</p>';
 
-            // 전체 로그 테이블(진행적 공개)
-            renderLogTable(preds, win);
+            // 전체 로그 표는 수백 줄이라 펼칠 때 그린다.
+            logPending = [preds, win];
+            renderLogWhenOpen();
 
             // 공식 통계 비교 + hero mini + 성과 보관
             renderInsights(data, win ? preds.filter(p => p.performance_eligible !== false) : preds);
+        }
+
+        const CARD_PAGE = 12;
+        let cardView = { order: [], picked: new Set(), shown: CARD_PAGE, win: null };
+        let logPending = null;
+        function renderLogWhenOpen() {
+            const details = document.getElementById('logDetails');
+            if (!logPending || !details || !details.open) return;
+            renderLogTable(logPending[0], logPending[1]);
+            logPending = null;
+        }
+
+        // 저장값은 0.5 + 0.45 x 백분위라 화면에는 백분위(0~100)로 되돌려 보여준다.
+        function typicality(raw) {
+            return typeof raw === 'number' && Number.isFinite(raw)
+                ? Math.max(0, Math.min(100, Math.round((raw - 0.5) / 0.45 * 100))) : '미제공';
+        }
+
+        function cardsHtml(preds) {
+            const win = cardView.win;
+            return preds.map((pred, i) => {
+                const numbers = pred.numbers || [];
+                const src = pred.source || '';
+                const balls = numbers.map(n => ballHtml(n, {
+                    hit: win && win.numbers && win.numbers.includes(n), bonus: win && n === win.bonus
+                })).join('');
+                let head;
+                if (win) {
+                    const m = pred.matches || 0;
+                    head = '<span class="match-badge ' + (m >= 3 ? 'hi' : '') + '">' + m + '개 일치</span>' +
+                        (pred.rank ? '<span class="rank-badge rk-' + pred.rank + '">' + pred.rank + '등</span>' : '');
+                } else {
+                    head = '<span class="pc-set">' + (i + 1) + '</span>' +
+                        '<span class="pc-meta">' + escapeHtml(String(pred.datetime || '').slice(5, 16).replace('-', '/')) + '</span>';
+                }
+                // 늘 같은 방식과 '통과' 표시는 모든 카드에 반복돼 뺐다. 다른 방식이거나 문제가 있을 때만 붙인다.
+                if (!src.startsWith('ExtremePool')) {
+                    const kind = src.startsWith('ML') ? 's-ml' : /monte/i.test(src) ? 's-monte' : '';
+                    const label = src.startsWith('HistoricalFilter') ? '역사 패턴 필터' : src.startsWith('ML') ? 'ML 예측' :
+                        /monte/i.test(src) ? '몬테카를로' : src.split('/')[0] || 'AI';
+                    head += '<span class="pc-src ' + kind + '" title="' + escapeHtml(src) + '">' + escapeHtml(label) + '</span>';
+                }
+                const chip = filterChip(numbers, src);
+                if (!chip.includes('chip-ok')) head += chip;
+                return '<div class="pred-card"><div class="pc-top">' + head +
+                    '<span class="pc-meta" title="역대 당첨번호 분포에 가까운 정도이며 당첨 확률이 아닙니다.">전형성 ' + typicality(pred.confidence) + '</span></div>' +
+                    '<div class="pc-balls">' + balls + '<button class="btn pc-copy" data-numbers="' + escapeHtml(numbers.join(', ')) + '" onclick="copyNumbers(this)" aria-label="' +
+                    escapeHtml(numbers.join(', ')) + ' 복사">복사</button></div></div>';
+            }).join('');
+        }
+        function moreHtml(total) {
+            const left = total - cardView.shown;
+            return left > 0 ? '<button class="btn" onclick="showMoreCards()">더 보기 (남은 ' + left.toLocaleString() + '장)</button>' : '';
+        }
+        function renderCards() {
+            const picked = [...cardView.picked];
+            const found = cardView.order.filter(p => picked.every(n => (p.numbers || []).includes(n)));
+            document.getElementById('cardGrid').innerHTML = found.length
+                ? cardsHtml(found.slice(0, cardView.shown))
+                : '<div class="state">고른 번호가 모두 든 조합이 없습니다. 번호를 하나 빼 보세요.</div>';
+            document.getElementById('cardMore').innerHTML = moreHtml(found.length);
+            document.getElementById('pickCount').textContent = picked.length
+                ? picked.sort((a, b) => a - b).join(', ') + ' 포함 ' + found.length.toLocaleString() + '장'
+                : cardView.order.length.toLocaleString() + '장';
+        }
+        function showMoreCards() { cardView.shown += CARD_PAGE; renderCards(); }
+        function togglePicker() {
+            const panel = document.getElementById('pickPanel');
+            panel.hidden = !panel.hidden;
+            document.getElementById('pickToggle').setAttribute('aria-expanded', String(!panel.hidden));
+        }
+        function toggleNumber(btn, n) {
+            const on = !cardView.picked.has(n);
+            if (on) cardView.picked.add(n); else cardView.picked.delete(n);
+            btn.setAttribute('aria-pressed', String(on));
+            cardView.shown = CARD_PAGE;
+            renderCards();
+        }
+        function shuffleCards() {
+            const a = cardView.order;
+            for (let i = a.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [a[i], a[j]] = [a[j], a[i]];
+            }
+            cardView.shown = CARD_PAGE;
+            document.getElementById('predictionsSummary').textContent = '섞은 순서';
+            renderCards();
+        }
+        async function copyNumbers(btn) {
+            const text = btn.dataset.numbers;
+            let done = false;
+            try { await navigator.clipboard.writeText(text); done = true; } catch (e) {
+                // 다른 사이트 안에 끼워진 화면에서는 위 방법이 막힌다.
+                const box = document.createElement('textarea');
+                box.value = text; document.body.appendChild(box); box.select();
+                done = document.execCommand('copy');
+                box.remove();
+            }
+            toast(done ? '번호를 복사했습니다' : '복사하지 못했습니다', text, done ? 'ok' : 'warn');
         }
 
         function renderLogTable(preds, win) {
@@ -2547,8 +2647,7 @@ HTML_TEMPLATE_V2 = """
                     const hit = win && win.numbers && win.numbers.includes(n);
                     balls += ballHtml(n, { sm: true, hit: hit });
                 });
-                const conf = typeof p.confidence === 'number' && Number.isFinite(p.confidence)
-                    ? (p.confidence * 100).toFixed(1) + '%' : '미제공';
+                const conf = typicality(p.confidence);
                 // data-label: 모바일에서 표가 카드로 바뀔 때 각 줄 앞에 붙는 이름표.
                 // 추첨 전 회차는 '일치/등수'가 전부 '-'라 줄만 차지하므로 아예 그리지 않는다.
                 const cMatch = win
@@ -2650,10 +2749,13 @@ HTML_TEMPLATE_V2 = """
             if (__historicalRequest) return __historicalRequest;
             __historicalRequest = (async () => {
                 const response = await fetchJson('/api/historical-filter-policy');
-                const data = response.ok && response.data ? response.data : {available: false};
+                // 다시 물었을 때 실패하면 보여주던 내용을 그대로 둔다.
+                const data = response.ok && response.data ? response.data : __historicalStatus || {available: false};
+                // 내용이 같으면 다시 그리지 않는다. 1분마다 그리면 펼쳐 둔 표가 접힌다.
+                const changed = JSON.stringify(data) !== JSON.stringify(__historicalStatus);
                 __historicalStatus = data;
                 __historicalStatusAt = Date.now();
-                renderHistoricalFilterStatus(data);
+                if (changed) renderHistoricalFilterStatus(data);
                 return data;
             })();
             try { return await __historicalRequest; }
@@ -2670,9 +2772,9 @@ HTML_TEMPLATE_V2 = """
                 joint_occurrence: '공동 임계값 검증', screened_rarity: '손실 한도 검증'})[name] || name || '확인 대기';
             const historical = data.mode === 'historical_filters';
             const empirical = data.policy_strategy === 'occurrence_exclusion';
-            subtitle.textContent = historical ? '역사 패턴별 필터' : data.mode === 'score' ? '점수순 후보 선택' : '';
+            subtitle.textContent = historical ? '역사 패턴별 필터' : '';
             if (!historical && data.mode === 'score') {
-                body.innerHTML = '<p class="policy-note">현재 점수순 후보 선택 모드입니다. 역사 패턴별 필터 정책은 적용하지 않습니다.</p>';
+                renderRemovedPatterns(data.removed, body, subtitle);
                 return;
             }
             if (!data.available) {
@@ -2748,6 +2850,30 @@ HTML_TEMPLATE_V2 = """
         }
 
         // 파일 기반 지표도 새로운 회차와 풀 생성 결과를 반영한다.
+        // 값마다 역대 1등 횟수와 전체 조합 수, 후보에 남긴 수를 나란히 보여준다.
+        function renderRemovedPatterns(pool, body, subtitle) {
+            if (!pool) {
+                body.innerHTML = '<p class="policy-note">이번 회차 후보를 준비하는 중입니다. 끝나면 걸러낸 내역이 표시됩니다.</p>';
+                return;
+            }
+            const count = n => Number(n).toLocaleString();
+            const removed = pool.total - pool.kept;
+            const wide = !window.matchMedia('(max-width: 720px)').matches;
+            subtitle.textContent = count(pool.round) + '회까지의 1등 기록 기준';
+            body.innerHTML = '<p class="policy-note">전체 ' + count(pool.total) + '개 조합에서 <b>' + count(removed) + '개(' +
+                (100 * removed / pool.total).toFixed(1) + '%)를 빼고</b> ' + count(pool.kept) + '개를 후보로 남겼습니다. ' +
+                '여러 특징을 합친 점수로 고른 뒤, 1등에서 한 번도 안 나온 모습과 이미 1등이었던 조합 ' +
+                count(pool.never_seen_removed) + '개를 더 뺐습니다. 붉은 줄은 1등에서 한 번도 안 나온 모습입니다.</p>' +
+                '<div class="pat-grid">' + pool.patterns.map((p, i) =>
+                    '<details class="disc"' + (wide || i === 0 ? ' open' : '') + '><summary>' + escapeHtml(p.label) + '</summary>' +
+                    '<div class="disc-body"><table class="data-table compact"><thead><tr><th>값</th><th>역대 1등</th><th>전체 조합</th>' +
+                    '<th>남긴 조합</th><th>뺀 비율</th></tr></thead><tbody>' + p.rows.map(r =>
+                        '<tr' + (r.wins ? '' : ' class="never"') + '><td>' + escapeHtml(r.value) + '</td><td>' + count(r.wins) + '회</td><td>' +
+                        count(r.total) + '</td><td>' + count(r.kept) + '</td><td>' +
+                        (r.kept ? Math.min(99.9, 100 * (1 - r.kept / r.total)).toFixed(1) + '%' : '전부') + '</td></tr>').join('') +
+                    '</tbody></table></div></details>').join('') + '</div>';
+        }
+
         let __sysMetrics = null;
         let __sysMetricsAt = 0;
         async function loadSystemMetrics() {
@@ -2789,7 +2915,7 @@ HTML_TEMPLATE_V2 = """
             const c1 = '<div class="kpi"><div class="v">' + (inclPct != null ? inclPct + '<small>%</small>' : '—') + '</div>' +
                 '<div class="l">옛 필터 보존율 <span style="color:var(--muted);font-weight:600;">(참고)</span></div>' +
                 '<div class="trk"><i style="width:' + (inclPct || 0) + '%"></i></div>' +
-                '<div style="font-size:10px;color:var(--muted);margin-top:6px;">' + inclSub + '</div></div>';
+                '<div style="font-size:12px;color:var(--muted);margin-top:6px;">' + inclSub + '</div></div>';
 
             // 2) 극단성 풀 크기: 815만 중 극단패턴 제거 후 실제 예측에 쓰는 풀
             const pool = m.pool;
@@ -2800,7 +2926,7 @@ HTML_TEMPLATE_V2 = """
             const c2 = '<div class="kpi accent"><div class="v">' + (Kman != null ? Kman + '<small>만</small>' : '—') + '</div>' +
                 '<div class="l">추천 후보 조합</div>' +
                 '<div class="trk"><i style="width:' + (ratio || 0) + '%"></i></div>' +
-                '<div style="font-size:10px;color:var(--muted);margin-top:6px;">전체 815만 중 ' +
+                '<div style="font-size:12px;color:var(--muted);margin-top:6px;">전체 815만 중 ' +
                 (ratio != null ? ratio + '%만 남김' : '—') + '</div></div>';
 
             // 3) 무작위 대비 적합도(lift): 이 풀이 무작위보다 당첨번호를 얼마나 더 담는가
@@ -2818,7 +2944,7 @@ HTML_TEMPLATE_V2 = """
             const c3 = '<div class="kpi"><div class="v" style="color:' + (liftSolid ? 'var(--good)' : 'var(--text)') + ';">' +
                 (cov != null ? cov + '<small>%</small>' : '—') + '</div>' +
                 '<div class="l">역대 당첨번호가 후보에 들어있던 비율</div>' +
-                '<div style="font-size:10px;color:var(--muted);margin-top:9px;line-height:1.5;">' +
+                '<div style="font-size:12px;color:var(--muted);margin-top:9px;line-height:1.5;">' +
                 (lift != null
                     ? '같은 크기를 무작위로 뽑을 때보다 ' + lift + '배' +
                       (liftSolid ? '' : ' · <b>아직 무작위와 구분 안 됨</b>')
@@ -2833,10 +2959,10 @@ HTML_TEMPLATE_V2 = """
                 const avg = (tm / preds.length).toFixed(2);
                 c4 = '<div class="kpi"><div class="v">' + avg + '</div><div class="l">이번 회차 평균 일치</div>' +
                     '<div class="trk"><i style="width:' + Math.min(100, avg / 2 * 100) + '%"></i></div>' +
-                    '<div style="font-size:10px;color:var(--muted);margin-top:6px;">' + preds.length + '세트 기준</div></div>';
+                    '<div style="font-size:12px;color:var(--muted);margin-top:6px;">' + preds.length + '세트 기준</div></div>';
             } else {
                 c4 = '<div class="kpi"><div class="v">' + (data.total_predictions || preds.length) + '</div><div class="l">이번 회차 예측 세트</div>' +
-                    '<div style="font-size:10px;color:var(--muted);margin-top:9px;">추첨 대기</div></div>';
+                    '<div style="font-size:12px;color:var(--muted);margin-top:9px;">추첨 대기</div></div>';
             }
             // [HF 배포 2026-07-04] 데이터 없는 KPI 칸(무작위 대비 적합도/필터 통과율)은 숨긴다.
             // HF Space엔 백테/inclusion DB가 없어 lift/inclPct가 null -> 빈 '—' 칸 대신 제외.
@@ -2852,7 +2978,6 @@ HTML_TEMPLATE_V2 = """
         async function showStatistics() {
             document.getElementById('statsSection').style.display = 'grid';
             loadOptimizerStatus();
-            setState('backtestGrid', 'loading', '백테스트 로딩 중...');
 
             const [s, b, w, t, vr, inc] = await Promise.all([
                 fetchJson('/api/stats'),
@@ -2882,11 +3007,11 @@ HTML_TEMPLATE_V2 = """
             const poolText = latest.pool_size ? (Math.round(latest.pool_size / 10000) + '만 개') : '';
             const expected = (sm.expected_if_random || 0).toFixed(1);
             return '' +
-            '<div style="border:1px solid var(--border); border-radius:12px; padding:14px 16px; margin-bottom:12px;">' +
+            '<div style="border:1px solid var(--border); border-radius:12px; padding:14px 16px;">' +
               '<div style="font-size:12px; color:var(--muted); margin-bottom:10px;">1등 조합이 우리 추천 풀에 들었나 ' +
                 '<span style="opacity:.8;">이 시스템이 노리는 목표</span></div>' +
               '<div style="display:flex; align-items:baseline; justify-content:space-between; margin-bottom:6px;">' +
-                '<span style="font-size:13.5px;">이번 회차 (' + latest.round + '회)</span>' +
+                '<span style="font-size:13.5px;">최근 추첨 (' + latest.round + '회)</span>' +
                 '<b style="font-size:15px; color:' + (latest.in_pool ? 'var(--good)' : 'var(--text)') + ';">' +
                   (latest.in_pool ? '들어 있었음' : '없었음') + '</b>' +
               '</div>' +
@@ -2941,7 +3066,7 @@ HTML_TEMPLATE_V2 = """
                     verdictLine = '우리가 더 적게 맞았습니다 (' + ratio + '배)';
                 }
                 return '' +
-                '<div style="border:1px solid var(--border); border-radius:12px; padding:14px 16px; margin-bottom:12px;">' +
+                '<div style="border:1px solid var(--border); border-radius:12px; padding:14px 16px;">' +
                   '<div style="font-size:12px; color:var(--muted); margin-bottom:10px;">' + title +
                     (note ? ' <span style="opacity:.8;">' + note + '</span>' : '') + '</div>' +
                   '<div style="display:flex; align-items:baseline; justify-content:space-between; margin-bottom:6px;">' +
@@ -2966,8 +3091,8 @@ HTML_TEMPLATE_V2 = """
             // 그 회차를 숨기면 성적표가 지난 회차에 멈춘 것처럼 보이므로, 비교 없이 우리 성적만 먼저 띄운다.
             function pendingBlock(r) {
                 return '' +
-                '<div style="border:1px dashed var(--border); border-radius:12px; padding:14px 16px; margin-bottom:12px;">' +
-                  '<div style="font-size:12px; color:var(--muted); margin-bottom:10px;">이번 회차 (' + r.round + '회) ' +
+                '<div style="border:1px dashed var(--border); border-radius:12px; padding:14px 16px;">' +
+                  '<div style="font-size:12px; color:var(--muted); margin-bottom:10px;">최근 추첨 (' + r.round + '회) ' +
                     '<span style="opacity:.8;">우리 ' + r.our_tickets.toLocaleString() + '장</span></div>' +
                   '<div style="display:flex; align-items:baseline; justify-content:space-between; margin-bottom:6px;">' +
                     '<span style="font-size:13.5px;">우리 예측</span>' +
@@ -2980,15 +3105,15 @@ HTML_TEMPLATE_V2 = """
                 '</div>';
             }
 
-            let html = inclusionBlock(inc);
+            let html = '<div class="score-grid">' + inclusionBlock(inc);
             if (last.pending) {
                 html += pendingBlock(last);
             } else {
-                html += block('이번 회차 (' + last.round + '회)', '우리 ' + last.our_tickets.toLocaleString() + '장',
+                html += block('최근 추첨 (' + last.round + '회)', '우리 ' + last.our_tickets.toLocaleString() + '장',
                               last.real_per100, last.our_per100, last.ratio);
             }
             html += block('전체 합계', (s.rounds || 0) + '개 회차 · 우리 ' + (s.our_tickets || 0).toLocaleString() + '장',
-                          s.real_per100, s.our_per100, s.ratio);
+                          s.real_per100, s.our_per100, s.ratio) + '</div>';
 
             const verdictHtml = '<b>실제 구매자와 비교한 과거 기록입니다.</b> ' +
                 '구매자가 고른 번호의 분포는 균등 무작위와 다를 수 있습니다. ' +
@@ -3009,14 +3134,14 @@ HTML_TEMPLATE_V2 = """
                     '<td style="text-align:right; font-family:var(--font-mono); white-space:nowrap; color:var(--muted);">' +
                       r.our_tickets.toLocaleString() + '</td></tr>';
             });
-            html += '<div class="table-scroll" style="max-height:none;">' +
+            html += '<details class="disc"><summary>회차별 기록 ' + vr.rounds.length + '개 보기</summary>' +
                 '<table class="data-table compact"><thead><tr>' +
                 '<th style="white-space:nowrap;">회차</th>' +
                 '<th style="text-align:right; white-space:nowrap;">산 사람들</th>' +
                 '<th style="text-align:right; white-space:nowrap;">우리</th>' +
                 '<th style="text-align:right; white-space:nowrap;">우리 장수</th>' +
-                '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
-                '<div style="margin-top:6px; font-size:11.5px; color:var(--muted);">' +
+                '</tr></thead><tbody>' + rows + '</tbody></table></details>' +
+                '<div style="margin-top:10px; font-size:12px; color:var(--muted); line-height:1.6;">' +
                 '숫자는 모두 "100장 샀을 때 3개 이상 맞은 개수"입니다. ' +
                 '이 숫자는 어떤 번호를 사도 평균 2.38개라 회차마다 운에 따라 크게 출렁입니다. ' +
                 '이 시스템의 목표는 위의 "1등 조합이 우리 추천 풀에 들었나"입니다.</div>';
@@ -3058,14 +3183,16 @@ HTML_TEMPLATE_V2 = """
                 return;
             }
             document.getElementById('trendSub').textContent =
-                '최근 ' + tr.rounds_checked + '회 실측 (막대=최고 일치 개수, *=등수 당첨)';
+                '최근 ' + tr.rounds_checked + '회 실측 · 막대는 최고 일치 개수, 초록은 5등 이상';
             let bars = '';
-            rows.forEach(r => {
+            // 회차 글자가 겹치지 않게 최신 회차부터 몇 칸씩 건너 적는다.
+            const step = Math.ceil(rows.length * 38 / (wrap.clientWidth || 320));
+            rows.forEach((r, i) => {
                 const h = Math.max((r.best_match / 6) * 100, 4);
                 const hit = r.best_rank >= 1 && r.best_rank <= 5;
                 bars += '<div class="bar-col"><div class="bar ' + (hit ? 'hi' : '') + '" style="height:' + h + '%">' +
-                    '<span class="bar-v">' + r.best_match + (hit ? '*' : '') + '</span></div>' +
-                    '<span class="bar-l">' + r.round + '</span></div>';
+                    '<span class="bar-v">' + r.best_match + '</span></div>' +
+                    '<span class="bar-l">' + ((rows.length - 1 - i) % step ? '' : r.round) + '</span></div>';
             });
             // [2026-08-06] 기존에는 우리 값만 초록 굵게 칠했는데, 바로 옆 '무작위 기대'도 같은
             // 100.0%인 경우가 있어(회차당 400장 이상 내면 5등 1건은 거의 확실) 우위가 0인데도
@@ -3079,7 +3206,7 @@ HTML_TEMPLATE_V2 = """
                 '<span>무작위 기대 <b style="font-family:var(--font-mono);color:var(--text);">' + _rand.toFixed(1) + '%</b></span>' +
                 '<span>회차별 최고 일치 평균 <b style="font-family:var(--font-mono);color:var(--text);">' + tr.avg_best_match.toFixed(2) + '개</b></span>' +
                 '</div>' +
-                '<div style="margin-top:8px; font-size:11.5px; color:var(--muted); line-height:1.6;">' +
+                '<div style="margin-top:8px; font-size:12px; color:var(--muted); line-height:1.6;">' +
                 '한 회차에 400장 이상 내면 5등 1건 정도는 거의 확실히 나옵니다. ' +
                 '위 비율은 성과 지표가 아니라 실측 기록이며, 옆의 무작위 기대와 비교해서 보셔야 합니다.</div>';
         }
@@ -3218,7 +3345,7 @@ HTML_TEMPLATE_V2 = """
         function kpiMini(v, l) {
             return '<div style="background:var(--elev-2);border:1px solid var(--border);border-radius:var(--r-sm);padding:11px;text-align:center;">' +
                 '<div style="font:700 18px/1 var(--font-mono);color:var(--text);">' + v + '</div>' +
-                '<div style="font-size:10px;color:var(--muted);margin-top:5px;">' + l + '</div></div>';
+                '<div style="font-size:12px;color:var(--muted);margin-top:5px;">' + l + '</div></div>';
         }
 
         function displayOptimizerHistory(history) {
@@ -3325,7 +3452,7 @@ HTML_TEMPLATE_V2 = """
         }
 
         function highlightNewPredictions() {
-            document.querySelectorAll('.pred-card').forEach((card, idx) => {
+            [...document.querySelectorAll('.pred-card')].slice(0, 5).forEach((card, idx) => {
                 setTimeout(() => {
                     card.style.transition = 'all .5s';
                     card.style.boxShadow = '0 0 0 2px var(--good), var(--shadow-2)';
@@ -3546,6 +3673,29 @@ def _historical_rule_description(rule, strategy=None):
     return f"{names.get(rule.get('feature'), '패턴값')} {rule.get('threshold', '—')} {relation}"
 
 
+_pool_summary = (None, None)  # (풀 캐시 파일과 수정 시각, 집계)
+
+
+def _read_pool_summary(root):
+    """가장 최근 후보 풀이 무엇을 걸러냈는지. 풀을 만들 때 캐시에 적어 둔 집계만 읽는다(풀 재계산 없음)."""
+    global _pool_summary
+    import zipfile
+    import numpy as np
+    try:
+        path = max((root / 'cache').glob('extremeness_pool_*.npz'), key=lambda p: p.stat().st_mtime)
+        key = (str(path), path.stat().st_mtime_ns)
+        if _pool_summary[0] != key:
+            with np.load(path) as data:
+                found = json.loads(str(data['diagnostics']))
+            _pool_summary = (key, {
+                'round': found['train_until'], 'total': found['total'], 'kept': found['keep'],
+                'never_seen_removed': found['never_seen_removed'], 'patterns': found['patterns'],
+            })
+        return _pool_summary[1]
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return None  # 풀이 아직 없거나 집계를 적기 전의 캐시다.
+
+
 def _read_historical_filter_status():
     """Read published policy/counts and the local latest round; never learn or write."""
     from collections import Counter
@@ -3554,6 +3704,8 @@ def _read_historical_filter_status():
 
     root = Path(app.config.get('HISTORICAL_STATUS_ROOT', Path(__file__).resolve().parents[2]))
     status = {'available': False, 'mode': get_pool_mode(), 'latest_round': None, 'stale': None}
+    if status['mode'] == 'score':
+        status['removed'] = _read_pool_summary(root)
     configured = None
     try:
         configured = HistoricalFilterPolicy(

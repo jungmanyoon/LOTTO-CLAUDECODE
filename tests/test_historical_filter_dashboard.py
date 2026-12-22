@@ -480,7 +480,7 @@ def test_cards_and_log_table_display_missing_confidence_without_zero_percent():
     start = HTML_TEMPLATE_V2.index("function displayWeekPredictions(data)")
     end = HTML_TEMPLATE_V2.index("// 성과/공식통계 비교", start)
     script = """
-const elements = {predictionsContent: {}, predictionsSummary: {}, predictionsTitle: {}, logBody: {}};
+const elements = {predictionsContent: {}, predictionsSummary: {}, predictionsTitle: {}, logBody: {}, logDetails: {open: true}};
 const document = {getElementById: id => elements[id]};
 const escapeHtml = value => String(value);
 const ballHtml = value => String(value);

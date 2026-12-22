@@ -362,7 +362,9 @@ class ExtremenessPoolPredictor:
         shown = (('odd_count', '홀수 개수', '개'), ('max_consecutive', '이어진 번호 길이', '개'),
                  ('max_same_last_digit', '끝자리가 같은 번호', '개'), ('max_section_occupancy', '같은 색 공', '개'))
         past = static_values(win_train, [name for name, _, _ in shown])
-        measured = [(name, label, np.asarray(features[name]), past[name], [f'{v}{unit}' for v in range(7)])
+        # 길이 1은 이어지거나 겹친 번호가 없다는 뜻이다.
+        measured = [(name, label, np.asarray(features[name]), past[name],
+                     ['없음' if v == 1 and name != 'odd_count' else f'{v}{unit}' for v in range(7)])
                     for name, label, unit in shown]
         # 합계는 값이 많아 여섯 구간으로 묶는다.
         edges = np.array([81, 111, 141, 171, 201])
