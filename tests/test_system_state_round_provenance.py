@@ -127,7 +127,7 @@ def test_scheduler_policy_success_does_not_claim_ml_retraining(state_manager, mo
 
 
 def test_scheduler_failed_state_save_keeps_policy_retry_pending(state_manager, monkeypatch):
-    monkeypatch.delenv("LOTTO_POOL_MODE", raising=False)
+    monkeypatch.setenv("LOTTO_POOL_MODE", "historical_filters")
     monkeypatch.setattr("src.core.system_state_manager.SystemStateManager", lambda: state_manager)
     monkeypatch.setattr(state_manager, "_save_state", lambda state: False)
     scheduler = bare_scheduler()
@@ -180,7 +180,7 @@ def test_legacy_filter_failure_propagates(monkeypatch, result):
 
 
 def test_historical_update_never_rebuilds_legacy_snapshots(monkeypatch):
-    monkeypatch.delenv("LOTTO_POOL_MODE", raising=False)
+    monkeypatch.setenv("LOTTO_POOL_MODE", "historical_filters")
     scheduler = bare_scheduler()
     scheduler._trigger_pattern_reanalysis = Mock(side_effect=AssertionError("legacy analysis invoked"))
     scheduler._trigger_filter_update = Mock(side_effect=AssertionError("legacy snapshots rebuilt"))

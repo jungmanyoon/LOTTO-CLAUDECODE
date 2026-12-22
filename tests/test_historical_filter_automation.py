@@ -21,8 +21,8 @@ def install_module(monkeypatch, name, **attributes):
     return module
 
 
-def test_factory_defaults_to_historical_filters_and_preserves_kwargs(monkeypatch):
-    monkeypatch.delenv("LOTTO_POOL_MODE", raising=False)
+def test_factory_requires_explicit_historical_mode_and_preserves_kwargs(monkeypatch):
+    monkeypatch.setenv("LOTTO_POOL_MODE", "historical_filters")
     constructor = Mock(return_value=object())
     install_module(monkeypatch, "src.core.historical_pool_predictor", HistoricalPoolPredictor=constructor)
     db = object()
@@ -31,8 +31,12 @@ def test_factory_defaults_to_historical_filters_and_preserves_kwargs(monkeypatch
     constructor.assert_called_once_with(db, cache_dir="temporary-cache", spread=0.25)
 
 
-def test_factory_requires_explicit_score_mode_for_legacy_predictor(monkeypatch):
-    monkeypatch.setenv("LOTTO_POOL_MODE", "score")
+@pytest.mark.parametrize("explicit", [False, True])
+def test_factory_defaults_to_the_extreme_removal_pool(monkeypatch, explicit):
+    if explicit:
+        monkeypatch.setenv("LOTTO_POOL_MODE", "score")
+    else:
+        monkeypatch.delenv("LOTTO_POOL_MODE", raising=False)
     constructor = Mock(return_value=object())
     install_module(monkeypatch, "src.core.extremeness_pool_predictor", ExtremenessPoolPredictor=constructor)
     db = object()
@@ -62,7 +66,7 @@ def bare_scheduler():
 
 
 def test_scheduler_refreshes_newest_fingerprint_without_forcing(monkeypatch):
-    monkeypatch.delenv("LOTTO_POOL_MODE", raising=False)
+    monkeypatch.setenv("LOTTO_POOL_MODE", "historical_filters")
     policy = {"train_until": 1001, "fingerprint": "new-history", "rules": []}
     ensure = Mock(return_value=policy)
     constructor = Mock(return_value=SimpleNamespace(ensure=ensure))
@@ -90,7 +94,7 @@ def test_scheduler_keeps_legacy_k_refresh_only_for_score_mode(monkeypatch):
 
 
 def test_update_chain_records_completion_only_after_policy_success(monkeypatch):
-    monkeypatch.delenv("LOTTO_POOL_MODE", raising=False)
+    monkeypatch.setenv("LOTTO_POOL_MODE", "historical_filters")
     scheduler = bare_scheduler()
     events = []
     scheduler._trigger_pattern_reanalysis = lambda rnd: events.append("patterns")
@@ -103,7 +107,7 @@ def test_update_chain_records_completion_only_after_policy_success(monkeypatch):
 
 
 def test_policy_failure_does_not_mark_chain_complete(monkeypatch, caplog):
-    monkeypatch.delenv("LOTTO_POOL_MODE", raising=False)
+    monkeypatch.setenv("LOTTO_POOL_MODE", "historical_filters")
     ensure = Mock(side_effect=ValueError("invalid draw history"))
     install_module(
         monkeypatch,

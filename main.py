@@ -4078,9 +4078,9 @@ def main():
         }
 
         # ============================================================
-        # 최신 당첨 이력으로 개별 필터 기준 갱신 -> 생존 풀 -> 5장 선택.
-        # 기본 historical_filters는 목표 K로 자르지 않고 모든 필터 통과 조합을 유지한다.
-        # LOTTO_POOL_MODE=score일 때만 기존 단일 점수/K 방식을 사용한다.
+        # 최신 당첨 이력으로 풀을 만들고 그 안에서 5장을 고른다.
+        # 기본 score: 극단성 점수로 815만 중 K개(150만)만 남긴다(극단 조합 약 81.6% 제거).
+        # LOTTO_POOL_MODE=historical_filters 를 명시하면 개별 이력 필터 통과 조합을 모두 유지한다.
         # 비활성화: 환경변수 LOTTO_USE_EXTREMENESS_POOL=0 -> 구 ML-우선 경로로 폴백.
         # ============================================================
         final_predictions = None
@@ -4101,7 +4101,7 @@ def main():
                         f"[최종 예측] 개별 이력 필터 정책 확인: 학습 {_pol.get('train_until')}회, "
                         f"입력 {_pol.get('fingerprint')}")
                 elif os.environ.get('LOTTO_REFRESH_K_ON_PREDICT', '1') != '0':
-                    # 기존 점수 모드를 명시 선택한 경우에만 운영 K를 갱신한다.
+                    # 점수 방식(기본): 새 회차가 들어왔을 때만 운영 K를 다시 고른다.
                     try:
                         from src.core import extremeness_threshold_selector as _sel
                         _pol = _sel.load_policy()

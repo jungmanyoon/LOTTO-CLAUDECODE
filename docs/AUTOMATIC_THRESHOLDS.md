@@ -1,5 +1,7 @@
 # 자동 출현 임계값과 인과적 번호 점수
 
+> **2026-12-22부터 이 경로는 `LOTTO_POOL_MODE=historical_filters`를 지정할 때만 쓴다.**
+
 `configs/historical_filter_policy.yaml`의 기본 경로는 `occurrence_exclusion` +
 `automatic-thresholds: true` + `candidate-selection: calibrated`입니다.
 필터를 사용하지 않는 OFF 후보는 자동 탐색에 없습니다. 0% 후보도 기존 미출현 조건을 실제로 제외합니다.

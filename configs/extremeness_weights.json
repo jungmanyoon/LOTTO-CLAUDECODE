@@ -33,6 +33,8 @@
     "pw_max_same_last_digit": 1.7690365627729339,
     "pw_max_section_occupancy": 1.7581534399393501
   },
+  "train_until": 1230,
+  "train_until_basis": "last draw in data/lotto_numbers.db at commit 48a9be93 (2026-07-04 20:07 KST); best_params unchanged since",
   "metrics": {
     "auc_separation": 0.5100937361111111,
     "lift_mean": 1.5204101863932094,
