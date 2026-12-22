@@ -293,10 +293,25 @@ class TestFlaskApp:
         except json.JSONDecodeError:
             pass  # 에러 시 JSON이 아닐 수 있음
 
-    def test_api_quick_prediction_status_route(self, client):
-        """빠른 예측 상태 API 테스트"""
-        response = client.get('/api/quick-prediction-status')
-        assert response.status_code == 200
+    @pytest.mark.parametrize('public', [False, True])
+    def test_visitors_cannot_write_files_on_the_server(self, client, monkeypatch, public):
+        """화면 저장은 방문자 컴퓨터로 내려받는다. 서버에 파일을 올리는 주소는 없다."""
+        if public:
+            monkeypatch.setenv('LOTTO_DASHBOARD_PUBLIC', '1')
+        from io import BytesIO
+        response = client.post('/api/save-screenshot', data={'screenshot': (BytesIO(b'x'), 'a.png')})
+        assert response.status_code == 404
+        page = client.get('/').get_data(as_text=True)
+        assert 'save-screenshot' not in page and "link.download = 'lotto_dashboard.png'" in page
+
+    def test_every_timer_and_button_calls_a_function_that_exists(self, client):
+        """지운 함수를 예약이나 단추가 계속 부르면 화면 스크립트가 거기서 멈춘다."""
+        import re
+        page = client.get('/').get_data(as_text=True)
+        defined = set(re.findall(r'(?:function|const|let|var)\s+(\w+)\s*[(=]', page))
+        used = set(re.findall(r'(?:setInterval|setTimeout)\(\s*(\w+)\s*,', page))
+        used |= set(re.findall(r'\bon(?:click|change|input|keydown)="(\w+)\(', page))
+        assert len(used) > 3 and used <= defined
 
 
 class TestErrorHandlers:

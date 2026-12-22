@@ -976,41 +976,23 @@ class AutoRepairSystem:
                 self.logger.error(f"자동 복구 오류 {issue}: {e}")
                 
     def _repair_database_connection(self) -> bool:
-        """데이터베이스 연결 문제 복구 (싱글톤 제자리 재초기화)
+        """일시적인 DB 읽기 실패가 풀렸는지 다시 읽어 확인한다.
 
-        주의: DatabaseManager는 싱글톤이라 DatabaseManager()는 '새 인스턴스'가 아니라
-        기존과 동일한 인스턴스를 반환한다. 따라서 단순 재할당만으로는 재연결 효과가 없다.
-        실제 재연결은 다음 순서로 이루어진다.
-          1) close_all_connections()가 lotto_db/combinations_db 등 속성을 삭제
-          2) DatabaseManager() 호출 시 __init__이 hasattr(self,'lotto_db')==False를 보고
-             '제자리에서' 연결을 다시 만든다 (동일 객체이므로 다른 참조에도 그대로 반영)
-        반환값은 재초기화로 핵심 연결이 실제 복구됐는지 실측해 판정한다(거짓 성공 금지).
+        SQLite 연결은 조회할 때마다 새로 연다. 끊긴 연결을 붙잡고 있지 않으므로 객체를 다시 만들 일이 없다.
+        이 함수는 감시 스레드에서 돈다. 여기서 공유 DB 객체를 지우면 진행 중인 예측이 함께 멈춘다.
         """
-        try:
-            if not self.db_manager:
-                self.logger.warning("DB 매니저 참조가 없어 연결 복구를 건너뜁니다.")
-                return False
-
-            # 1) 기존 연결 종료(속성 삭제) -> 2) 동일 싱글톤 제자리 재초기화
-            self.db_manager.close_all_connections()
-            time.sleep(2)
-            from src.core.db_manager import DatabaseManager
-            # 동일 싱글톤 객체를 재초기화한다(다른 참조도 같은 객체이므로 자동 반영)
-            self.db_manager = DatabaseManager()
-
-            # 재연결 실측: 핵심 DB 속성이 복구되고 간단한 조회가 동작하는지 확인
-            if not hasattr(self.db_manager, 'lotto_db'):
-                self.logger.error("DB 재초기화 후에도 핵심 연결(lotto_db)이 복구되지 않았습니다.")
-                return False
-            # 가벼운 조회로 실제 동작 확인
-            self.db_manager.get_last_round()
-            self.logger.info("[OK] 데이터베이스 연결 복구 완료(싱글톤 제자리 재초기화)")
-            return True
-
-        except Exception as e:
-            self.logger.error(f"데이터베이스 연결 복구 실패: {e}")
+        if not self.db_manager:
+            self.logger.warning("DB 매니저 참조가 없어 연결 확인을 건너뜁니다.")
             return False
-            
+        for _ in range(3):
+            time.sleep(2)
+            try:
+                self.db_manager.get_last_round()
+                return True
+            except Exception as e:
+                self.logger.warning(f"당첨번호 DB를 아직 읽지 못합니다: {e}")
+        return False
+
     def _repair_high_memory_usage(self) -> bool:
         """높은 메모리 사용량 복구 (복구 후 실측으로 성공 판정 - 거짓 성공 보고 금지)"""
         try:

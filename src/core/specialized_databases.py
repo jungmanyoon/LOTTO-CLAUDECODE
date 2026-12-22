@@ -87,10 +87,13 @@ class LottoNumbersDB(BaseDatabase):
         try:
             with self._create_connection() as conn:
                 cursor = conn.cursor()
-                # INSERT OR REPLACE는 행을 새로 써서 이미 저장된 보너스 번호를 지운다.
+                # INSERT OR REPLACE는 행을 새로 써서 이미 저장된 보너스 번호를 지운다. 번호가 그대로면 보너스도
+                # 그대로 두고, 번호가 정정됐으면 옛 보너스를 믿을 수 없으므로 비워서 다시 수집하게 한다.
                 cursor.execute('''
                     INSERT INTO lotto_numbers (round, numbers, draw_date) VALUES (?, ?, ?)
-                    ON CONFLICT(round) DO UPDATE SET numbers = excluded.numbers, draw_date = excluded.draw_date
+                    ON CONFLICT(round) DO UPDATE SET
+                        bonus_number = CASE WHEN numbers = excluded.numbers THEN bonus_number END,
+                        numbers = excluded.numbers, draw_date = excluded.draw_date
                 ''', (round_num, ','.join(map(str, numbers)), draw_date))
                 conn.commit()
                 LottoNumbersDB.invalidate_cache()

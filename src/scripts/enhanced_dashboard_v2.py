@@ -2283,7 +2283,6 @@ HTML_TEMPLATE_V2 = """
             applyThemeIcon();
             loadHistoricalFilterStatus();
             setStatus('load', '데이터 로딩 중');
-            await loadQuickPredictionStatus();
             await loadRounds();
             await loadLatestRound();
 
@@ -2291,7 +2290,6 @@ HTML_TEMPLATE_V2 = """
                 const s = document.getElementById('statsSection');
                 if (s && s.style.display !== 'none') loadOptimizerStatus();
             }, 30000);
-            setInterval(loadQuickPredictionStatus, 60000);
             setInterval(loadHistoricalFilterStatus, 60000);
             refreshWatch();
             setInterval(() => { if (document.visibilityState === 'visible') refreshWatch(); }, 60000);
@@ -2331,17 +2329,6 @@ HTML_TEMPLATE_V2 = """
                 await loadLatestRound();
             }
             if (s.last_round) watchLastRound = s.last_round;
-        }
-
-        // 빠른 예측 상태 -> 상태 pill 보강
-        async function loadQuickPredictionStatus() {
-            const r = await fetchJson('/api/quick-prediction-status');
-            if (!r.ok || !r.data) return;
-            const d = r.data;
-            if (d.quick_prediction_available) {
-                const ready = d.cache_valid;
-                window.__quickInfo = d;
-            }
         }
 
         // 회차 목록
@@ -3272,16 +3259,17 @@ HTML_TEMPLATE_V2 = """
                 const bg = getComputedStyle(document.body).backgroundColor;
                 const canvas = await html2canvas(el, { scale: 2, logging: false, useCORS: true, backgroundColor: bg,
                     windowWidth: el.scrollWidth, windowHeight: el.scrollHeight });
-                canvas.toBlob(async (blob) => {
-                    const fd = new FormData();
-                    fd.append('screenshot', blob, 'dashboard_screenshot.png');
-                    const res = await fetch('/api/save-screenshot', { method: 'POST', body: fd });
-                    if (res.ok) { const r = await res.json(); toast('화면을 저장했습니다', r.path || '', 'ok'); }
-                    else { toast('저장 실패', '서버 오류가 발생했습니다.', 'err'); }
-                    overlay.classList.remove('active');
-                }, 'image/png');
+                const blob = await new Promise(done => canvas.toBlob(done, 'image/png'));
+                if (!blob) throw new Error('이미지 변환 실패');
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(blob);
+                link.download = 'lotto_dashboard.png';
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+                toast('화면을 저장했습니다', '내려받기 폴더의 ' + link.download, 'ok');
             } catch (e) {
                 toast('저장 실패', '화면 캡처 중 오류가 발생했습니다.', 'err');
+            } finally {
                 overlay.classList.remove('active');
             }
         }
@@ -4085,61 +4073,6 @@ def generate_new_predictions():
             'error': str(e)
         }), 500
 
-@app.route('/api/quick-prediction-status')
-@limiter.limit("300 per hour")  # [2026-06-01] read-only 상태 폴링: 기본 limit(20/h) 초과 방지(로컬 전용)
-def get_quick_prediction_status():
-    """빠른 예측 시스템 상태 API"""
-    try:
-        project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-        # 시스템 상태 파일 확인
-        state_file = os.path.join(project_root, "data/system_state.json")
-        quick_cache_dir = os.path.join(project_root, "cache")
-
-        status = {
-            'quick_prediction_available': True,
-            'last_quick_prediction': None,
-            'cache_valid': False,
-            'ml_cache_valid': False,
-            'filter_cache_valid': False,
-            'db_round': 0,
-            'recommended_action': 'quick_prediction'
-        }
-
-        # 시스템 상태 로드
-        if os.path.exists(state_file):
-            with open(state_file, 'r', encoding='utf-8') as f:
-                state = json.load(f)
-                status['db_round'] = state.get('last_round', 0)
-                status['filter_cache_valid'] = state.get('filter_update_round', 0) >= status['db_round'] - 1
-
-        # ML 캐시 상태 확인
-        models_dir = os.path.join(quick_cache_dir, "models")
-        if os.path.exists(models_dir):
-            pkl_files = [f for f in os.listdir(models_dir) if f.endswith('.pkl')]
-            h5_files = [f for f in os.listdir(models_dir) if f.endswith('.h5')]
-            status['ml_cache_valid'] = bool(pkl_files or h5_files)
-
-        # 빠른 예측 캐시 확인
-        quick_predictions = [f for f in os.listdir(quick_cache_dir) if f.startswith('quick_predictions_')] if os.path.exists(quick_cache_dir) else []
-        if quick_predictions:
-            latest_cache = max(quick_predictions)
-            cache_path = os.path.join(quick_cache_dir, latest_cache)
-            with open(cache_path, 'r', encoding='utf-8') as f:
-                cache_data = json.load(f)
-                status['last_quick_prediction'] = cache_data.get('timestamp')
-                status['cache_valid'] = True
-
-        status['cache_valid'] = status['ml_cache_valid'] or status['filter_cache_valid']
-
-        return jsonify(status)
-    except Exception as e:
-        logging.error(f"빠른 예측 상태 조회 실패: {e}")
-        return jsonify({
-            'quick_prediction_available': False,
-            'error': str(e)
-        }), 500
-
 def _latest_pool_study(cursor):
     """Pick the pool study with the newest trial, including older v6 databases."""
     return cursor.execute("""
@@ -4273,72 +4206,6 @@ def get_optimizer_history():
         logging.error(f"최적화 히스토리 조회 실패: {e}")
         return jsonify({'error': str(e)}), 500
 
-@app.route('/api/save-screenshot', methods=['POST'])
-@csrf.exempt  # API 엔드포인트는 CSRF 검증 제외 (Rate Limiting으로 보호)
-@require_auth  # SEC-002: 외부 접근 시 토큰 인증 필요
-def save_screenshot():
-    """스크린샷 저장 API
-
-    SEC-004: 파일 업로드 검증
-    - 허용 확장자: png, jpg, jpeg
-    - 최대 파일 크기: 5MB
-    - secure_filename 적용
-    """
-    try:
-        if 'screenshot' not in request.files:
-            return jsonify({'error': 'No file uploaded'}), 400
-
-        file = request.files['screenshot']
-
-        # SEC-004: 파일명 검증
-        if not file.filename:
-            return jsonify({'error': 'Invalid filename'}), 400
-
-        # SEC-004: 확장자 검증 (이미지 파일만 허용)
-        ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg'}
-        file_ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else ''
-        if file_ext not in ALLOWED_EXTENSIONS:
-            return jsonify({
-                'error': f'Invalid file type. Allowed: {", ".join(ALLOWED_EXTENSIONS)}',
-                'error_code': 'INVALID_FILE_TYPE'
-            }), 400
-
-        # SEC-004: 파일 크기 검증 (5MB 제한)
-        MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB
-        file.seek(0, 2)  # 파일 끝으로 이동
-        file_size = file.tell()
-        file.seek(0)  # 파일 시작으로 복귀
-
-        if file_size > MAX_FILE_SIZE:
-            return jsonify({
-                'error': f'File too large. Maximum size: {MAX_FILE_SIZE // (1024 * 1024)}MB',
-                'error_code': 'FILE_TOO_LARGE'
-            }), 400
-
-        # SEC-004: 안전한 파일명 사용
-        from werkzeug.utils import secure_filename
-        safe_filename = secure_filename(file.filename) or 'dashboard_screenshot.png'
-
-        # 고정 파일명으로 저장 (덮어쓰기)
-        save_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            'dashboard_screenshot.png'
-        )
-        file.save(save_path)
-
-        logging.info(f"[API] 스크린샷 저장됨: {save_path} ({file_size // 1024}KB)")
-
-        return jsonify({
-            'success': True,
-            'path': save_path,
-            'size': file_size,
-            'message': '화면이 성공적으로 저장되었습니다.'
-        })
-
-    except Exception as e:
-        logging.error(f"[API] 스크린샷 저장 실패: {e}")
-        return jsonify({'error': str(e)}), 500
-
 def run_enhanced_dashboard_v2(host='127.0.0.1', port=5001):
     """향상된 대시보드 v2 실행
 
@@ -4358,7 +4225,6 @@ def run_enhanced_dashboard_v2(host='127.0.0.1', port=5001):
     print(f"[INFO] Press Ctrl+C to stop.\n")
     print("\nNew Features:")
     print("  - [NEW] Prediction generation button (5 sets)")
-    print("  - Screenshot save button")
     print("  - Winning numbers at top")
     print("  - Compact table layout")
     print("  - Enhanced UI/UX")

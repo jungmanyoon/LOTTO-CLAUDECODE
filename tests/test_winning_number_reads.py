@@ -3,6 +3,7 @@
 
 import sqlite3
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -35,10 +36,26 @@ def test_a_failed_read_is_never_reported_as_an_empty_history(database, name, arg
         getattr(database, name)(*args)
 
 
-def test_rewriting_numbers_keeps_the_bonus(database):
-    assert database.insert_numbers_with_bonus(1, [1, 2, 3, 4, 5, 6], 7, "2026-01-03")
-    assert database.insert_numbers(1, [1, 2, 3, 4, 5, 8], "2026-01-03")
-    assert database.get_numbers_with_bonus() == [(1, (1, 2, 3, 4, 5, 8, 7))]
+def test_rewriting_the_same_numbers_keeps_the_bonus_and_a_correction_clears_it(database):
+    assert database.insert_numbers_with_bonus(1, [1, 2, 3, 4, 5, 6], 7, "2026-01-02")
+    assert database.insert_numbers(1, [1, 2, 3, 4, 5, 6], "2026-01-03")
+    assert database.get_numbers_with_bonus() == [(1, (1, 2, 3, 4, 5, 6, 7))]
+    assert database.insert_numbers(1, [1, 2, 3, 4, 5, 7], "2026-01-03")
+    assert database.get_all_numbers() == [(1, "1,2,3,4,5,7", "2026-01-03")]
+    assert database.get_missing_bonus_rounds() == [1]
+
+
+def test_a_transient_read_failure_never_tears_down_the_shared_database(monkeypatch):
+    import main
+
+    monkeypatch.setattr(main.time, "sleep", lambda _: None)
+    reads = Mock(side_effect=[sqlite3.OperationalError("database is locked")] * 2 + [1255])
+    shared = SimpleNamespace(get_last_round=reads, get_latest_round=reads, lotto_db=object(),
+                             close_all_connections=Mock())
+    repair = main.AutoRepairSystem(shared)
+    assert repair._check_database_health() is False
+    assert repair._repair_database_connection() is True
+    assert repair.db_manager is shared and shared.close_all_connections.call_count == 0
 
 
 def test_official_prizes_replace_estimates_and_unpublished_ranks_stay_unknown(database):
