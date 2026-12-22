@@ -58,8 +58,12 @@ def report(rounds, crowd, games, expected, generator):
     for part in np.array_split(np.argsort(crowd, kind="stable"), 5):
         picks = part[generator.integers(0, len(part), (4000, len(part)))]
         low, high = np.quantile(total[picks].sum(axis=1) / expected[picks].sum(axis=1), [0.025, 0.975])
-        share = [games_of[part].sum() / expected[part].sum() / (games_of.sum() / expected.sum())
-                 for games_of in (manual, auto)]
+        share = []
+        for games_of in (manual, auto):
+            known = np.isfinite(games_of)  # 자동 여부를 모르는 회차는 뺀다.
+            rate = [games_of[at].sum() / expected[at].sum() if len(at) else np.nan
+                    for at in (part[known[part]], np.flatnonzero(known))]
+            share.append(rate[0] / rate[1])
         print(f"             {len(part):5d}  {crowd[part].mean():.2f}   {total[part].sum() / expected[part].sum():.2f} "
               f"[{low:.2f}, {high:.2f}]             {share[0]:.2f}   {share[1]:.2f}")
 
@@ -74,7 +78,7 @@ def main():
     games = first_prize_games(path, rows["round"])
     expected = rows["games"] / comb(45, 6)
     generator = np.random.default_rng(0)
-    for first in sorted({args.start, rows["round"][-1] - 499}):
+    for first in sorted({args.start, max(args.start, rows["round"][-1] - 499)}):
         use = rows["round"] >= first
         report(rows["round"][use], crowd[use], games[:, use], expected[use], generator)
 

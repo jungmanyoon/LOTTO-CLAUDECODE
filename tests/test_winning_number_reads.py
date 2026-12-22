@@ -111,7 +111,11 @@ def test_first_prize_types_are_saved_and_filled_in_for_older_rounds(database, mo
     unknown = {"first_auto": None, "first_manual": None, "first_semi": None}
     assert first_prize_types({"rnk1WnNope": 3, "winType1": 0, "winType2": 0, "winType3": 0}) == unknown
     assert first_prize_types({"rnk1WnNope": 14}) == unknown
-    assert DataCollector()._parse_statistics_from_api(item)["first_manual"] == 4
+    parsed = DataCollector()._parse_statistics_from_api(item)
+    assert database.insert_statistics(300, parsed)
+    with sqlite3.connect(database.db_path) as conn:
+        assert conn.execute("SELECT first_auto, first_manual, first_semi FROM lotto_statistics").fetchall() == [(10, 4, 0)]
+        conn.execute("DELETE FROM lotto_statistics")
 
     monkeypatch.setattr(backfill, "DB", database.db_path)
     for number in (261, 262, 263):
@@ -134,3 +138,23 @@ def test_opening_the_database_does_not_change_its_tables(database):
     type(database)(database.db_path).get_statistics(1)
     with sqlite3.connect(database.db_path) as conn:
         assert conn.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall() == before
+
+
+def test_two_writers_can_add_the_first_prize_columns_at_the_same_time(database):
+    class Late:
+        """다른 작업이 칸을 만든 직후, 그 전에 읽은 칸 목록으로 이어서 만드는 쪽."""
+
+        def __init__(self, cursor):
+            self.cursor = cursor
+
+        def execute(self, sql):
+            if sql.startswith("PRAGMA"):
+                return SimpleNamespace(fetchall=lambda: [(0, "round")])
+            return self.cursor.execute(sql)
+
+    with sqlite3.connect(database.db_path) as conn:
+        database._add_type_columns(conn.cursor())
+        database._add_type_columns(Late(conn.cursor()))
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            conn.execute("ALTER TABLE lotto_statistics RENAME TO moved")
+            database._add_type_columns(Late(conn.cursor()))

@@ -2257,7 +2257,7 @@ def report_pool_backtest(db_manager):
             logging.warning("[풀 백테스트] 이력이 부족하거나 일부 구간이 실패해 성적을 내지 않습니다")
             return
         logging.info("\n" + "="*60)
-        logging.info("[풀 백테스트] 실제로 받는 5게임을 '과거 시점 기준'으로 공정 검증 (미래 안 봄)")
+        logging.info("[풀 백테스트] 후보에서 5게임을 고르는 방식을 '과거 시점 기준'으로 검증 (미래 안 봄, ML 가중과 몰림 단계 제외)")
         logging.info("="*60)
         logging.info(
             f"  - 5게임 중 하나라도 3개+ 맞은 비율(=등수 든 비율): {result['rank_hit_rate']*100:.1f}% "
@@ -4166,7 +4166,7 @@ def main():
             # 포함이므로 '방식'이 완전 동일하지 않음을 명시(계산은 옳고 라벨만 과대했던 갭 해소).
             logging.info(
                 f"[검증] 위 5세트의 기반 '극단풀+다양성 선택' 방식의 최근 {_pbt['n']}회 "
-                f"blind 백테스트 성적 (blind 특성상 ML 가중 제외 측정, 표시 5세트는 ML 가중 포함):")
+                f"blind 백테스트 성적 (과거 시점에 쓸 수 없는 ML 가중과 몰림 단계는 뺀 측정이며, 표시 5세트에는 들어 있음):")
             logging.info(
                 f"   - 등수적중률 {_pbt['rank_hit_rate']*100:.1f}% vs 무작위 {_pbt['rand_all_hit']*100:.1f}% "
                 f"(무작위와 차이 {_pbt['lift_rounds_vs_all']:+d}회, 평균 best-match {_pbt['mean_bm']:.2f})")

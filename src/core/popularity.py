@@ -137,16 +137,17 @@ def crowding(combos, model):
     return np.maximum(out, AUTO_FLOOR)
 
 
-def training_rows(lotto_db_path, until=None):
+def training_rows(lotto_db_path):
     """배울 회차들: 회차, 번호, 보너스, 2~5등 당첨 게임 수, 판매 게임 수. 집계가 덜 된 회차는 뺀다."""
     with sqlite3.connect(lotto_db_path) as conn:
         found = conn.execute(
             """SELECT n.round, n.numbers, n.bonus_number, s.second_winners, s.third_winners, s.fourth_winners,
                       s.fifth_winners, s.total_sales
                FROM lotto_numbers n JOIN lotto_statistics s ON s.round = n.round
-               WHERE n.round >= ? AND n.round <= ? AND n.bonus_number BETWEEN 1 AND 45
-                 AND s.total_sales > 0 AND s.third_prize > 0 AND s.fifth_winners > 0
-               ORDER BY n.round""", (FIRST_ROUND, until if until is not None else 10 ** 9)).fetchall()
+               WHERE n.round >= ? AND n.bonus_number BETWEEN 1 AND 45
+                 AND s.total_sales > 0 AND s.third_prize > 0
+                 AND s.second_winners > 0 AND s.third_winners > 0 AND s.fourth_winners > 0 AND s.fifth_winners > 0
+               ORDER BY n.round""", (FIRST_ROUND,)).fetchall()
     if not found:
         raise ValueError("몰림을 배울 당첨 통계가 없습니다")
     numbers = np.array([[int(n) for n in row[1].split(",")] for row in found], dtype=np.int8)
@@ -155,13 +156,13 @@ def training_rows(lotto_db_path, until=None):
             "winners": table[:, 2:6], "games": table[:, 6] / 1000}
 
 
-def measure(rows, workers=None):
+def measure(rows):
     """회차 x 등수(2~5등) x 특징 평균과, 전체 조합의 특징 평균과 묶음별 크기. 학습에서 가장 오래 걸리는 부분이다."""
     from src.core.extremeness_scorer import ExtremenessScorer
 
     everything = ExtremenessScorer.all_combinations()
     blocks = [everything[at:at + CHUNK] for at in range(0, len(everything), CHUNK)]
-    with ThreadPoolExecutor(workers or min(4, os.cpu_count() or 1)) as pool:
+    with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
         tiers = np.array(list(pool.map(lambda draw: [_means(t) for t in tier_tickets(*draw)],
                                        zip(rows["numbers"], rows["bonus"]))))
         overall = np.average(list(pool.map(_means, blocks)), axis=0, weights=[len(block) for block in blocks])
@@ -197,7 +198,7 @@ def fit(means, overall, size, rows, use=slice(None)):
             half = np.linalg.solve(lower, prior * moment)
             return 0.5 * half @ half - np.log(np.diag(lower)).sum(), prior * np.linalg.solve(lower.T, half)
 
-        if step < 2:
+        if step < 2:  # 모양을 0.13보다 더 풀어 주면 드문 모양을 과하게 믿어, 고른 회차의 1등 1인 금액이 오히려 조금 줄었다.
             scales = max(((n, s) for n in (.02, .04, .06, .08, .11, .15) for s in (.01, .02, .04, .06, .09, .13)),
                          key=lambda pair: solve(pair)[0])
         beta = solve(scales)[1]
@@ -238,6 +239,8 @@ def update_model(lotto_db_path, path=None):
     saved = load_model(path=path) if os.path.exists(path) else None
     if saved and saved["trained_until"] >= rows["round"][-1]:
         return saved
+    if saved and saved["rounds"] > len(rows["round"]):
+        raise ValueError(f"통계가 있는 회차가 {saved['rounds']}개에서 {len(rows['round'])}개로 줄어 몰림을 다시 배우지 않습니다")
     model = fit(*measure(rows), rows)
     if not _valid(model):
         raise ValueError("몰림 모형 학습 결과가 유효하지 않습니다")

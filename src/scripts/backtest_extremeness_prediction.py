@@ -68,7 +68,8 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
     """1.5M 극단성 풀 -> 5세트 선택의 blind walk-forward 백테스트.
 
     production 클래스 ExtremenessPoolPredictor 를 그대로 호출(재구현 아님)하여,
-    '사용자가 실제 받는 예측'을 검증한다. fold 당 풀을 1회 형성(캐시 재사용)하고 window 회차로 평가.
+    후보에서 5장을 고르는 방식을 검증한다. fold 당 풀을 1회 형성(캐시 재사용)하고 window 회차로 평가.
+    ML 가중과 사람들이 덜 사는 쪽으로 좁히는 단계는 최신 회차까지 배운 값이라 과거 구간에서는 쓰지 않는다.
 
     반환 dict:
       {n, mean_bm, rank_hit_rate, p4, rand_pool_bm, rand_pool_hit, rand_all_bm, rand_all_hit,

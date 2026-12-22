@@ -328,7 +328,11 @@ class LottoNumbersDB(BaseDatabase):
         columns = {column[1] for column in cursor.execute('PRAGMA table_info(lotto_statistics)').fetchall()}
         for name in ('first_auto', 'first_manual', 'first_semi'):
             if name not in columns:
-                cursor.execute(f'ALTER TABLE lotto_statistics ADD COLUMN {name} INTEGER')
+                try:
+                    cursor.execute(f'ALTER TABLE lotto_statistics ADD COLUMN {name} INTEGER')
+                except sqlite3.OperationalError as exc:
+                    if 'duplicate column name' not in str(exc):  # 동시에 저장하던 쪽이 먼저 만들었다.
+                        raise
 
     def fill_first_types(self, statistics: Dict[int, Dict[str, Any]]) -> int:
         """이미 저장된 회차에 1등 자동, 수동, 반자동 수만 채운다. 채운 회차 수를 돌려준다."""
