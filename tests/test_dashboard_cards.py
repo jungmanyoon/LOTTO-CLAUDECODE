@@ -60,7 +60,7 @@ process.stdout.write(JSON.stringify(seen));
 
 
 LIST_PAGE = """
-const made = {}; const document = {getElementById: id => made[id] = made[id] || {focus: () => { made.focused = id; }}};
+const made = {}; const document = {getElementById: id => made[id] = made[id] || {isConnected: true, focus: () => { made.focused = id; }}};
 const escapeHtml = String, ballHtml = String, prettySource = String, setTimeout = run => run();
 const filterChip = () => 'chip-ok', renderInsights = () => {};
 const currentRound = '1256', asked = [], waiting = [];
@@ -95,6 +95,8 @@ def test_a_bundle_is_asked_from_the_server_and_explained():
   const good = pickBundle(5); waiting[6]({ok: true, data: {tickets}}); await good;
   const next = pickBundle(5); waiting[7]({ok: true, data: {tickets, round: 1257}}); await next;
   seen.next = [cardView.bundle, made.bundleNote.innerHTML, cards()];
+  const gone = pickBundle(5); made.bundleNote.isConnected = false; made.bundleNote.innerHTML = '사라진 칸';
+  waiting[8]({ok: true, data: {tickets}}); await gone; seen.gone = [cardView.bundle, made.bundleNote.innerHTML];
   displayWeekPredictions({all_predictions: issued, winning_numbers: {numbers: [1, 2, 3, 4, 5, 6], bonus: 7}});
   seen.drawn = made.predictionsContent.innerHTML.includes('>묶음 고르기<');
   process.stdout.write(JSON.stringify(seen));
@@ -110,6 +112,20 @@ def test_a_bundle_is_asked_from_the_server_and_explained():
     # 화면을 켜 둔 사이 서버가 다음 회차로 넘어가면 그 번호를 보이지 않고, 앞 묶음도 거둔다.
     assert out["next"][0] is None and "새 회차가 시작됐습니다" in out["next"][1] and out["next"][2] == 12
     assert out["failed"][0] is None and "번호를 하나 빼" in out["failed"][1] and out["moved"] is None
+    assert out["gone"] == [None, "사라진 칸"]  # 회차를 바꾸거나 새 예측을 만드느라 칸이 사라졌으면 아무것도 하지 않는다.
+
+
+@needs_node
+def test_an_unreadable_answer_is_a_failure_even_with_status_200():
+    out = run_page_script("async function fetchJson(url, opts)", "function setState(id, kind, msg)", "", """
+const reply = (status, body) => { globalThis.fetch = async () => ({ok: status < 400, status, json: async () => JSON.parse(body)}); return fetchJson('/x'); };
+(async () => {
+  process.stdout.write(JSON.stringify([await reply(200, '<html>'), await reply(200, 'null'), await reply(502, '<html>'),
+    await reply(409, '{"error": "마감"}'), await reply(200, '{"error": "없음"}'), await reply(200, '[]')]));
+})();""")
+    assert [r["ok"] for r in out] == [False, False, False, False, False, True]
+    assert all("서버가 준비 중" in r["error"] for r in out[:2])
+    assert [r["error"] for r in out[2:5]] == ["HTTP 502", "마감", "없음"] and out[5]["data"] == []
 
 
 @needs_node
@@ -312,11 +328,12 @@ def bundle_server(client, monkeypatch):
     """묶음 고르기 API 가 부르는 것들을 가짜로 바꾼다. 무엇을 몇 번 불렀는지 calls 에 남는다."""
     from types import SimpleNamespace
 
-    calls = {"latest": 1255, "built": 0, "asked": [], "tickets": [{"numbers": [1, 2, 3, 4, 5, 6]}], "closed": None}
+    calls = {"latest": 1255, "arrived": 0, "built": 0, "asked": [], "tickets": [{"numbers": [1, 2, 3, 4, 5, 6]}], "closed": None}
 
     class Predictor:
         def build_pool(self):
             calls["built"] += 1
+            calls["latest"] += calls["arrived"]
             self._train_until = calls["latest"]
 
         def bundle(self, count, include=()):
@@ -345,6 +362,14 @@ def test_bundle_api_reuses_one_pool_per_round(bundle_server):
     assert calls["asked"] == [(5, []), (5, [7, 17]), (20, [])] and calls["built"] == 1  # 처음 한 번은 준비용이다.
     calls["latest"] = 1256  # 새 회차가 들어오면 그 회차의 후보로 다시 만든다.
     assert client.get("/api/bundle?count=10").get_json()["round"] == 1257 and calls["built"] == 2
+
+
+def test_bundle_api_names_the_round_its_pool_was_built_for(bundle_server):
+    client, calls = bundle_server
+    calls["arrived"] = 1  # 1255회까지 읽은 뒤 후보를 만드는 사이 1256회가 들어왔다.
+    assert client.get("/api/bundle?count=5").get_json()["round"] == 1257
+    calls["arrived"] = 0
+    assert client.get("/api/bundle?count=5").get_json()["round"] == 1257 and calls["built"] == 1
 
 
 def test_bundle_api_explains_why_it_cannot_answer(bundle_server, monkeypatch):

@@ -2216,8 +2216,9 @@ HTML_TEMPLATE_V2 = """
                 const res = await fetch(url, Object.assign({ signal: ctrl.signal }, opts));
                 let data = null;
                 try { data = await res.json(); } catch (e) { data = null; }
-                if (!res.ok) {
-                    const msg = (data && (data.error || data.message)) || ('HTTP ' + res.status);
+                if (!res.ok || data === null) {  // 서버가 다시 켜지는 동안에는 200으로 안내 페이지가 오기도 한다.
+                    const msg = (data && (data.error || data.message)) ||
+                        (res.ok ? '서버가 준비 중입니다. 잠시 뒤 다시 눌러 주세요.' : 'HTTP ' + res.status);
                     return { ok: false, status: res.status, data: data, error: msg };
                 }
                 if (data && data.error) return { ok: false, status: res.status, data: data, error: (data.error_message || data.error) };
@@ -2558,7 +2559,7 @@ HTML_TEMPLATE_V2 = """
                 '<button class="btn" aria-expanded="false" aria-controls="pickPanel" onclick="togglePanel(this)">번호로 찾기</button>' +
                 '<button class="btn" onclick="shuffleCards()">섞어 보기</button>' +
                 '<span class="pick-count" id="pickCount" aria-live="polite">' + order.length.toLocaleString() + '장</span></div>' +
-                '<div class="pick-panel" id="bundlePanel" hidden><p>살 장수를 누르면 후보 전체에서 사람들이 덜 사는 조합을 서로 덜 겹치게 골라 줍니다. 누를 때마다 다른 묶음이 나오고, 번호로 찾기에서 누른 번호는 모두 넣습니다.</p>' +
+                '<div class="pick-panel" id="bundlePanel" hidden><p>살 장수를 누르면 후보 전체에서 사람들이 덜 사는 것으로 추정되는 조합을 서로 덜 겹치게 골라 줍니다. 누를 때마다 새로 고르고, 번호로 찾기에서 누른 번호는 모두 넣습니다.</p>' +
                 '<div class="pick-row">' + [5, 10, 20].map(n => '<button class="btn" onclick="pickBundle(' + n + ')">' + n + '장</button>').join('') + '</div>' +
                 '<div id="bundleNote" aria-live="polite"></div></div>' +
                 '<div class="pick-panel" id="pickPanel" hidden><p>번호를 누르면 그 번호가 모두 든 조합만 남습니다.</p>' +
@@ -2681,9 +2682,11 @@ HTML_TEMPLATE_V2 = """
         }
         async function pickBundle(n) {
             const asked = ++bundleAsked, note = document.getElementById('bundleNote');
+            // 그사이 다른 단추를 눌렀거나, 회차를 바꾸거나 새 예측을 만드느라 이 칸이 사라졌다.
+            const late = () => asked !== bundleAsked || !note.isConnected;
             note.innerHTML = '<p>고르는 중...</p>';
             const r = await fetchJson('/api/bundle?count=' + n + '&include=' + [...cardView.picked].join(','), { timeout: 90000 });
-            if (asked !== bundleAsked) return;  // 그사이 다른 단추를 눌렀거나 회차를 바꿨다.
+            if (late()) return;
             // 화면을 켜 둔 사이 서버가 다음 회차로 넘어갔으면 그 번호를 이 회차 것처럼 보이지 않는다.
             const moved = r.ok && r.data.round !== Number(currentRound);
             if (!r.ok || moved) {
@@ -2704,7 +2707,7 @@ HTML_TEMPLATE_V2 = """
                 '<button class="btn" onclick="closeBundle()">발행 목록 보기</button></div>';
             // 세는 데 잠깐 걸리므로 고른 번호를 먼저 그린다.
             setTimeout(() => {
-                if (asked !== bundleAsked) return;
+                if (late()) return;
                 const chance = chanceOfAny(bundle.map(p => p.numbers)), any = 1 - Math.pow(1 - ONE_TICKET, n);
                 document.getElementById('bundleChance').innerHTML = '<b>한 장이라도 5등 이상일 확률은 ' + (chance * 100).toFixed(1) + '%</b>입니다(아무렇게나 고른 ' + n + '장은 ' +
                     (any * 100).toFixed(1) + '%). ' + (chance > any
@@ -4119,7 +4122,7 @@ _bundle_lock = threading.Lock()
 
 
 @app.route('/api/bundle')
-@limiter.limit("300 per hour")
+@limiter.limit("60 per minute")  # 공개 서버에서는 방문자가 모두 같은 주소로 보여 한도를 함께 쓴다. 막혀도 1분이면 풀린다.
 def get_bundle():
     """묶음 고르기: 후보 150만 개에서 덜 몰리고 서로 덜 겹치는 조합을 부를 때마다 다르게 골라 준다. 저장하지 않는다."""
     global _bundle_predictor
@@ -4145,7 +4148,7 @@ def get_bundle():
         return jsonify({'error': '묶음을 준비하고 있습니다. 1~3분 뒤 다시 눌러 주세요.', 'preparing': True}), 409
     try:
         with _bundle_lock:  # 회차마다 한 번 준비할 때만 줄을 세우고, 고르는 일은 동시에 한다.
-            if _bundle_predictor is None or _bundle_predictor._train_until != latest:
+            if _bundle_predictor is None or _bundle_predictor._train_until < latest:
                 predictor = get_pool_predictor(db)
                 predictor.build_pool()
                 predictor.bundle(count)
@@ -4157,7 +4160,8 @@ def get_bundle():
         return jsonify({'error': f'묶음을 고르지 못했습니다: {exc}'}), 500
     if not tickets:
         return jsonify({'error': f'고른 번호가 모두 든 후보가 {count}장보다 적습니다. 번호를 하나 빼 보세요.'}), 404
-    return jsonify({'round': latest + 1, 'tickets': tickets})
+    # 준비하는 사이 새 회차가 들어올 수 있으므로, 후보를 만든 회차를 기준으로 알린다.
+    return jsonify({'round': predictor._train_until + 1, 'tickets': tickets})
 
 
 @app.route('/api/generate-predictions', methods=['POST'])
