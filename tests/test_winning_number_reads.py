@@ -47,3 +47,22 @@ def test_official_prizes_replace_estimates_and_unpublished_ranks_stay_unknown(da
     database.insert_statistics(1, {"first_prize": 0, "second_prize": 53295860, "third_prize": 1328049,
                                    "fourth_prize": 50000, "fifth_prize": 5000})
     assert checker.official_prizes(1) == {2: 53295860, 3: 1328049, 4: 50000, 5: 5000}
+
+
+def test_a_prize_published_after_the_check_is_filled_in_later(database, tmp_path):
+    path = tmp_path / "predictions.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE prediction_results (id INTEGER PRIMARY KEY, round, prediction_id, rank, prize_amount)")
+        conn.execute("CREATE TABLE weekly_performance (round, total_prize)")
+        conn.executemany("INSERT INTO prediction_results (round, prediction_id, rank, prize_amount) VALUES (?,?,?,?)",
+                         [(1, 10, 3, 0), (1, 11, 5, 5000), (1, 12, 0, 0), (2, 13, 3, 1500000)])
+        conn.executemany("INSERT INTO weekly_performance VALUES (?,?)", [(1, 5000), (2, 1500000)])
+    checker = ResultChecker(SimpleNamespace(lotto_db=database), SimpleNamespace(db_path=path))
+    assert checker.fill_missing_prizes() == 0  # 아직 게시 전
+    database.insert_statistics(1, {"third_prize": 1328049})
+    database.insert_statistics(2, {"third_prize": 1400000})
+    assert checker.fill_missing_prizes() == 1 and checker.fill_missing_prizes() == 0
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT prize_amount FROM prediction_results ORDER BY id").fetchall() == [
+            (1328049,), (5000,), (0,), (1500000,)]
+        assert conn.execute("SELECT * FROM weekly_performance ORDER BY round").fetchall() == [(1, 1333049), (2, 1500000)]

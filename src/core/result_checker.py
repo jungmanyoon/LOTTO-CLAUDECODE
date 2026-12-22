@@ -225,6 +225,10 @@ class ResultChecker:
             확인 결과
         """
         try:
+            self.fill_missing_prizes()
+        except Exception as e:  # 금액 채우기 실패가 새 회차 대조를 막지 않게 한다
+            self.logger.warning(f"비어 있는 당첨금 채우기 실패(다음 실행에서 다시 시도): {e}")
+        try:
             # 미확인 회차 전체 조회 (최신 1개만 보던 기존 방식은 최신 회차가
             # 미추첨이면 이전 회차 대조가 영구 스킵되는 결함이 있었음)
             unchecked_rounds = self.prediction_tracker.get_unchecked_rounds()
@@ -287,6 +291,33 @@ class ResultChecker:
                 if amount:
                     prizes[rank] = int(amount)
         return prizes
+
+    def fill_missing_prizes(self) -> int:
+        """대조할 때 공식 금액이 없어 0으로 남긴 1~3등 당첨금을, 게시된 뒤에 채운다. 고친 줄 수를 돌려준다."""
+        changed = 0
+        with sqlite3.connect(self.prediction_tracker.db_path) as conn:
+            pending = conn.execute(
+                "SELECT DISTINCT round, rank FROM prediction_results "
+                "WHERE rank BETWEEN 1 AND 3 AND COALESCE(prize_amount, 0) = 0"
+            ).fetchall()
+            for round_num, rank in pending:
+                amount = self.official_prizes(round_num).get(rank)
+                if not amount:
+                    continue
+                changed += conn.execute(
+                    "UPDATE prediction_results SET prize_amount=? "
+                    "WHERE round=? AND rank=? AND COALESCE(prize_amount, 0) = 0", (amount, round_num, rank),
+                ).rowcount
+                # 당첨번호가 정정된 회차는 예측마다 줄이 여러 개다. 마지막 줄만 더한다.
+                conn.execute(
+                    """UPDATE weekly_performance SET total_prize = (
+                           SELECT COALESCE(SUM(prize_amount), 0) FROM prediction_results WHERE id IN (
+                               SELECT MAX(id) FROM prediction_results WHERE round=? GROUP BY prediction_id))
+                       WHERE round=?""", (round_num, round_num),
+                )
+        if changed:
+            self.logger.info("[결과 확인] 공식 당첨금이 게시되어 비어 있던 %s장의 금액을 채웠습니다", changed)
+        return changed
 
     def _commit_results(self, round_num, numbers, bonus, results, expected_count,
                         best_rank, ranks, prize, average, best_match):
