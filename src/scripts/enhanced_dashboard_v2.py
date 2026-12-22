@@ -2439,6 +2439,14 @@ HTML_TEMPLATE_V2 = """
             window.scrollTo({ top: 0, behavior: 'smooth' });
         }
 
+        // 그 회차의 표를 비운다. 불러오지 못했거나 예측이 없을 때 앞 회차 표가 남으면 이 회차 것처럼 읽힌다.
+        function clearRoundTables() {
+            logPending = null;
+            document.getElementById('logBody').innerHTML = '';
+            document.getElementById('officialDetails').style.display = 'none';
+            document.getElementById('predictionsSummary').textContent = '';
+        }
+
         // 회차(주간) 데이터 로드
         async function loadWeekData() {
             const roundNum = document.getElementById('roundSelect').value;
@@ -2452,6 +2460,10 @@ HTML_TEMPLATE_V2 = """
             if (asked !== weekRequest) return;  // 그사이 다른 회차를 골랐으면 늦게 온 응답은 버린다.
             if (!r.ok) {
                 setStatus('error', '로드 실패');
+                clearRoundTables();
+                displayFilterWarning(null);
+                document.getElementById('kpiSub').textContent = '';
+                setState('kpiGrid', 'error', '지표를 불러올 수 없습니다.');
                 setState('winningSection', 'error', '당첨번호를 불러올 수 없습니다.');
                 setState('predictionsContent', 'error', r.error || '예측 데이터를 불러올 수 없습니다.');
                 toast('데이터 로드 실패', r.error || '서버 연결을 확인해주세요.', 'err');
@@ -2529,7 +2541,7 @@ HTML_TEMPLATE_V2 = """
             const preds = data.all_predictions || [];
 
             if (!preds.length) {
-                summary.textContent = '';
+                clearRoundTables();
                 setState('predictionsContent', 'empty', '이 회차의 예측 데이터가 없습니다. "새 예측 생성"을 눌러보세요.');
                 return;
             }

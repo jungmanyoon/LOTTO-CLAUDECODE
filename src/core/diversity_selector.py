@@ -194,6 +194,28 @@ def least_shared(pool, count: int, generator) -> List[int]:
     return chosen
 
 
+def fill_disjoint(tickets, count: int, pool, quality, cost, excluded=()) -> List[Tuple[int, ...]]:
+    """앞에서부터 서로 안 겹치는 장만 남기고, 모자란 장은 남은 번호로만 된 pool 의 조합으로 채운다.
+
+    이미 발행한 표와 덜 겹치는(cost 가 낮은) 100개를 추려 quality 가 가장 높은 것을 고른다. 없으면 모자란 채로 돌려준다.
+    """
+    kept, used = [], set()
+    for ticket in tickets:
+        if used.isdisjoint(ticket):
+            kept.append(ticket)
+            used.update(ticket)
+    while len(kept) < count:
+        free = np.flatnonzero(~np.isin(pool, sorted(used)).any(axis=1))
+        near = free[np.argsort(cost[free], kind='stable')[:100]]
+        ranked = near[np.argsort(-quality[near], kind='stable')]
+        ticket = next((t for t in map(DiversitySelector._canonical_ticket, pool[ranked]) if t not in excluded), None)
+        if ticket is None:
+            break
+        kept.append(ticket)
+        used.update(ticket)
+    return kept
+
+
 class DiversitySelector:
     """필터링된 풀에서 티켓을 번호 커버리지 극대화로 선택.
 
@@ -521,13 +543,14 @@ class DiversitySelector:
 
         return [tuple(sorted(combos[i])) for i in selected_idx]
 
-    def select_prize_portfolio(self, pool, num_tickets: int = 5, **kwargs):
+    def select_prize_portfolio(self, pool, num_tickets: int = 5, reserve=None, **kwargs):
         """Select a fixed-budget batch, accepting a disjoint alternative only if its exact prize chance improves.
 
         The existing weighted selection remains the initial candidate. For up to
         seven requested tickets, a second candidate may enforce no shared numbers.
         Compare actual uniform 6/45 winning-draw counts, not number/triple coverage.
         This bounded comparison does not search every possible portfolio in the pool.
+        When pool cannot supply enough disjoint tickets, reserve (tickets, quality, cost) fills the gap.
         Metadata describes this batch only; previously issued tickets are exclusions.
         """
         from src.core.prize_probability import portfolio_probability
@@ -557,6 +580,9 @@ class DiversitySelector:
                 lambda_novel=self.lambda_novel,
             )
             alternative = strict.select(pool, num_tickets=num_tickets, **kwargs)
+            if reserve is not None and not disjoint(alternative):
+                alternative = fill_disjoint(alternative, num_tickets, *reserve,
+                                            excluded=set(kwargs.get('excluded_tickets') or ()))
             # The base selector may relax constraints when the pool cannot supply
             # enough tickets. Never trade fewer tickets for an apparent improvement.
             if len(alternative) == num_tickets and disjoint(alternative):

@@ -920,7 +920,7 @@ class ExtremenessPoolPredictor:
             self.logger.warning(f"[극단풀] 손상된 기발행 조합 {invalid_prior}건 제외")
 
         # 전역 커버(이미 발행한 조합이 덮은 트리플을 피하기). 킬 스위치: LOTTO_GLOBAL_COVER=0
-        prior_triples = None
+        prior_triples = reserve = None
         pool, quality = self._quiet_pool()
         if issued and os.environ.get('LOTTO_GLOBAL_COVER', '1') != '0':
             prior_triples = set()
@@ -935,11 +935,14 @@ class ExtremenessPoolPredictor:
             if len(pool) > size:
                 cost = shared_win_cost(pool, sorted(issued)) + np.random.default_rng(seed).random(len(pool))
                 nearest = np.sort(np.argpartition(cost, size - 1)[:size])
+                # 덜 겹치는 후보는 적게 나간 번호 몇 개에 쏠려(실제 455장 뒤 93%) 서로 안 겹치는 5장이 그 안에 없을 수 있다.
+                # 그때 모자란 장을 채울 수 있게 전체 후보도 넘긴다.
+                reserve = pool, quality, cost
                 pool, quality = pool[nearest], quality[nearest]
 
         selector = DiversitySelector(number_weights=weights)
         tickets, portfolio_summary = selector.select_prize_portfolio(
-            pool, num_tickets=num_sets, quality=quality,
+            pool, num_tickets=num_sets, reserve=reserve, quality=quality,
             candidate_sample=self.SPREAD_CANDIDATES, seed=seed, prior_triples=prior_triples, excluded_tickets=issued,
         )
         rep = DiversitySelector.coverage_report(tickets)

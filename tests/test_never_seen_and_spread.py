@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from src.core.diversity_selector import DiversitySelector, shared_win_cost
+from src.core.diversity_selector import DiversitySelector, fill_disjoint, shared_win_cost
 from src.core.extremeness_pool_predictor import ExtremenessPoolPredictor
 from src.core.extremeness_scorer import ExtremenessScorer
 from src.core.occurrence_patterns import never_seen
@@ -90,6 +90,28 @@ def test_only_issued_tickets_narrow_the_candidates(predictor, monkeypatch, issue
     monkeypatch.setattr(DiversitySelector, "select_prize_portfolio", spy)
     assert len(predictor.predict(prior_tickets=issued)) == 5
     assert seen == [expected or len(predictor._pool_combos)]
+
+
+def test_batch_stays_disjoint_when_the_nearest_candidates_share_a_number(predictor, monkeypatch):
+    """덜 겹치는 후보가 적게 나간 번호 하나에 쏠려도, 모자란 장을 후보 전체에서 채워 5장이 서로 안 겹친다."""
+    monkeypatch.setattr(ExtremenessPoolPredictor, "SPREAD_CANDIDATES", 60)
+    issued = [t for t in random_tickets(4000, 5).tolist() if 45 not in t]
+    nearest = np.argsort(shared_win_cost(predictor._pool_combos, issued), kind="stable")[:60]
+    assert (predictor._pool_combos[nearest] == 45).any(axis=1).all()
+    batch = predictor.predict(prior_tickets=issued, seed=1)
+    chosen = np.array([p["numbers"] for p in batch])
+    assert chosen.shape == (5, 6) and len(np.unique(chosen)) == 30
+    assert not {tuple(t) for t in chosen} & {tuple(t) for t in issued}
+    assert batch[0]["portfolio_probability"]["improvement_vs_previous"] > 0
+
+
+def test_filling_takes_the_best_free_ticket_that_is_not_issued():
+    pool = np.array([[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12], [13, 14, 15, 16, 17, 18], [1, 19, 20, 21, 22, 23]])
+    first, best, other = tuple(range(1, 7)), tuple(range(7, 13)), tuple(range(13, 19))
+    quality, cost = np.array([0, 5, 1, 9]), np.zeros(4)
+    assert fill_disjoint([first, (6, 7, 8, 9, 10, 11)], 2, pool, quality, cost) == [first, best]
+    assert fill_disjoint([first], 2, pool, quality, cost, excluded={best}) == [first, other]
+    assert fill_disjoint([first], 5, pool, quality, cost) == [first, best, other]  # 더 없으면 모자란 채로 둔다.
 
 
 def curve_hits(monkeypatch, winners, combos, score, size):

@@ -236,7 +236,7 @@ let currentRound = null, weekRequest = 0;
 const select = {}, document = {getElementById: () => select}, waiting = {}, shown = [], states = [];
 const setStatus = (kind, text) => states.push(text), setState = () => {}, toast = () => states.push('실패');
 const displayWinningNumbers = (_, round) => shown.push(round), displayFilterWarning = () => {}, displayKpis = () => {};
-const displayWeekPredictions = data => shown.push(data.id);
+const displayWeekPredictions = data => shown.push(data.id), clearRoundTables = () => shown.push('비움');
 const fetchJson = url => new Promise(done => waiting[url.split('/').pop()] = done);
 """, """
 (async () => {
@@ -247,6 +247,27 @@ const fetchJson = url => new Promise(done => waiting[url.split('/').pop()] = don
   process.stdout.write(JSON.stringify({shown, last: states.at(-1)}));
 })();""")
     assert out == {"shown": ["1256", "new"], "last": "1256회차 · 정상"}
+
+
+@needs_node
+def test_nothing_of_the_previous_round_stays_when_the_next_one_cannot_be_shown():
+    out = run_page_script("// 그 회차의 표를 비운다", "// 필터 경고", """
+let currentRound = null, weekRequest = 0, logPending = null, reply = null; const made = {}, toast = () => {}, setStatus = () => {};
+const document = {getElementById: id => made[id] = made[id] || {style: {}, value: '1256'}};
+const setState = (id, kind) => { document.getElementById(id).innerHTML = kind; }, fetchJson = async () => reply;
+const displayFilterWarning = check => { document.getElementById('filterWarningWrap').style.display = check ? '' : 'none'; };
+const displayWinningNumbers = () => {}, displayKpis = () => {}, displayWeekPredictions = () => {};
+""", """
+(async () => {
+  const old = () => { logPending = [[], null]; for (const id of ['logBody', 'kpiGrid', 'winningSection', 'predictionsContent']) document.getElementById(id).innerHTML = '앞 회차';
+    for (const id of ['predictionsSummary', 'kpiSub']) document.getElementById(id).textContent = '앞 회차';
+    for (const id of ['officialDetails', 'filterWarningWrap']) document.getElementById(id).style.display = ''; };
+  old(); reply = {ok: false, error: '서버가 준비 중입니다.'}; await loadWeekData();
+  const failed = JSON.stringify([made, logPending]); old(); clearRoundTables();
+  process.stdout.write(JSON.stringify({failed, tables: [made.logBody.innerHTML, made.officialDetails.style.display, made.predictionsSummary.textContent, logPending]}));
+})();""")
+    assert "앞 회차" not in out["failed"] and out["failed"].count('"display":"none"') == 2 and out["failed"].endswith("null]")
+    assert out["tables"] == ["", "none", "", None]
 
 
 @needs_node
