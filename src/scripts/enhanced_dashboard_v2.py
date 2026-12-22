@@ -2341,8 +2341,8 @@ HTML_TEMPLATE_V2 = """
             loadHistoricalFilterStatus();
             showStatistics();  // 회차와 무관한 기록이라 회차 자료를 기다리지 않는다.
             setStatus('load', '데이터 로딩 중');
-            await loadRounds();
-            await loadLatestRound();
+            if (await loadRounds()) await loadLatestRound();
+            else showLoadFailure('데이터를 불러오지 못했습니다. 잠시 후 새로고침해 주세요.');
 
             setInterval(() => {
                 const s = document.getElementById('statsSection');
@@ -2382,9 +2382,9 @@ HTML_TEMPLATE_V2 = """
             const note = document.getElementById('watchNote');
             if (note) note.textContent = watchText(s);
             if (watchLastRound !== null && s.last_round && s.last_round > watchLastRound) {
+                if (!await loadRounds()) return;  // 보던 화면은 그대로 두고 1분 뒤 다시 시도한다.
                 toast(s.last_round + '회 당첨번호가 반영됐습니다', '이번 주 결과를 불러옵니다.', 'ok');
                 showStatistics();
-                await loadRounds();
                 await loadLatestRound();
             }
             if (s.last_round) watchLastRound = s.last_round;
@@ -2407,14 +2407,18 @@ HTML_TEMPLATE_V2 = """
 
         async function loadRounds() {
             const r = await fetchJson('/api/rounds');
-            const select = document.getElementById('roundSelect');
             if (!r.ok || !Array.isArray(r.data)) {
                 setStatus('error', '서버 연결 실패');
                 toast('회차 목록 로드 실패', r.error || '서버 연결을 확인해주세요.', 'err');
-                showLoadFailure('데이터를 불러오지 못했습니다. 잠시 후 새로고침해 주세요.');
-                return;
+                return false;
             }
-            allRounds = r.data;
+            setRounds(r.data);
+            return true;
+        }
+
+        function setRounds(rounds) {
+            const select = document.getElementById('roundSelect');
+            allRounds = rounds;
             select.innerHTML = '<option value="">회차 선택...</option>';
             allRounds.forEach(round => {
                 const o = document.createElement('option');
@@ -2475,6 +2479,7 @@ HTML_TEMPLATE_V2 = """
             displayFilterWarning(data.filter_validation);
             displayWeekPredictions(data);
             displayKpis(data);
+            return true;
         }
 
         // 필터 경고
@@ -3545,6 +3550,14 @@ HTML_TEMPLATE_V2 = """
             btn.disabled = true; btn.textContent = '생성 중...';
             setStatus('load', '새 예측 생성 중');
             startGenSkeleton();
+            const asked = weekRequest;
+            const fail = (title, msg) => {
+                stopGenSkeleton();
+                toast(title, msg, 'err');
+                if (asked !== weekRequest) return;  // 만드는 사이 다른 회차를 열었으면 그 화면은 두고 알리기만 한다.
+                setStatus('error', '생성 실패');
+                setState('predictionsContent', 'error', msg);
+            };
             try {
                 const res = await fetch('/api/generate-predictions', {
                     method: 'POST', headers: { 'Content-Type': 'application/json' }
@@ -3563,31 +3576,20 @@ HTML_TEMPLATE_V2 = """
                     if (result && result.error) msg = result.error;
                     else if (res.status === 429) msg = '요청 한도 초과. 잠시 후 다시 시도해주세요.';
                     else if (res.status === 500) msg = '서버 내부 오류가 발생했습니다.';
-                    stopGenSkeleton();
-                    setStatus('error', '생성 실패');
-                    setState('predictionsContent', 'error', msg);
-                    toast('예측 생성 실패', msg, 'err');
+                    fail('예측 생성 실패', msg);
                     return;
                 }
                 if (result && result.success) {
                     stopGenSkeleton();
                     toast(result.round + '회차 예측 생성 완료', '5세트가 새로 생성되었습니다.', 'ok');
-                    await loadRounds();
+                    if (!allRounds.includes(result.round)) setRounds([result.round, ...allRounds]);  // 그 회차의 첫 예측
                     document.getElementById('roundSelect').value = result.round;
-                    await loadWeekData();
-                    highlightNewPredictions();
+                    if (await loadWeekData()) highlightNewPredictions();
                 } else {
-                    stopGenSkeleton();
-                    setStatus('error', '생성 실패');
-                    const msg = (result && result.error) || '알 수 없는 오류가 발생했습니다.';
-                    setState('predictionsContent', 'error', msg);
-                    toast('예측 생성 실패', msg, 'err');
+                    fail('예측 생성 실패', (result && result.error) || '알 수 없는 오류가 발생했습니다.');
                 }
             } catch (e) {
-                stopGenSkeleton();
-                setStatus('error', '생성 실패');
-                setState('predictionsContent', 'error', e.message || '오류가 발생했습니다.');
-                toast('오류 발생', e.message || '네트워크 오류', 'err');
+                fail('오류 발생', e.message || '네트워크 오류');
             } finally {
                 btn.disabled = false; btn.textContent = original;
             }

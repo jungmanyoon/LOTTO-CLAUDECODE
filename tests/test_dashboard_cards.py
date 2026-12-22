@@ -249,6 +249,48 @@ const fetchJson = url => new Promise(done => waiting[url.split('/').pop()] = don
     assert out == {"shown": ["1256", "new"], "last": "1256회차 · 정상"}
 
 
+GENERATE_PAGE = """
+let weekRequest = 1, allRounds = [1255, 1254], answer = null, loaded = true, meanwhile = () => {};
+const seen = [], select = {value: '1255'}, document = {getElementById: () => select}, btn = {textContent: '새 예측'};
+const setStatus = (kind, text) => seen.push(text), setState = (id, kind, text) => seen.push('화면: ' + text), toast = (title, text) => seen.push('알림: ' + title);
+const startGenSkeleton = () => {}, stopGenSkeleton = () => {}, setRounds = rounds => { allRounds = rounds; };
+const loadWeekData = async () => { seen.push(select.value + '회 열기'); return loaded; };
+globalThis.fetch = async () => { meanwhile(); if (!answer) throw new Error('끊김'); return {ok: answer.status < 400, status: answer.status, json: async () => answer.body}; };
+"""
+
+
+@needs_node
+def test_new_predictions_open_their_round_and_never_touch_another_one():
+    out = run_page_script("async function generateNewPredictions(btn)", "function highlightNewPredictions()", GENERATE_PAGE, """
+const highlightNewPredictions = () => seen.push('강조');
+const run = async (reply, moved, drawn) => { seen.length = 0; answer = reply; loaded = drawn; select.value = '1255';
+  meanwhile = () => { if (moved) weekRequest++; }; await generateNewPredictions(btn); return seen.slice(1).join(' / '); };
+(async () => {
+  const good = {status: 200, body: {success: true, round: 1256}}, bad = {status: 500, body: {error: '실패'}};
+  process.stdout.write(JSON.stringify({made: await run(good, false, true), rounds: allRounds, left: await run(good, false, undefined),
+    bad: await run(bad, false), badMoved: await run(bad, true), cut: await run(null, true), odd: await run({status: 200, body: null}, false), button: btn}));
+})();""")
+    assert out["made"] == "알림: 1256회차 예측 생성 완료 / 1256회 열기 / 강조" and out["rounds"] == [1256, 1255, 1254]
+    assert out["left"].endswith("1256회 열기")  # 여는 사이 다른 회차로 옮겼으면 그 회차 카드를 새 예측처럼 강조하지 않는다.
+    assert out["bad"] == "알림: 예측 생성 실패 / 생성 실패 / 화면: 실패"
+    assert (out["badMoved"], out["cut"]) == ("알림: 예측 생성 실패", "알림: 오류 발생")  # 옮겨 간 화면은 덮지 않는다.
+    assert "화면: 알 수 없는 오류" in out["odd"] and out["button"] == {"textContent": "새 예측", "disabled": False}
+
+
+@needs_node
+def test_a_new_result_is_tried_again_when_the_round_list_fails():
+    out = run_page_script("async function refreshWatch()", "// 회차 목록", """
+let watchLastRound = 1255, listed = false; const seen = [], document = {getElementById: () => null}, watchText = () => '';
+const fetchJson = async () => ({ok: true, data: {last_round: 1256}}), toast = title => seen.push(title), showStatistics = () => {};
+const loadRounds = async () => listed, loadLatestRound = async () => seen.push('열기');
+""", """
+(async () => {
+  await refreshWatch(); const failed = [seen.length, watchLastRound]; listed = true; await refreshWatch(); await refreshWatch();
+  process.stdout.write(JSON.stringify({failed, seen, watchLastRound}));
+})();""")
+    assert out == {"failed": [0, 1255], "seen": ["1256회 당첨번호가 반영됐습니다", "열기"], "watchLastRound": 1256}
+
+
 @needs_node
 def test_nothing_of_the_previous_round_stays_when_the_next_one_cannot_be_shown():
     out = run_page_script("// 그 회차의 표를 비운다", "// 필터 경고", """

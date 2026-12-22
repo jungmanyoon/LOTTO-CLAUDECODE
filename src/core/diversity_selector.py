@@ -206,11 +206,11 @@ def fill_disjoint(tickets, count: int, pool, quality, cost, excluded=()) -> List
             used.update(ticket)
     while len(kept) < count:
         free = np.flatnonzero(~np.isin(pool, sorted(used)).any(axis=1))
-        near = free[np.argsort(cost[free], kind='stable')[:100]]
-        ranked = near[np.argsort(-quality[near], kind='stable')]
-        ticket = next((t for t in map(DiversitySelector._canonical_ticket, pool[ranked]) if t not in excluded), None)
-        if ticket is None:
+        free = free[[DiversitySelector._canonical_ticket(row) not in excluded for row in pool[free]]]
+        if not len(free):
             break
+        near = free[np.argsort(cost[free], kind='stable')[:100]]
+        ticket = DiversitySelector._canonical_ticket(pool[near[np.argmax(quality[near])]])
         kept.append(ticket)
         used.update(ticket)
     return kept

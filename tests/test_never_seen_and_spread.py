@@ -112,6 +112,9 @@ def test_filling_takes_the_best_free_ticket_that_is_not_issued():
     assert fill_disjoint([first, (6, 7, 8, 9, 10, 11)], 2, pool, quality, cost) == [first, best]
     assert fill_disjoint([first], 2, pool, quality, cost, excluded={best}) == [first, other]
     assert fill_disjoint([first], 5, pool, quality, cost) == [first, best, other]  # 더 없으면 모자란 채로 둔다.
+    issued = [(7, 8, 9, 10, 11, n) for n in range(19, 46)] * 4  # 가장 덜 겹치는 100개가 모두 이미 나갔어도 그다음을 찾는다.
+    many = np.array([*issued, other])
+    assert fill_disjoint([first], 2, many, np.zeros(109), np.arange(109), excluded=set(issued)) == [first, other]
 
 
 def curve_hits(monkeypatch, winners, combos, score, size):
