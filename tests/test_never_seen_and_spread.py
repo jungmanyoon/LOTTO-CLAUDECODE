@@ -61,6 +61,7 @@ def test_pool_skips_never_seen_tickets_and_refills_to_the_requested_size():
 def predictor(monkeypatch):
     monkeypatch.delenv("LOTTO_GLOBAL_COVER", raising=False)
     monkeypatch.setattr(ExtremenessPoolPredictor, "SPREAD_CANDIDATES", 6000)
+    monkeypatch.setattr("src.core.popularity.load_model", lambda cutoff: None)  # 몰림으로 좁히기는 따로 시험한다.
     result = ExtremenessPoolPredictor(SimpleNamespace(get_all_numbers=lambda: []), target_K=20000)
     result._pool_combos = np.unique(random_tickets(20000, 3), axis=0).astype(np.int8)
     result._pool_quality = np.zeros(len(result._pool_combos), dtype=np.float32)

@@ -4041,6 +4041,14 @@ def main():
                     except Exception as _re:
                         logging.warning(f"[최종 예측] K 재탐색 스킵(기존 정책 사용): {_re}")
 
+                # 새 회차의 등수별 당첨 게임 수로 '사람들이 많이 사는 조합' 추정을 다시 배운다(1분 안팎).
+                # 실패해도 지난번 모형으로 예측할 수 있으므로 멈추지 않는다.
+                try:
+                    from src.core.popularity import update_model
+                    update_model(db_manager.lotto_db.db_path)
+                except Exception as _pe:
+                    logging.error(f"[최종 예측] 몰림 모형 갱신 실패 - 지난번 모형을 씁니다: {_pe}")
+
                 _epp = get_pool_predictor(db_manager)
                 _epp.build_pool()
                 # [2026-08-06 전역 커버] 이 회차에 bulk가 이미 발행한 조합이 있으면 넘겨서

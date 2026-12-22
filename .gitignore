@@ -126,6 +126,7 @@ docs/ui_samples/
 # HF Space/GitHub Actions가 반드시 받아야 한다(없으면 기본값 폴백 + 대시보드 풀 API 에러).
 !configs/extremeness_pool_policy.json
 !configs/extremeness_weights.json
+!configs/popularity_model.json
 
 # Windows reserved names - CRITICAL: DO NOT CREATE FILES WITH THESE NAMES
 nul

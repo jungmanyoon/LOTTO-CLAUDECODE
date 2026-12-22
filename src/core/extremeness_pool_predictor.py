@@ -5,7 +5,8 @@
 흐름:
   1. ExtremenessScorer로 8.14M 채점 -> 목표 풀 크기 K(기본 1.5M) 컷오프로 극단 제거
   2. FrequencyAnalyzer로 번호 가중치 (빈도/최근성 + ML 신호 결합)
-  3. DiversitySelector로 5장 후보를 고르고, 겹침 없는 대안이 실제 3개 이상 적중 확률을 높이면 교체
+  3. 후보 가운데 사람들이 덜 사는 쪽으로 좁힘(1등일 때 덜 나눠 갖는다. popularity.py)
+  4. DiversitySelector로 5장 후보를 고르고, 겹침 없는 대안이 실제 3개 이상 적중 확률을 높이면 교체
 
 성능:
   - 8.14M 채점 ~16-20s. production 반복 실행 대비 풀 인덱스를 디스크 캐시
@@ -29,6 +30,10 @@ class ExtremenessPoolPredictor:
     """극단 제거 풀 + 5장 다양성 예측 (main.py 통합용 어댑터)."""
 
     SPREAD_CANDIDATES = 30_000  # 선택기가 한 번에 견주는 후보 수
+    # 후보 가운데 사람들이 덜 사는 쪽 이만큼에서만 발행하고, 선택 점수에 '덜 몰림'을 이 무게로 섞는다(전형성은 1).
+    # 950장을 발행해 견준 결과 40%까지는 발행 분산이 줄지 않았다. 더 좁히면 이득은 조금 늘지만 번호가 쏠린다.
+    QUIET_SHARE = 0.4
+    QUIET_WEIGHT = 1.0
 
     def __init__(self, db_manager, target_K: Optional[int] = None,
                  weights_path: str = "configs/extremeness_weights.json",
@@ -69,6 +74,7 @@ class ExtremenessPoolPredictor:
         self._pool_combos = None      # (K, 6) int8
         self._pool_quality = None     # (K,) float32  (=-극단성)
         self._train_until = None
+        self._quiet = None            # (풀, 덜 몰리는 후보, 선택 점수). 같은 풀이면 다시 계산하지 않는다
 
     # ------------------------------------------------------------------
     def _resolve_target_k(self, cutoff: Optional[int] = None) -> int:
@@ -803,6 +809,32 @@ class ExtremenessPoolPredictor:
             out[np.asarray(ticket_indices)[found]] = np.searchsorted(q_sorted, np.asarray(q)[pool_indices]) / max(n, 1)
         return out.tolist()
 
+    def _quiet_pool(self):
+        """사람들이 덜 사는 후보와 그 선택 점수.
+
+        당첨 확률은 어느 후보나 같고, 덜 사는 조합은 1등일 때 당첨금을 덜 나눠 갖는다. 후보를 좁히기만 하면
+        선택기가 그 안에서 다시 가장 평범한(사람들도 많이 사는) 조합을 골라 이득이 줄어들므로 점수에도 섞는다.
+        """
+        from src.core import popularity
+
+        pool, quality = self._pool_combos, self._pool_quality
+        size = max(int(len(pool) * self.QUIET_SHARE), self.SPREAD_CANDIDATES)
+        if len(pool) <= size:
+            return pool, quality
+        if self._quiet is None or self._quiet[0] is not pool:
+            model = popularity.load_model(cutoff=self._train_until)
+            if model is None:
+                return pool, quality
+            crowd = popularity.crowding(pool, model)
+            keep = np.sort(np.argpartition(crowd, size - 1)[:size])
+
+            def standard(values):
+                return (values - values.mean()) / (values.std() or 1)
+
+            self._quiet = pool, pool[keep], standard(quality[keep]) - self.QUIET_WEIGHT * standard(crowd[keep])
+            self.logger.info(f"[극단풀] 덜 몰리는 후보 {size:,}개에서 고름 (몰림 평균 {crowd.mean():.3f} -> {crowd[keep].mean():.3f})")
+        return self._quiet[1:]
+
     def predict(self, num_sets: int = 5, ml_predictions=None,
                 ml_beta: float = 0.4, seed: int = 42, ml_signal=None,
                 prior_tickets=None) -> List[Dict]:
@@ -854,7 +886,7 @@ class ExtremenessPoolPredictor:
 
         # 전역 커버(이미 발행한 조합이 덮은 트리플을 피하기). 킬 스위치: LOTTO_GLOBAL_COVER=0
         prior_triples = None
-        pool, quality = self._pool_combos, self._pool_quality
+        pool, quality = self._quiet_pool()
         if issued and os.environ.get('LOTTO_GLOBAL_COVER', '1') != '0':
             prior_triples = set()
             for ticket in issued:
