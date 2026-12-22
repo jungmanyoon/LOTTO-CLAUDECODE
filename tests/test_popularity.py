@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 
 from src.core import popularity
+from src.core.diversity_selector import SHARED_PRIZE_DRAWS, least_shared
 from src.core.extremeness_pool_predictor import ExtremenessPoolPredictor
+from src.core.prize_probability import portfolio_probability
 
 
 def model(until=1255, **groups):
@@ -27,7 +29,8 @@ def random_tickets(count, seed=0):
 
 
 def test_shapes_match_a_hand_count():
-    codes, gaps = popularity._shapes(np.array([[1, 2, 3, 10, 17, 45], [4, 14, 16, 23, 31, 45]], dtype=np.int8))
+    codes, gaps = popularity._shapes(np.array(
+        [[1, 2, 3, 10, 17, 45], [4, 14, 16, 23, 31, 45], [5, 10, 15, 20, 25, 30]], dtype=np.int8))
     first = [int(code[0]) for code in codes]
     # 12 이하 4개, 이웃 2쌍, 합 78, 가로줄 4개, 같은 세로줄 4개(3, 10, 17, 45), 끝수 모두 다름, 1-2-3 같은 간격 3개
     assert first == [4, 2, 1, 4, 4, 1, 3]
@@ -35,6 +38,7 @@ def test_shapes_match_a_hand_count():
     # 16, 23과 31, 45가 각각 같은 세로줄이고 4, 14가 끝수 4로 같다. 14-16은 2, 16-23은 7, 23-31은 8 차이다.
     assert [int(code[1]) for code in codes] == [1, 0, 4, 6, 2, 2, 2]
     assert [int(gap[1]) for gap in gaps] == [1, 1, 1]
+    assert int(codes[-1][2]) == 6 and int(codes[-2][2]) == 3  # 간격 5가 여섯 개 이어지고 끝수 0과 5가 세 개씩이다.
 
 
 def test_crowding_adds_each_part_and_never_falls_below_the_automatic_share():
@@ -48,6 +52,7 @@ def test_tier_tickets_are_the_combinations_that_win_that_rank():
     drawn, bonus = [4, 14, 16, 23, 31, 45], 27
     second, third, fourth, fifth = popularity.tier_tickets(drawn, bonus)
     assert [len(t) for t in (second, third, fourth)] == [6, 228, comb(6, 4) * comb(39, 2)]
+    assert popularity.TIER_CHANCE * comb(45, 6) == pytest.approx([6, 228, 11115, 182780])
     assert len(fifth) == pytest.approx(comb(6, 3) * comb(39, 3) / 9, rel=0.01)
     for tickets, matches in ((second, 5), (third, 5), (fourth, 4), (fifth, 3)):
         assert (np.isin(tickets, drawn).sum(axis=1) == matches).all()
@@ -111,11 +116,11 @@ def lotto_db(tmp_path):
     return path
 
 
-def add_round(path, number, third_prize=1500000):
+def add_round(path, number, third_prize=1500000, fourth=160000):
     with sqlite3.connect(path) as conn:
         conn.execute("INSERT INTO lotto_numbers VALUES (?, '4,14,16,23,31,45', 27)", (number,))
-        conn.execute("INSERT INTO lotto_statistics VALUES (?, 14, 80, 3000, ?, 160000, 2700000, 120000000000)",
-                     (number, third_prize))
+        conn.execute("INSERT INTO lotto_statistics VALUES (?, 14, 80, 3000, ?, ?, 2700000, 120000000000)",
+                     (number, third_prize, fourth))
 
 
 def test_model_is_learned_again_only_after_a_round_with_complete_statistics(lotto_db, tmp_path, monkeypatch):
@@ -123,7 +128,9 @@ def test_model_is_learned_again_only_after_a_round_with_complete_statistics(lott
 
     def fit(rows):
         learned.append(rows["round"].tolist())
-        return model(until=int(rows["round"][-1]))
+        assert rows["numbers"][0].tolist() == [4, 14, 16, 23, 31, 45] and rows["bonus"][0] == 27
+        assert rows["winners"][0].tolist() == [80, 3000, 160000, 2700000] and rows["games"][0] == 1.2e8
+        return {**model(until=int(rows["round"][-1])), "rounds": len(rows["round"])}
 
     monkeypatch.setattr(popularity, "measure", lambda rows: (rows,))
     monkeypatch.setattr(popularity, "fit", lambda measured, rows: fit(rows))
@@ -132,12 +139,21 @@ def test_model_is_learned_again_only_after_a_round_with_complete_statistics(lott
     for number in (261, 262, 263):
         add_round(lotto_db, number)
     add_round(lotto_db, 264, third_prize=0)  # 아직 당첨금이 게시되지 않은 회차
+    add_round(lotto_db, 266, fourth=0)  # 등수별 당첨 게임 수가 덜 게시된 회차
     assert popularity.update_model(str(lotto_db), str(path))["trained_until"] == 263
     assert popularity.update_model(str(lotto_db), str(path))["trained_until"] == 263
     assert learned == [[262, 263]]
     add_round(lotto_db, 265)
     assert popularity.update_model(str(lotto_db), str(path))["trained_until"] == 265
     assert learned[-1] == [262, 263, 265] and json.loads(path.read_text(encoding="utf-8"))["trained_until"] == 265
+    # 통계가 사라져 회차가 줄면 배운 모형을 덮어쓰지 않는다.
+    with sqlite3.connect(lotto_db) as conn:
+        conn.execute("DELETE FROM lotto_statistics WHERE round < 265")
+    add_round(lotto_db, 267)
+    path.write_text(json.dumps({**model(until=265), "rounds": 3}), encoding="utf-8")
+    with pytest.raises(ValueError, match="다시 배우지 않습니다"):
+        popularity.update_model(str(lotto_db), str(path))
+    assert json.loads(path.read_text(encoding="utf-8"))["trained_until"] == 265
 
 
 class Draws:
@@ -169,9 +185,55 @@ def test_tickets_come_from_the_candidates_people_buy_less(predictor, monkeypatch
     pool = {tuple(row) for row in predictor._pool_combos.tolist()}
     assert all(tuple(t) in pool for t in issued)
     assert asked == [1255]  # 같은 풀에서는 한 번만 계산한다.
+    # 남긴 후보 안에서도 덜 몰리는 조합의 선택 점수가 높아야 한다.
+    kept, score = predictor._quiet_pool()
+    assert np.corrcoef(score, popularity.crowding(kept, crowded))[0, 1] < -0.5
 
 
 def test_prediction_still_works_without_a_popularity_model(predictor, monkeypatch):
     monkeypatch.setattr(popularity, "load_model", lambda cutoff: None)
     assert predictor._quiet_pool()[0] is predictor._pool_combos
     assert len(predictor.predict(num_sets=5, seed=1)) == 5
+
+
+def test_shared_prize_table_matches_the_exact_chance_of_two_tickets():
+    base = [1, 2, 3, 4, 5, 6]
+    for shared, draws in enumerate(SHARED_PRIZE_DRAWS[:6]):
+        pair = [base, base[:shared] + list(range(40, 46 - shared))]
+        assert 2 * 194130 - portfolio_probability(pair)["winning_draw_count"] == draws
+
+
+def test_least_shared_tickets_do_not_overlap_when_they_can_avoid_it():
+    pool = np.array([range(first, first + 6) for first in range(1, 41)])
+    seen = set()
+    for seed in range(30):
+        chosen = least_shared(pool, 4, np.random.default_rng(seed))
+        assert len(set(chosen)) == 4
+        seen.add(chosen[0])
+        if chosen[0] % 6 == 0:  # 1, 7, 13처럼 나누어떨어지는 자리에서 시작하면 끝까지 안 겹치게 고를 수 있다.
+            assert len(np.unique(pool[chosen[:2]])) == 12
+    assert len(seen) > 10 and len(least_shared(pool[:3], 5, np.random.default_rng(0))) == 3
+
+
+def test_a_bundle_uses_typical_candidates_that_people_buy_least(predictor, monkeypatch):
+    crowded = numbers_model(**{f"n{n}": 0.01 * n for n in range(1, 46)})
+    monkeypatch.setattr(popularity, "load_model", lambda cutoff: crowded)
+    monkeypatch.setattr(ExtremenessPoolPredictor, "BUNDLE_SHARE", 0.3)
+    quality = {tuple(row): value for row, value in zip(predictor._pool_combos.tolist(), predictor._pool_quality)}
+    typical = predictor._pool_quality >= np.median(predictor._pool_quality)
+    limit = np.quantile(popularity.crowding(predictor._pool_combos[typical], crowded), 0.31)
+    bundles = [predictor.bundle(5) for _ in range(5)]
+    for bundle in bundles:
+        assert len({tuple(t["numbers"]) for t in bundle}) == 5
+        for ticket in bundle:
+            assert quality[tuple(ticket["numbers"])] >= np.median(predictor._pool_quality)
+            assert ticket["crowding"] == pytest.approx(popularity.crowding([ticket["numbers"]], crowded)[0], abs=0.001)
+            assert ticket["crowding"] <= limit + 0.001 and 0.725 <= ticket["confidence"] <= 0.95
+    assert len({str(bundle) for bundle in bundles}) > 1
+    assert predictor.bundle(5, seed=1) == predictor.bundle(5, seed=1)
+    assert all(3 in ticket["numbers"] for ticket in predictor.bundle(5, include=[3]))
+    assert predictor.bundle(5, include=[1, 2, 3, 4, 5, 6]) == []
+    predictor._bundle_pool = None
+    monkeypatch.setattr(popularity, "load_model", lambda cutoff: None)
+    with pytest.raises(RuntimeError, match="몰림 모형이 없어"):
+        predictor.bundle(5)

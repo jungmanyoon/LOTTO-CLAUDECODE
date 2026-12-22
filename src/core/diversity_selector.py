@@ -176,6 +176,24 @@ def shared_win_cost(pool, issued, chunk_size: int = 100_000) -> np.ndarray:
     return cost
 
 
+# 두 장이 번호 0~6개를 공유할 때 '둘 다 3개 이상 맞는' 추첨 결과의 수(814만 가지 전수 기준).
+SHARED_PRIZE_DRAWS = np.array([400, 3700, 13900, 31470, 60486, 109770, 194130])
+
+
+def least_shared(pool, count: int, generator) -> List[int]:
+    """함께 5등 이상이 되는 추첨이 가장 적은 count장의 위치. 첫 장이 무작위라 부를 때마다 다른 묶음이 나온다."""
+    rows = np.asarray(pool, dtype=np.int64)
+    holds = np.zeros((len(rows), 46), dtype=np.int16)
+    holds[np.arange(len(rows))[:, None], rows] = 1
+    cost = generator.random(len(rows))
+    chosen = [int(generator.integers(len(rows)))]
+    while len(chosen) < min(count, len(rows)):
+        cost += SHARED_PRIZE_DRAWS[holds @ holds[chosen[-1]]]
+        cost[chosen] = np.inf
+        chosen.append(int(np.argmin(cost)))
+    return chosen
+
+
 class DiversitySelector:
     """필터링된 풀에서 티켓을 번호 커버리지 극대화로 선택.
 

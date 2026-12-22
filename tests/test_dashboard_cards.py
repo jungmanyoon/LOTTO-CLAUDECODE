@@ -9,6 +9,7 @@ import subprocess
 import numpy as np
 import pytest
 
+from src.core.diversity_selector import SHARED_PRIZE_DRAWS
 from src.scripts import enhanced_dashboard_v2 as dash
 
 PAGE = dash.HTML_TEMPLATE_V2
@@ -59,59 +60,69 @@ process.stdout.write(JSON.stringify(seen));
 
 
 LIST_PAGE = """
-const made = {}; const document = {getElementById: id => made[id] = made[id] || {}};
+const made = {}; const document = {getElementById: id => made[id] = made[id] || {focus: () => { made.focused = id; }}};
 const escapeHtml = String, ballHtml = String, prettySource = String, setTimeout = run => run();
 const filterChip = () => 'chip-ok', renderInsights = () => {};
-let seed = 7; const dice = () => (seed = seed * 16807 % 2147483647) / 2147483647;
-const ticket = () => { const t = new Set(); while (t.size < 6) t.add(1 + Math.floor(dice() * 45)); return [...t].sort((a, b) => a - b); };
+const asked = [], waiting = []; const fetchJson = url => { asked.push(url); return new Promise(done => waiting.push(done)); };
 """
 
 
 @needs_node
-def test_a_bundle_shares_few_numbers_and_shows_its_exact_chance():
+def test_a_bundle_is_asked_from_the_server_and_explained():
     out = run_page_script("function displayWeekPredictions(data)", "// 성과/공식통계 비교", LIST_PAGE, """
-const all = Array.from({length: 500}, (_, i) => ({numbers: ticket(), crowding: 0.8 + i % 50 / 100, confidence: 0.9, source: 'ExtremePool'}));
-displayWeekPredictions({all_predictions: all});
-const seen = {offered: made.predictionsContent.innerHTML.includes('묶음 고르기'), label: made.predictionsContent.innerHTML.includes('몰림 80% · 전형성 89')};
-const cards = () => (made.cardGrid.innerHTML.match(/class="pred-card"/g) || []).length;
-pickBundle(5); const first = cardView.bundle;
-seen.cards = cards(); seen.numbers = new Set(first.flatMap(p => p.numbers)).size; seen.crowd = Math.max(...first.map(p => p.crowding));
-seen.count = made.pickCount.textContent; seen.chance = made.bundleChance.innerHTML; seen.note = made.bundleNote.innerHTML;
-pickBundle(5); seen.another = cardView.bundle.some(p => !first.includes(p));
-pickBundle(20); seen.twenty = [cards(), new Set(cardView.bundle).size];
-showAllCards(); seen.all = [cards(), made.bundleNote.innerHTML, made.pickCount.textContent];
-toggleNumber({setAttribute: () => {}}, 7); pickBundle(5); seen.picked = cardView.bundle.every(p => p.numbers.includes(7));
-cardView.picked = new Set([1, 2, 3, 4, 5]); pickBundle(5); seen.short = [made.bundleNote.innerHTML, cardView.bundle];
-cardView.order.forEach(p => { p.confidence = null; }); cardView.picked = new Set(); pickBundle(5); seen.old = made.bundleNote.innerHTML;
-process.stdout.write(JSON.stringify(seen));
-""")
-    assert out["offered"] and out["label"]
-    assert (out["cards"], out["numbers"], out["count"]) == (5, 30, "고른 묶음 5장")
-    assert out["crowd"] <= 1.05  # 덜 몰리는 절반에서 고른다.
-    assert "11.9%" in out["chance"] and "11.4%" in out["chance"] and "1등 확률은 어떤 5장이든 같습니다" in out["chance"]
-    assert out["note"].count("\n") == 4 and "5장 모두 복사" in out["note"]
-    assert out["another"] and out["twenty"] == [20, 20]
-    assert out["all"] == [12, "", "500장"]
-    assert out["picked"] and "장뿐입니다" in out["short"][0] and out["short"][1] is None
-    assert "발행한 조합이 0장뿐" in out["old"]  # 극단 조합을 거르기 전 방식의 조합은 묶음에 넣지 않는다.
+(async () => {
+  const issued = Array.from({length: 30}, () => ({numbers: [7, 10, 20, 30, 40, 45], crowding: 1.1, confidence: 0.9, source: 'ExtremePool'}));
+  const tickets = [[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12], [13, 14, 15, 16, 17, 18], [19, 20, 21, 22, 23, 24], [25, 26, 27, 28, 29, 30]]
+    .map(numbers => ({numbers, crowding: 0.84, confidence: 0.8}));
+  displayWeekPredictions({all_predictions: issued});
+  const cards = () => (made.cardGrid.innerHTML.match(/class="pred-card"/g) || []).length;
+  const page = made.predictionsContent.innerHTML;
+  const seen = {offered: page.includes('묶음 고르기'), label: page.includes('몰림 110% · 전형성 89')};
+  toggleNumber({setAttribute: () => {}}, 7);
+  const first = pickBundle(5); seen.busy = made.bundleNote.innerHTML; waiting[0]({ok: true, data: {tickets}}); await first;
+  seen.url = asked[0]; seen.cards = cards(); seen.sub = made.predictionsSummary.textContent; seen.count = made.pickCount.textContent;
+  seen.note = made.bundleNote.innerHTML; seen.chance = made.bundleChance.innerHTML; seen.plain = made.cardGrid.innerHTML.includes('AI');
+  closeBundle(); seen.closed = [cards(), made.bundleNote.innerHTML, made.predictionsSummary.textContent, made.focused];
+  const same = pickBundle(5); waiting[1]({ok: true, data: {tickets: tickets.map(t => ({...t, numbers: [1, 2, 3, 4, 5, 6]}))}}); await same;
+  seen.same = made.bundleChance.innerHTML; closeBundle();
+  const late = pickBundle(10); shuffleCards(); waiting[2]({ok: true, data: {tickets}}); await late;
+  seen.late = [cardView.bundle, made.bundleNote.innerHTML, made.predictionsSummary.textContent];
+  const old = pickBundle(5), newer = pickBundle(20); waiting[4]({ok: false, error: '번호를 하나 빼 보세요.'}); await newer;
+  waiting[3]({ok: true, data: {tickets}}); await old; seen.failed = [cardView.bundle, made.bundleNote.innerHTML];
+  const other = pickBundle(5); displayWeekPredictions({all_predictions: issued}); waiting[5]({ok: true, data: {tickets}}); await other;
+  seen.moved = cardView.bundle;
+  displayWeekPredictions({all_predictions: issued, winning_numbers: {numbers: [1, 2, 3, 4, 5, 6], bonus: 7}});
+  seen.drawn = made.predictionsContent.innerHTML.includes('>묶음 고르기<');
+  process.stdout.write(JSON.stringify(seen));
+})();""")
+    assert out["offered"] and out["label"] and not out["drawn"]
+    assert "고르는 중" in out["busy"] and out["url"] == "/api/bundle?count=5&include=7"
+    assert (out["cards"], out["sub"], out["count"], out["plain"]) == (5, "고른 묶음", "5장", False)
+    assert "평균의 84%로 추정" in out["note"] and "복사해 두세요" in out["note"] and out["note"].count("\n") == 4
+    assert "11.9%" in out["chance"] and "11.4%" in out["chance"] and "평균 당첨 장수는 같습니다" in out["chance"]
+    assert "2.4%" in out["same"] and "겹치기 때문에 낮아집니다" in out["same"] and "늘어납니다" not in out["same"]
+    assert out["closed"] == [12, "", "최근 발행 순", "bundleToggle"]
+    assert out["late"] == [None, "", "섞은 순서"]  # 기다리는 사이 다른 단추를 누르면 늦게 온 묶음은 버린다.
+    assert out["failed"][0] is None and "번호를 하나 빼" in out["failed"][1] and out["moved"] is None
 
 
 @needs_node
 def test_chance_of_a_bundle_is_counted_exactly():
     out = run_page_script("function displayWeekPredictions(data)", "// 성과/공식통계 비교", LIST_PAGE, """
 const base = [1, 2, 3, 4, 5, 6], both = shared => [...base.slice(0, shared), 40, 41, 42, 43, 44, 45].slice(0, 6);
-process.stdout.write(JSON.stringify({one: chanceOfAny([base]) * 8145060, table: BOTH_WIN,
-  pairs: BOTH_WIN.map((_, s) => Math.round(2 * 194130 - chanceOfAny([base, both(s)]) * 8145060))}));
+process.stdout.write(JSON.stringify({one: [chanceOfAny([base]), ONE_TICKET],
+  pairs: [0, 1, 2, 3, 4, 5, 6].map(s => Math.round(2 * 194130 - chanceOfAny([base, both(s)]) * 8145060))}));
 """)
-    assert out["one"] == pytest.approx(194130)
-    assert out["pairs"] == out["table"]  # 두 장이 함께 맞는 추첨 수를 확률 계산이 그대로 재현한다.
+    assert out["one"] == pytest.approx([194130 / 8145060] * 2)
+    assert out["pairs"] == SHARED_PRIZE_DRAWS.tolist()  # 두 장이 함께 5등 이상이 되는 추첨 수
 
 
 @needs_node
 def test_prize_table_divides_the_last_total_and_takes_off_tax():
     out = run_page_script("function displayWeekPredictions(data)", "// 성과/공식통계 비교", LIST_PAGE, """
 process.stdout.write(JSON.stringify([prizeHtml({round: 1255, statistics: {first_winners: 14, first_prize: 2038660849}}),
-  prizeHtml({error: true}), prizeHtml(null), afterTax(2001000), Math.round(afterTax(2038660849))]));
+  prizeHtml({error: true}) + prizeHtml({statistics: {first_winners: '<b>', first_prize: 1}}), prizeHtml(null),
+  afterTax(2001000), Math.round(afterTax(2038660849))]));
 """)
     table, missing, none, untaxed, taxed = out
     assert "<td>5게임</td><td>57.1억 원</td><td>38.6억 원</td>" in table
@@ -273,3 +284,80 @@ def test_upcoming_round_carries_crowding_and_the_last_official_result(monkeypatc
     assert board.get_winning_statistics(10)["first_types"] == {"auto": 10, "manual": 4, "semi": 0}
     monkeypatch.setattr(popularity, "load_model", lambda: None)
     assert "crowding" not in board.get_week_predictions(11)["all_predictions"][0]
+
+
+@needs_node
+def test_official_table_shows_how_the_first_prizes_were_bought():
+    out = run_page_script("function renderInsights(data, preds)", "let __historicalStatus", """
+const made = {}; const document = {getElementById: id => made[id] = made[id] || {style: {}}};
+""", """
+const rank = {}; ['first', 'second', 'third', 'fourth', 'fifth'].forEach(r => { rank[r + '_winners'] = 14; });
+const data = types => ({winning_numbers: {numbers: [1, 2, 3, 4, 5, 6]}, winning_statistics: {statistics: rank, total_games: 1000, first_types: types}});
+renderInsights(data({auto: 10, manual: 4, semi: 0}), [{matches: 1}]); const known = made.officialBody.innerHTML;
+renderInsights(data(null), [{matches: 1}]);
+process.stdout.write(JSON.stringify([known, made.officialBody.innerHTML]));""")
+    known, unknown = out
+    assert "1등 (자동 10 · 수동 4)" in known and "당첨 게임 수" in known and "14명" not in known
+    assert "자동" not in unknown
+
+
+@pytest.fixture
+def bundle_server(client, monkeypatch):
+    """묶음 고르기 API 가 부르는 것들을 가짜로 바꾼다. 무엇을 몇 번 불렀는지 calls 에 남는다."""
+    from types import SimpleNamespace
+
+    calls = {"latest": 1255, "built": 0, "asked": [], "tickets": [{"numbers": [1, 2, 3, 4, 5, 6]}], "closed": None}
+
+    class Predictor:
+        def build_pool(self):
+            calls["built"] += 1
+            self._train_until = calls["latest"]
+
+        def bundle(self, count, include):
+            calls["asked"].append((count, include))
+            if isinstance(calls["tickets"], Exception):
+                raise calls["tickets"]
+            return calls["tickets"]
+
+    def check(db, latest):
+        if calls["closed"]:
+            raise calls["closed"]
+
+    monkeypatch.setattr("src.core.db_manager.DatabaseManager", lambda: SimpleNamespace(get_last_round=lambda: calls["latest"]))
+    monkeypatch.setattr("src.core.pool_prediction_factory.get_pool_predictor", lambda db: Predictor())
+    monkeypatch.setattr("src.core.prediction_guard.check_sales_window", check)
+    monkeypatch.setattr(dash, "_bundle_predictor", None)
+    monkeypatch.setattr(dash, "_is_public_server", lambda: False)
+    return client, calls
+
+
+def test_bundle_api_reuses_one_pool_per_round(bundle_server):
+    client, calls = bundle_server
+    reply = client.get("/api/bundle?count=5&include=17,7")
+    assert reply.status_code == 200 and reply.get_json() == {"round": 1256, "tickets": calls["tickets"]}
+    client.get("/api/bundle?count=20")
+    assert calls["asked"] == [(5, [7, 17]), (20, [])] and calls["built"] == 1
+    calls["latest"] = 1256  # 새 회차가 들어오면 그 회차의 후보로 다시 만든다.
+    assert client.get("/api/bundle?count=10").get_json()["round"] == 1257 and calls["built"] == 2
+
+
+def test_bundle_api_explains_why_it_cannot_answer(bundle_server, monkeypatch):
+    from src.core.prediction_guard import SalesClosedError
+
+    client, calls = bundle_server
+    for query in ("", "?count=7", "?count=5&include=46"):
+        assert client.get("/api/bundle" + query).status_code == 400
+    calls["closed"] = SalesClosedError("마감")
+    closed = client.get("/api/bundle?count=5")
+    assert closed.status_code == 409 and "1256회 판매가 마감" in closed.get_json()["error"]
+    calls["closed"] = None
+    monkeypatch.setattr(dash, "_is_public_server", lambda: True)
+    monkeypatch.setattr(dash._pool_warmer, "ensure", lambda latest: False)
+    waiting = client.get("/api/bundle?count=5")
+    assert waiting.status_code == 409 and waiting.get_json()["preparing"] and calls["built"] == 0
+    monkeypatch.setattr(dash._pool_warmer, "ensure", lambda latest: True)
+    calls["tickets"] = []
+    assert "번호를 하나 빼" in client.get("/api/bundle?count=5&include=1,2,3,4,5").get_json()["error"]
+    calls["tickets"] = RuntimeError("몰림 모형이 없어 묶음을 고를 수 없습니다")
+    failed = client.get("/api/bundle?count=5")
+    assert failed.status_code == 500 and "몰림 모형이 없어" in failed.get_json()["error"]

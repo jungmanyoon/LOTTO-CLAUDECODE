@@ -31,9 +31,11 @@ class ExtremenessPoolPredictor:
 
     SPREAD_CANDIDATES = 30_000  # 선택기가 한 번에 견주는 후보 수
     # 후보 가운데 사람들이 덜 사는 쪽 이만큼에서만 발행하고, 선택 점수에 '덜 몰림'을 이 무게로 섞는다(전형성은 1).
-    # 950장을 발행해 견준 결과 40%까지는 발행 분산이 줄지 않았다. 더 좁히면 이득은 조금 늘지만 번호가 쏠린다.
-    QUIET_SHARE = 0.4
+    # 950장을 발행해 견주면 60%까지는 발행 분산이 그대로다. 더 좁히면 이득은 조금 늘지만 번호가 쏠린다.
+    QUIET_SHARE = 0.6
     QUIET_WEIGHT = 1.0
+    # 묶음 고르기는 전형성이 위 절반인 후보 가운데 가장 덜 몰리는 이만큼에서 고른다.
+    BUNDLE_SHARE = 0.05
 
     def __init__(self, db_manager, target_K: Optional[int] = None,
                  weights_path: str = "configs/extremeness_weights.json",
@@ -75,6 +77,7 @@ class ExtremenessPoolPredictor:
         self._pool_quality = None     # (K,) float32  (=-극단성)
         self._train_until = None
         self._quiet = None            # (풀, 덜 몰리는 후보, 선택 점수). 같은 풀이면 다시 계산하지 않는다
+        self._bundle_pool = None      # (전형성이 위 절반인 후보, 몰림, 전형성 백분위)
 
     # ------------------------------------------------------------------
     def _resolve_target_k(self, cutoff: Optional[int] = None) -> int:
@@ -834,6 +837,38 @@ class ExtremenessPoolPredictor:
             self._quiet = pool, pool[keep], standard(quality[keep]) - self.QUIET_WEIGHT * standard(crowd[keep])
             self.logger.info(f"[극단풀] 덜 몰리는 후보 {size:,}개에서 고름 (몰림 평균 {crowd.mean():.3f} -> {crowd[keep].mean():.3f})")
         return self._quiet[1:]
+
+    def bundle(self, count: int, include=(), seed=None) -> List[Dict]:
+        """한 사람이 살 count장: 덜 몰리고 서로 덜 겹친다. 부를 때마다 다르며 발행 기록에는 남기지 않는다.
+
+        발행 목록은 여러 사람이 함께 보므로 고르게 퍼뜨리지만, 여기서는 후보 전체에서 가장 덜 몰리는 쪽을 쓴다.
+        include 의 번호가 모두 든 조합만 고르며, 그런 조합이 count장보다 적으면 빈 목록을 돌려준다.
+        """
+        from src.core import popularity
+        from src.core.diversity_selector import least_shared
+
+        if self._bundle_pool is None:
+            model = popularity.load_model(cutoff=self._train_until)
+            if model is None:
+                raise RuntimeError("몰림 모형이 없어 묶음을 고를 수 없습니다")
+            order = np.argsort(self._pool_quality, kind='stable')
+            typical = order[len(order) // 2:]
+            pool = self._pool_combos[typical]
+            self._bundle_pool = pool, popularity.crowding(pool, model), np.arange(len(order) // 2, len(order)) / len(order)
+        pool, crowd, typicality = self._bundle_pool
+        found = np.flatnonzero(np.all([(pool == number).any(axis=1) for number in include], axis=0)) \
+            if include else np.arange(len(pool))
+        if len(found) < count:
+            return []
+        size = max(int(len(found) * self.BUNDLE_SHARE), 40 * count)
+        if size < len(found):
+            found = found[np.argpartition(crowd[found], size - 1)[:size]]
+        generator = np.random.default_rng(seed)
+        if len(found) > 5000:  # 매번 다른 일부만 보면 빠르고, 여러 방문자가 같은 조합을 받는 일도 줄어든다.
+            found = generator.choice(found, 5000, replace=False)
+        chosen = found[least_shared(pool[found], count, generator)]
+        return [{'numbers': pool[i].tolist(), 'crowding': round(float(crowd[i]), 3),
+                 'confidence': round(0.5 + 0.45 * float(typicality[i]), 4)} for i in chosen]
 
     def predict(self, num_sets: int = 5, ml_predictions=None,
                 ml_beta: float = 0.4, seed: int = 42, ml_signal=None,
