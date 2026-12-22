@@ -3677,12 +3677,18 @@ _pool_summary = (None, None)  # (풀 캐시 파일과 수정 시각, 집계)
 
 
 def _read_pool_summary(root):
-    """가장 최근 후보 풀이 무엇을 걸러냈는지. 풀을 만들 때 캐시에 적어 둔 집계만 읽는다(풀 재계산 없음)."""
+    """가장 최근 회차의 후보 풀이 무엇을 걸러냈는지. 풀을 만들 때 캐시에 적어 둔 집계만 읽는다(풀 재계산 없음)."""
     global _pool_summary
+    import re
     import zipfile
     import numpy as np
+
+    def newest(path):
+        # 추첨 직후에는 지난 회차 풀도 다시 만들므로 수정 시각보다 학습 회차를 먼저 본다.
+        found = re.search(r'_(\d+)_\d+_w', path.name)
+        return int(found.group(1)) if found else -1, path.stat().st_mtime
     try:
-        path = max((root / 'cache').glob('extremeness_pool_*.npz'), key=lambda p: p.stat().st_mtime)
+        path = max((root / 'cache').glob('extremeness_pool_*.npz'), key=newest)
         key = (str(path), path.stat().st_mtime_ns)
         if _pool_summary[0] != key:
             with np.load(path) as data:

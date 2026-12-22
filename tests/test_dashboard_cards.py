@@ -1,6 +1,7 @@
 """추천 번호 고르기, 걸러낸 내역, 전송량에 대한 시험."""
 import gzip
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -90,8 +91,13 @@ def test_removed_patterns_come_from_the_newest_pool_file(client, monkeypatch, tm
     newer = tmp_path / "cache" / "extremeness_pool_mahalanobis_7_10_w22.npz"
     np.savez(newer, diagnostics=json.dumps(found))
     later = target.stat().st_mtime + 5
-    __import__("os").utime(newer, (later, later))
+    os.utime(newer, (later, later))
     assert ask() == {"round": 7, "total": 100, "kept": 10, "never_seen_removed": 3, "patterns": [{"label": "합"}]}
+    # 나중에 다시 만든 지난 회차 풀이 이번 회차 집계를 가리지 않는다.
+    rebuilt = tmp_path / "cache" / "extremeness_pool_mahalanobis_6_10_w22_abc.npz"
+    np.savez(rebuilt, diagnostics=json.dumps({**found, "train_until": 6}))
+    os.utime(rebuilt, (later + 5, later + 5))
+    assert ask()["round"] == 7
     newer.write_bytes(b"broken")
     assert ask() is None
 
