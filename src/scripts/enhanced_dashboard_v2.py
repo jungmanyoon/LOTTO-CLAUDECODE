@@ -922,8 +922,15 @@ class EnhancedLottoDashboard:
                 row = cursor.fetchone()
                 if row:
                     total_games = row[11] // 1000 if row[11] else 0  # 1게임 1000원 가정
+                    # 1등 게임의 자동, 수동, 반자동 수. 아직 채우지 않은 DB에는 칸이 없을 수 있다.
+                    types = None
+                    if {'first_auto', 'first_manual', 'first_semi'} <= {
+                            column[1] for column in cursor.execute('PRAGMA table_info(lotto_statistics)')}:
+                        types = cursor.execute('SELECT first_auto, first_manual, first_semi FROM lotto_statistics '
+                                               'WHERE round = ? AND first_auto IS NOT NULL', (row[0],)).fetchone()
                     return {
                         'round': row[0],
+                        'first_types': dict(zip(('auto', 'manual', 'semi'), types)) if types else None,
                         'statistics': {
                             # JavaScript에서 접근하기 쉬운 키
                             'first_winners': row[1],
@@ -1416,6 +1423,17 @@ class EnhancedLottoDashboard:
             'filter_validation': {'passed': False, 'error': True}
         }
     
+    @staticmethod
+    def _add_crowding(predictions: List[Dict]) -> None:
+        """조합마다 몰림(1등일 때 함께 당첨될 게임이 평균의 몇 배인지)을 붙인다. 모형이 없으면 붙이지 않는다."""
+        from src.core import popularity
+
+        model = popularity.load_model()
+        valid = [p for p in predictions if len(set(p['numbers'])) == 6 and all(1 <= n <= 45 for n in p['numbers'])]
+        if model and valid:
+            for pred, value in zip(valid, popularity.crowding([p['numbers'] for p in valid], model)):
+                pred['crowding'] = round(float(value), 3)
+
     def get_week_predictions(self, round_num: int) -> Dict:
         """특정 회차 전 일주일간의 예측 조회 (이전 회차 추첨 후 ~ 현재 회차 추첨 전)"""
         try:
@@ -1469,6 +1487,8 @@ class EnhancedLottoDashboard:
                 
                 # 당첨번호 조회
                 winning_numbers = self.get_winning_numbers(round_num)
+                if not winning_numbers:
+                    self._add_crowding(all_predictions)
                 
                 # 필터 검증 (당첨번호가 있을 경우)
                 filter_validation = None
@@ -1499,6 +1519,7 @@ class EnhancedLottoDashboard:
                     'total_predictions': len(all_predictions),
                     'date_count': len(dates),
                     'previous_winning': None if winning_numbers else self.get_winning_numbers(round_num - 1),
+                    'previous_statistics': None if winning_numbers else self.get_winning_statistics(round_num - 1),
                     'filter_validation': filter_validation
                 }
                 
@@ -1801,6 +1822,12 @@ HTML_TEMPLATE_V2 = """
       .num-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); gap: 6px; }
       .num-btn { height: 44px; padding: 0; font-family: var(--font-mono); }
       .num-btn[aria-pressed="true"] { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; }
+      .pick-row { display: flex; flex-wrap: wrap; gap: 8px; }
+      .pick-row .btn { min-width: 72px; }
+      #bundleNote:not(:empty) { margin-top: 14px; }
+      .prize-table td, .prize-table th { text-align: right; font-variant-numeric: tabular-nums; }
+      .prize-table td:first-child, .prize-table th:first-child { text-align: left; }
+      .prize-table tr.now td { color: var(--text); font-weight: 700; }
       .card-more { margin-top: 14px; text-align: center; }
       .type-note { font-size: 12px; color: var(--muted); line-height: 1.6; margin-top: 14px; }
 
@@ -2049,7 +2076,7 @@ HTML_TEMPLATE_V2 = """
         <header class="span-12">
             <h1 class="site-intro">
                 역대 로또 기록을 뒤져 <b>거의 나온 적 없는 극단적인 번호 조합을 걸러내고</b>,
-                남은 조합에서 서로 겹치지 않게 뽑은 추천 번호입니다.
+                남은 조합에서 <b>사람들이 덜 사는 쪽</b>을 서로 겹치지 않게 뽑은 추천 번호입니다.
                 실제로 산 사람들과 비교한 성적도 아래에 그대로 공개합니다.
                 <span class="si-disc">당첨을 보장하지 않습니다. 로또는 매 회차 독립 추첨입니다.</span>
                 <span class="si-watch" id="watchNote" aria-live="polite"></span>
@@ -2156,7 +2183,7 @@ HTML_TEMPLATE_V2 = """
         <p>로또 1등 확률은 1장당 1/8,145,060이며, 여기서 추천하는 번호도 똑같습니다.
            화면의 모든 수치는 지나간 회차의 실제 기록이며 앞으로의 당첨을 예측하지 않습니다.
            구매 여부와 그 결과에 대한 책임은 이용자 본인에게 있습니다.</p>
-        <p>개인이 만든 <b>비공식·비영리 분석 도구</b>로, 기획재정부 복권위원회 및 동행복권과 아무런 관련이 없습니다.
+        <p>개인이 만든 <b>비공식·비영리 분석 도구</b>로, 기획예산처 복권위원회 및 동행복권과 아무런 관련이 없습니다.
            당첨번호와 판매 통계는 동행복권 공개 자료를 인용했으며,
            공식 확인은 <span class="ft-em">dhlottery.co.kr</span>에서 하시기 바랍니다.</p>
         <p><b>19세 미만은 복권을 구매할 수 없습니다.</b>
@@ -2515,23 +2542,29 @@ HTML_TEMPLATE_V2 = """
             const order = win
                 ? preds.filter(p => p.performance_eligible !== false).sort((a, b) => (b.matches || 0) - (a.matches || 0))
                 : preds.slice();
-            cardView = { order: order, picked: new Set(), shown: CARD_PAGE, win: win };
+            cardView = { order: order, picked: new Set(), shown: CARD_PAGE, win: win, bundle: null };
             let numbers = '';
             for (let n = 1; n <= 45; n++) {
                 numbers += '<button class="btn num-btn" aria-pressed="false" onclick="toggleNumber(this, ' + n + ')">' + n + '</button>';
             }
-            // 모두가 같은 첫 12장만 보고 고르지 않도록 섞어 보기와 번호로 찾기를 함께 둔다.
+            // 모두가 같은 첫 12장만 보고 고르지 않도록 묶음 고르기, 번호로 찾기, 섞어 보기를 함께 둔다.
             content.innerHTML =
-                '<div class="pick-bar">' +
-                '<button class="btn" id="pickToggle" aria-expanded="false" aria-controls="pickPanel" onclick="togglePicker()">번호로 찾기</button>' +
+                '<div class="pick-bar">' + (win ? '' :
+                '<button class="btn" aria-expanded="false" aria-controls="bundlePanel" onclick="togglePanel(this)">묶음 고르기</button>') +
+                '<button class="btn" id="pickToggle" aria-expanded="false" aria-controls="pickPanel" onclick="togglePanel(this)">번호로 찾기</button>' +
                 '<button class="btn" onclick="shuffleCards()">섞어 보기</button>' +
                 '<span class="pick-count" id="pickCount" aria-live="polite">' + order.length.toLocaleString() + '장</span></div>' +
+                '<div class="pick-panel" id="bundlePanel" hidden><p>살 장수를 누르면 서로 번호가 덜 겹치고 덜 몰리는 묶음을 골라 줍니다. 다시 누르면 다른 묶음이 나옵니다.</p>' +
+                '<div class="pick-row">' + [5, 10, 20].map(n => '<button class="btn" onclick="pickBundle(' + n + ')">' + n + '장</button>').join('') + '</div>' +
+                '<div id="bundleNote" aria-live="polite"></div></div>' +
                 '<div class="pick-panel" id="pickPanel" hidden><p>번호를 누르면 그 번호가 모두 든 조합만 남습니다.</p>' +
                 '<div class="num-grid">' + numbers + '</div></div>' +
                 '<div class="pred-grid" id="cardGrid">' + cardsHtml(order.slice(0, CARD_PAGE)) + '</div>' +
                 '<div class="card-more" id="cardMore">' + moreHtml(order.length) + '</div>' +
-                '<p class="type-note"><b>전형성</b>은 역대 당첨번호 분포에 얼마나 가까운지를 0~100으로 나타낸 값이며 ' +
-                '<b>당첨 확률이 아닙니다.</b> 미제공은 계산하지 않았다는 뜻입니다.</p>';
+                '<p class="type-note">' + (order.some(p => p.crowding)
+                    ? '<b>몰림</b>은 그 번호가 1등일 때 함께 당첨되는 게임이 평균의 몇 %인지 추정한 값입니다. 낮을수록 당첨금을 덜 나눠 갖습니다. ' : '') +
+                '<b>전형성</b>은 역대 당첨번호 분포에 얼마나 가까운지를 0~100으로 나타낸 값이며 미제공은 계산하지 않았다는 뜻입니다. ' +
+                '<b>당첨 확률을 나타내는 값이 아닙니다.</b></p>' + prizeHtml(data.previous_statistics);
 
             // 전체 로그 표는 수백 줄이라 펼칠 때 그린다.
             logPending = [preds, win];
@@ -2542,7 +2575,7 @@ HTML_TEMPLATE_V2 = """
         }
 
         const CARD_PAGE = 12;
-        let cardView = { order: [], picked: new Set(), shown: CARD_PAGE, win: null };
+        let cardView = { order: [], picked: new Set(), shown: CARD_PAGE, win: null, bundle: null };
         let logPending = null;
         function renderLogWhenOpen() {
             const details = document.getElementById('logDetails');
@@ -2584,7 +2617,8 @@ HTML_TEMPLATE_V2 = """
                 const chip = filterChip(numbers, src);
                 if (!chip.includes('chip-ok')) head += chip;
                 return '<div class="pred-card"><div class="pc-top">' + head +
-                    '<span class="pc-meta" title="역대 당첨번호 분포에 가까운 정도이며 당첨 확률이 아닙니다.">전형성 ' + typicality(pred.confidence) + '</span></div>' +
+                    '<span class="pc-meta" title="몰림은 1등일 때 함께 당첨되는 게임의 추정치, 전형성은 역대 당첨번호 분포에 가까운 정도이며 둘 다 당첨 확률이 아닙니다.">' +
+                    (pred.crowding ? '몰림 ' + Math.round(pred.crowding * 100) + '% · ' : '') + '전형성 ' + typicality(pred.confidence) + '</span></div>' +
                     '<div class="pc-balls">' + balls + '<button class="btn pc-copy" data-numbers="' + escapeHtml(numbers.join(', ')) + '" onclick="copyNumbers(this)" aria-label="' +
                     escapeHtml(numbers.join(', ')) + ' 복사">복사</button></div></div>';
             }).join('');
@@ -2593,29 +2627,119 @@ HTML_TEMPLATE_V2 = """
             const left = total - cardView.shown;
             return left > 0 ? '<button class="btn" onclick="showMoreCards()">더 보기 (남은 ' + left.toLocaleString() + '장)</button>' : '';
         }
+        function matchingCards() {
+            const picked = [...cardView.picked];
+            return cardView.order.filter(p => picked.every(n => (p.numbers || []).includes(n)));
+        }
         function renderCards() {
             const picked = [...cardView.picked];
-            const found = cardView.order.filter(p => picked.every(n => (p.numbers || []).includes(n)));
+            const found = cardView.bundle || matchingCards();
+            if (!cardView.bundle) document.getElementById('bundleNote').innerHTML = '';
             document.getElementById('cardGrid').innerHTML = found.length
                 ? cardsHtml(found.slice(0, cardView.shown))
                 : '<div class="state">고른 번호가 모두 든 조합이 없습니다. 번호를 하나 빼 보세요.</div>';
             document.getElementById('cardMore').innerHTML = moreHtml(found.length);
-            document.getElementById('pickCount').textContent = picked.length
+            document.getElementById('pickCount').textContent = cardView.bundle ? '고른 묶음 ' + found.length + '장' : picked.length
                 ? picked.sort((a, b) => a - b).join(', ') + ' 포함 ' + found.length.toLocaleString() + '장'
                 : cardView.order.length.toLocaleString() + '장';
         }
         function showMoreCards() { cardView.shown += CARD_PAGE; renderCards(); }
-        function togglePicker() {
-            const panel = document.getElementById('pickPanel');
+        function togglePanel(btn) {
+            const panel = document.getElementById(btn.getAttribute('aria-controls'));
             panel.hidden = !panel.hidden;
-            document.getElementById('pickToggle').setAttribute('aria-expanded', String(!panel.hidden));
+            btn.setAttribute('aria-expanded', String(!panel.hidden));
         }
         function toggleNumber(btn, n) {
             const on = !cardView.picked.has(n);
             if (on) cardView.picked.add(n); else cardView.picked.delete(n);
             btn.setAttribute('aria-pressed', String(on));
             cardView.shown = CARD_PAGE;
+            cardView.bundle = null;
             renderCards();
+        }
+
+        // 두 장이 번호 0~6개를 함께 가질 때 '둘 다 3개 이상 맞는' 추첨 결과의 수(당첨번호 8,145,060가지를 모두 센 값).
+        const BOTH_WIN = [400, 3700, 13900, 31470, 60486, 109770, 194130];
+        // 서로 겹치는 당첨이 가장 적은 n장. 첫 장을 무작위로 뽑아 사람마다 다른 묶음이 나온다.
+        function leastShared(preds, n) {
+            const cost = preds.map(() => Math.random()), bundle = [];
+            let next = Math.floor(Math.random() * preds.length);
+            while (bundle.length < Math.min(n, preds.length)) {
+                const chosen = new Set(preds[next].numbers);
+                bundle.push(preds[next]);
+                cost[next] = Infinity;
+                preds.forEach((p, i) => { cost[i] += BOTH_WIN[p.numbers.filter(v => chosen.has(v)).length]; });
+                next = cost.indexOf(Math.min(...cost));
+            }
+            return bundle;
+        }
+        // 한 장이라도 3개 이상(5등 이상) 맞을 확률. 당첨번호가 될 수 있는 8,145,060가지를 모두 센다.
+        function chanceOfAny(tickets) {
+            const holders = Array.from({ length: 46 }, (_, v) => tickets.flatMap((t, i) => t.includes(v) ? [i] : []));
+            const matched = new Uint8Array(tickets.length);
+            const ways = (n, k) => { let r = 1; for (let i = 0; i < k; i++) r = r * (n - i) / (i + 1); return r; };
+            let wins = 0;
+            (function draw(from, left) {
+                for (let v = from; v <= 46 - left; v++) {
+                    let won = false;
+                    for (const i of holders[v]) if (++matched[i] === 3) won = true;
+                    if (won) wins += ways(45 - v, left - 1);  // 이미 당첨이면 나머지 번호는 무엇이든 된다.
+                    else if (left > 1) draw(v + 1, left - 1);
+                    for (const i of holders[v]) matched[i]--;
+                }
+            })(1, 6);
+            return wins / 8145060;
+        }
+        function pickBundle(n) {
+            // 전형성을 계산하지 않은 조합은 극단 조합을 거르기 전 방식으로 뽑힌 것이라 묶음에 넣지 않는다.
+            const found = matchingCards().filter(p => typeof p.confidence === 'number');
+            const note = document.getElementById('bundleNote');
+            if (found.length < n) {
+                showAllCards();
+                note.innerHTML = '<p>' + (cardView.picked.size ? '고른 번호가 든 조합이 ' : '발행한 조합이 ') + found.length + '장뿐입니다.</p>';
+                return;
+            }
+            // 덜 몰리는 절반에서 고른다. 장수에 비해 목록이 짧으면 겹침을 줄이는 쪽이 먼저라 전부에서 고른다.
+            const quiet = found.filter(p => p.crowding).sort((a, b) => a.crowding - b.crowding).slice(0, Math.ceil(found.length / 2));
+            const bundle = leastShared(quiet.length >= 40 * n ? quiet : found, n);
+            cardView.bundle = bundle;
+            cardView.shown = n;
+            renderCards();
+            const lines = bundle.map(p => p.numbers.join(', ')).join('\\n');
+            const crowd = bundle.every(p => p.crowding) ? Math.round(bundle.reduce((sum, p) => sum + p.crowding, 0) / n * 100) : null;
+            note.innerHTML = '<p id="bundleChance">확률을 세는 중...</p><div class="pick-row">' +
+                '<button class="btn" data-numbers="' + escapeHtml(lines) + '" data-label="' + n + '장" onclick="copyNumbers(this)">' + n + '장 모두 복사</button>' +
+                '<button class="btn" onclick="showAllCards()">전체 보기</button></div>';
+            // 세는 데 잠깐 걸리므로 고른 번호를 먼저 그린다.
+            setTimeout(() => {
+                const chance = chanceOfAny(bundle.map(p => p.numbers));
+                const line = document.getElementById('bundleChance');
+                if (cardView.bundle !== bundle || !line) return;
+                line.innerHTML = '<b>' + n + '장 중 한 장이라도 5등 이상일 확률은 ' + (chance * 100).toFixed(1) + '%</b>입니다. 아무렇게나 고른 ' + n + '장은 ' +
+                    ((1 - Math.pow(1 - 194130 / 8145060, n)) * 100).toFixed(1) + '%입니다. 1등 확률은 어떤 ' + n + '장이든 같습니다.' +
+                    (crowd ? ' 이 묶음의 몰림은 평균 ' + crowd + '%입니다.' : '');
+            }, 50);
+        }
+        function showAllCards() {
+            cardView.bundle = null;
+            cardView.shown = CARD_PAGE;
+            renderCards();
+        }
+        // 1등 총액은 함께 당첨된 게임끼리 나눈다. 세금은 구입비 1,000원을 뺀 금액에서 3억 원까지 22%, 넘는 부분 33%이고 200만 원까지는 없다.
+        function afterTax(prize) {
+            const income = prize - 1000;
+            return income <= 2e6 ? prize : prize - 0.22 * Math.min(income, 3e8) - 0.33 * Math.max(income - 3e8, 0);
+        }
+        function prizeHtml(last) {
+            const s = last && last.statistics;
+            if (!s || !s.first_winners || !s.first_prize) return '';
+            const total = s.first_winners * s.first_prize, eok = won => (won / 1e8).toFixed(1) + '억 원';
+            const rows = [...new Set([5, 10, s.first_winners, 20, 30])].sort((a, b) => a - b).map(n =>
+                '<tr' + (n === s.first_winners ? ' class="now"' : '') + '><td>' + n + '게임' + (n === s.first_winners ? ' (지난 회차)' : '') + '</td><td>' +
+                eok(total / n) + '</td><td>' + eok(afterTax(total / n)) + '</td></tr>').join('');
+            return '<details class="disc" style="margin-top:14px;"><summary>1등이면 얼마를 받나</summary><div class="disc-body">' +
+                '<p class="policy-note">1등 당첨금은 함께 당첨된 게임 수로 나눕니다. 지난 ' + escapeHtml(last.round) + '회 1등 총액 ' + eok(total) + '을 기준으로 계산했습니다.</p>' +
+                '<table class="data-table compact prize-table"><thead><tr><th>1등 게임 수</th><th>한 게임이 받는 돈</th><th>세금 뗀 뒤</th></tr></thead><tbody>' + rows + '</tbody></table></div></details>';
         }
         function shuffleCards() {
             const a = cardView.order;
@@ -2624,6 +2748,7 @@ HTML_TEMPLATE_V2 = """
                 [a[i], a[j]] = [a[j], a[i]];
             }
             cardView.shown = CARD_PAGE;
+            cardView.bundle = null;
             document.getElementById('predictionsSummary').textContent = '섞은 순서';
             renderCards();
         }
@@ -2637,7 +2762,7 @@ HTML_TEMPLATE_V2 = """
                 done = document.execCommand('copy');
                 box.remove();
             }
-            toast(done ? '번호를 복사했습니다' : '복사하지 못했습니다', text, done ? 'ok' : 'warn');
+            toast(done ? '번호를 복사했습니다' : '복사하지 못했습니다', btn.dataset.label || text, done ? 'ok' : 'warn');
         }
 
         function renderLogTable(preds, win) {
@@ -2725,15 +2850,17 @@ HTML_TEMPLATE_V2 = """
                     for (let r = 1; r <= 5; r++) mine[r] = (rankCounts[r] / total * 100).toFixed(4);
                     const labels = { 1: '1등', 2: '2등', 3: '3등', 4: '4등', 5: '5등' };
                     let rrows = '';
+                    const kinds = ws.first_types;
+                    if (kinds) labels[1] += ' (자동 ' + kinds.auto + ' · 수동 ' + kinds.manual + (kinds.semi ? ' · 반자동 ' + kinds.semi : '') + ')';
                     [1, 2, 3, 4, 5].forEach(r => {
                         rrows += '<tr><td>' + labels[r] + '</td><td style="text-align:right;font-family:var(--font-mono);">' +
-                            (s[['first', 'second', 'third', 'fourth', 'fifth'][r - 1] + '_winners'] || 0).toLocaleString() + '명</td>' +
+                            (s[['first', 'second', 'third', 'fourth', 'fifth'][r - 1] + '_winners'] || 0).toLocaleString() + '</td>' +
                             '<td style="text-align:right;font-family:var(--font-mono);">' + off[r] + '%</td>' +
                             '<td style="text-align:right;font-family:var(--font-mono);color:var(--good);">' + mine[r] + '%</td></tr>';
                     });
                     document.getElementById('officialBody').innerHTML =
                         '<div class="table-scroll" style="max-height:none;"><table class="data-table"><thead><tr>' +
-                        '<th>등수</th><th style="text-align:right;">공식 당첨자</th><th style="text-align:right;">공식 확률</th><th style="text-align:right;">내 예측 비율</th>' +
+                        '<th>등수</th><th style="text-align:right;">당첨 게임 수</th><th style="text-align:right;">공식 확률</th><th style="text-align:right;">내 예측 비율</th>' +
                         '</tr></thead><tbody>' + rrows + '</tbody></table></div>' +
                         '<div style="margin-top:10px;font-size:12px;color:var(--muted);">총 판매 ' + g.toLocaleString() + '게임 기준 · 내 예측 ' + total + '세트의 등수 분포 비교</div>';
                 } else {

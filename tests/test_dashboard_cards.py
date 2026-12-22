@@ -58,6 +58,68 @@ process.stdout.write(JSON.stringify(seen));
     assert out["log"] is False  # 접혀 있는 기록 표는 펼치기 전까지 그리지 않는다.
 
 
+LIST_PAGE = """
+const made = {}; const document = {getElementById: id => made[id] = made[id] || {}};
+const escapeHtml = String, ballHtml = String, prettySource = String, setTimeout = run => run();
+const filterChip = () => 'chip-ok', renderInsights = () => {};
+let seed = 7; const dice = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+const ticket = () => { const t = new Set(); while (t.size < 6) t.add(1 + Math.floor(dice() * 45)); return [...t].sort((a, b) => a - b); };
+"""
+
+
+@needs_node
+def test_a_bundle_shares_few_numbers_and_shows_its_exact_chance():
+    out = run_page_script("function displayWeekPredictions(data)", "// 성과/공식통계 비교", LIST_PAGE, """
+const all = Array.from({length: 500}, (_, i) => ({numbers: ticket(), crowding: 0.8 + i % 50 / 100, confidence: 0.9, source: 'ExtremePool'}));
+displayWeekPredictions({all_predictions: all});
+const seen = {offered: made.predictionsContent.innerHTML.includes('묶음 고르기'), label: made.predictionsContent.innerHTML.includes('몰림 80% · 전형성 89')};
+const cards = () => (made.cardGrid.innerHTML.match(/class="pred-card"/g) || []).length;
+pickBundle(5); const first = cardView.bundle;
+seen.cards = cards(); seen.numbers = new Set(first.flatMap(p => p.numbers)).size; seen.crowd = Math.max(...first.map(p => p.crowding));
+seen.count = made.pickCount.textContent; seen.chance = made.bundleChance.innerHTML; seen.note = made.bundleNote.innerHTML;
+pickBundle(5); seen.another = cardView.bundle.some(p => !first.includes(p));
+pickBundle(20); seen.twenty = [cards(), new Set(cardView.bundle).size];
+showAllCards(); seen.all = [cards(), made.bundleNote.innerHTML, made.pickCount.textContent];
+toggleNumber({setAttribute: () => {}}, 7); pickBundle(5); seen.picked = cardView.bundle.every(p => p.numbers.includes(7));
+cardView.picked = new Set([1, 2, 3, 4, 5]); pickBundle(5); seen.short = [made.bundleNote.innerHTML, cardView.bundle];
+cardView.order.forEach(p => { p.confidence = null; }); cardView.picked = new Set(); pickBundle(5); seen.old = made.bundleNote.innerHTML;
+process.stdout.write(JSON.stringify(seen));
+""")
+    assert out["offered"] and out["label"]
+    assert (out["cards"], out["numbers"], out["count"]) == (5, 30, "고른 묶음 5장")
+    assert out["crowd"] <= 1.05  # 덜 몰리는 절반에서 고른다.
+    assert "11.9%" in out["chance"] and "11.4%" in out["chance"] and "1등 확률은 어떤 5장이든 같습니다" in out["chance"]
+    assert out["note"].count("\n") == 4 and "5장 모두 복사" in out["note"]
+    assert out["another"] and out["twenty"] == [20, 20]
+    assert out["all"] == [12, "", "500장"]
+    assert out["picked"] and "장뿐입니다" in out["short"][0] and out["short"][1] is None
+    assert "발행한 조합이 0장뿐" in out["old"]  # 극단 조합을 거르기 전 방식의 조합은 묶음에 넣지 않는다.
+
+
+@needs_node
+def test_chance_of_a_bundle_is_counted_exactly():
+    out = run_page_script("function displayWeekPredictions(data)", "// 성과/공식통계 비교", LIST_PAGE, """
+const base = [1, 2, 3, 4, 5, 6], both = shared => [...base.slice(0, shared), 40, 41, 42, 43, 44, 45].slice(0, 6);
+process.stdout.write(JSON.stringify({one: chanceOfAny([base]) * 8145060, table: BOTH_WIN,
+  pairs: BOTH_WIN.map((_, s) => Math.round(2 * 194130 - chanceOfAny([base, both(s)]) * 8145060))}));
+""")
+    assert out["one"] == pytest.approx(194130)
+    assert out["pairs"] == out["table"]  # 두 장이 함께 맞는 추첨 수를 확률 계산이 그대로 재현한다.
+
+
+@needs_node
+def test_prize_table_divides_the_last_total_and_takes_off_tax():
+    out = run_page_script("function displayWeekPredictions(data)", "// 성과/공식통계 비교", LIST_PAGE, """
+process.stdout.write(JSON.stringify([prizeHtml({round: 1255, statistics: {first_winners: 14, first_prize: 2038660849}}),
+  prizeHtml({error: true}), prizeHtml(null), afterTax(2001000), Math.round(afterTax(2038660849))]));
+""")
+    table, missing, none, untaxed, taxed = out
+    assert "<td>5게임</td><td>57.1억 원</td><td>38.6억 원</td>" in table
+    assert '<tr class="now"><td>14게임 (지난 회차)</td><td>20.4억 원</td><td>14.0억 원</td>' in table
+    assert "1255회 1등 총액 285.4억 원" in table and (missing, none) == ("", "")
+    assert untaxed == 2001000 and taxed == 2038660849 - round(0.22 * 3e8 + 0.33 * (2038659849 - 3e8))
+
+
 @needs_node
 def test_removed_patterns_show_wins_totals_and_what_was_kept():
     pool = {"round": 1255, "total": 8145060, "kept": 1500000, "never_seen_removed": 1397, "patterns": [
@@ -172,3 +234,42 @@ const loadSystemMetrics = () => new Promise(done => waiting.push(done));
 
 def test_reading_the_page_repeatedly_is_not_blocked(client):
     assert {client.get("/api/filter-criteria").status_code for _ in range(30)} == {200}
+
+
+def test_upcoming_round_carries_crowding_and_the_last_official_result(monkeypatch, tmp_path):
+    from src.core import popularity
+
+    predictions, lotto = tmp_path / "p.db", tmp_path / "l.db"
+    with sqlite3.connect(predictions) as conn:
+        conn.execute("CREATE TABLE predictions (id INTEGER PRIMARY KEY, round INTEGER, set_number INTEGER, numbers TEXT, "
+                     "confidence REAL, source TEXT, prediction_date TEXT)")
+        conn.executemany("INSERT INTO predictions (round, set_number, numbers, confidence, source, prediction_date) "
+                         "VALUES (?, ?, ?, 0.9, 's', '2026-12-20T10:00:00+09:00')",
+                         [(11, 1, "1,2,3,4,5,6"), (11, 2, "7,8,9"), (10, 1, "1,2,3,4,5,6")])
+    with sqlite3.connect(lotto) as conn:
+        conn.execute("CREATE TABLE lotto_numbers (round INTEGER, numbers TEXT, bonus_number INTEGER, draw_date TEXT)")
+        conn.execute("INSERT INTO lotto_numbers VALUES (10, '4,14,16,23,31,45', 27, '2026-12-19')")
+        ranks = ", ".join(f"{r}_winners, {r}_prize" for r in ("first", "second", "third", "fourth", "fifth"))
+        conn.execute(f"CREATE TABLE lotto_statistics (round INTEGER, {ranks}, total_sales)")
+        conn.execute("INSERT INTO lotto_statistics VALUES (10, 14, 2038660849, 80, 1, 3000, 1, 160000, 50000, 2700000, 5000, "
+                     "118753945000)")
+    monkeypatch.setattr(popularity, "load_model", lambda: {
+        "constant": 0.9, "coefficients": [0.0] * popularity.WIDTH, "trained_until": 1255})
+    board = dash.EnhancedLottoDashboard()
+    monkeypatch.setattr(board, "predictions_db_path", str(predictions))
+    monkeypatch.setattr(board, "lotto_db_path", str(lotto))
+    data = board.get_week_predictions(11)
+    assert [p.get("crowding") for p in data["all_predictions"]] == [0.9, None]  # 번호가 모자란 줄에는 붙이지 않는다.
+    assert data["previous_statistics"]["statistics"]["first_prize"] == 2038660849
+    assert data["previous_statistics"]["first_types"] is None  # 아직 칸이 없는 DB도 읽는다.
+    drawn = board.get_week_predictions(10)
+    assert "crowding" not in drawn["all_predictions"][0] and drawn["previous_statistics"] is None
+    with sqlite3.connect(lotto) as conn:
+        for name in ("first_auto", "first_manual", "first_semi"):
+            conn.execute(f"ALTER TABLE lotto_statistics ADD COLUMN {name} INTEGER")
+    assert board.get_winning_statistics(10)["first_types"] is None
+    with sqlite3.connect(lotto) as conn:
+        conn.execute("UPDATE lotto_statistics SET first_auto=10, first_manual=4, first_semi=0")
+    assert board.get_winning_statistics(10)["first_types"] == {"auto": 10, "manual": 4, "semi": 0}
+    monkeypatch.setattr(popularity, "load_model", lambda: None)
+    assert "crowding" not in board.get_week_predictions(11)["all_predictions"][0]
