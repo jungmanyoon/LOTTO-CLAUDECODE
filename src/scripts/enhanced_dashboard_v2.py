@@ -3560,7 +3560,10 @@ HTML_TEMPLATE_V2 = """
                     stopGenSkeleton();
                     toast('지금은 새 예측을 만들지 않습니다', why, 'warn');
                     if (document.getElementById('roundSelect').value) await loadWeekData();
-                    else setState('predictionsContent', 'empty', why);  // 회차 목록을 받지 못한 화면에서 눌렀다.
+                    else {  // 회차 목록을 받지 못한 화면에서 눌렀다.
+                        setStatus('error', '회차 데이터 없음');
+                        setState('predictionsContent', 'empty', why);
+                    }
                     return;
                 }
                 if (!res.ok) {

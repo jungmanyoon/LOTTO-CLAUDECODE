@@ -60,7 +60,7 @@ def test_pool_skips_never_seen_tickets_and_refills_to_the_requested_size():
 @pytest.fixture
 def predictor(monkeypatch):
     monkeypatch.delenv("LOTTO_GLOBAL_COVER", raising=False)
-    monkeypatch.setattr(ExtremenessPoolPredictor, "SPREAD_CANDIDATES", 6000)
+    monkeypatch.setattr(ExtremenessPoolPredictor, "SPREAD_CANDIDATES", 600)
     monkeypatch.setattr("src.core.popularity.load_model", lambda cutoff: None)  # 몰림으로 좁히기는 따로 시험한다.
     result = ExtremenessPoolPredictor(SimpleNamespace(get_all_numbers=lambda: []), target_K=20000)
     result._pool_combos = np.unique(random_tickets(20000, 3), axis=0).astype(np.int8)
@@ -78,18 +78,14 @@ def test_issued_tickets_steer_the_next_batch_to_uncovered_draws(predictor, monke
     assert shared_win_cost(chosen, issued).max() <= limit < shared_win_cost(ignored, issued).mean()
 
 
-@pytest.mark.parametrize("issued,expected", [(None, None), ([[1, 2, 3, 4, 5, 6]], 6000)])
-def test_only_issued_tickets_narrow_the_candidates(predictor, monkeypatch, issued, expected):
-    seen = []
-    original = DiversitySelector.select_prize_portfolio
-
-    def spy(self, pool, **kwargs):
-        seen.append(len(pool))
-        return original(self, pool, **kwargs)
-
-    monkeypatch.setattr(DiversitySelector, "select_prize_portfolio", spy)
-    assert len(predictor.predict(prior_tickets=issued)) == 5
-    assert seen == [expected or len(predictor._pool_combos)]
+@pytest.mark.parametrize("count", [0, 600])
+def test_every_seed_draws_another_part_of_the_pool(predictor, count):
+    """발행이 쌓여도 seed 가 다르면 다른 번호가 나온다. 기록이 따로인 화면 서버와 매시 작업이 같은 번호를 내지 않게 한다."""
+    issued = predictor._pool_combos[:count].tolist()
+    draw = lambda seed: [tuple(p["numbers"]) for p in predictor.predict(prior_tickets=issued, seed=seed)]
+    batches = [draw(seed) for seed in range(6)]
+    assert all(len({n for t in batch for n in t}) == 30 for batch in batches)
+    assert len({t for batch in batches for t in batch}) >= 25 and draw(3) == batches[3]
 
 
 def test_batch_stays_disjoint_when_the_nearest_candidates_share_a_number(predictor, monkeypatch):

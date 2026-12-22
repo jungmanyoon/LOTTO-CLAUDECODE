@@ -277,7 +277,7 @@ const run = async (reply, moved, drawn) => { seen.length = 0; answer = reply; lo
     assert out["bad"] == "알림: 예측 생성 실패 / 생성 실패 / 화면: 실패"
     assert (out["badMoved"], out["cut"]) == ("알림: 예측 생성 실패", "알림: 오류 발생")  # 옮겨 간 화면은 덮지 않는다.
     assert out["shut"] == "알림: 지금은 새 예측을 만들지 않습니다 / 1255회 열기"
-    assert out["unlisted"] == "알림: 지금은 새 예측을 만들지 않습니다 / 화면: 판매 마감"  # 회차 목록이 없어도 만드는 중 화면에 멈추지 않는다.
+    assert out["unlisted"] == "알림: 지금은 새 예측을 만들지 않습니다 / 회차 데이터 없음 / 화면: 판매 마감"  # 회차 목록이 없어도 만드는 중 화면에 멈추지 않는다.
     assert "화면: 알 수 없는 오류" in out["odd"] and out["button"] == {"textContent": "새 예측", "disabled": False}
 
 

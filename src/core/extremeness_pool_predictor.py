@@ -29,7 +29,9 @@ TOTAL_COMBINATIONS = 8_145_060  # C(45, 6)
 class ExtremenessPoolPredictor:
     """극단 제거 풀 + 5장 다양성 예측 (main.py 통합용 어댑터)."""
 
-    SPREAD_CANDIDATES = 30_000  # 선택기가 한 번에 견주는 후보 수
+    # 매번 후보의 이만큼만 무작위로 뽑고, 그중 이미 나간 표와 덜 겹치는 6천 개를 선택기가 견준다.
+    DRAW_SHARE = 0.2
+    SPREAD_CANDIDATES = 6_000
     # 후보 가운데 사람들이 덜 사는 쪽 이만큼에서만 발행하고, 선택 점수에 '덜 몰림'을 이 무게로 섞는다(전형성은 1).
     # 950장을 발행해 견주면 60%까지는 발행 분산이 그대로다. 더 좁히면 이득은 조금 늘지만 번호가 쏠린다.
     QUIET_SHARE = 0.6
@@ -921,24 +923,28 @@ class ExtremenessPoolPredictor:
 
         # 전역 커버(이미 발행한 조합이 덮은 트리플을 피하기). 킬 스위치: LOTTO_GLOBAL_COVER=0
         prior_triples = reserve = None
-        pool, quality = self._quiet_pool()
         if issued and os.environ.get('LOTTO_GLOBAL_COVER', '1') != '0':
             prior_triples = set()
             for ticket in issued:
                 prior_triples.update(combo_triples(ticket))
             self.logger.info(f"[극단풀] 전역 커버 적용: 기발행 {len(issued)}장이 덮은 "
                              f"3번호묶음 {len(prior_triples):,}개(전체 14,190) 회피")
-            # 풀 전체를 훑어 발행분과 덜 겹치는 조합만 후보로 넘긴다. 무작위 3만 개만 보면
-            # 발행이 쌓일수록 이미 덮은 영역을 다시 고른다(실제 450장 뒤에 200장을 더한 결과로 확인).
-            # 후보를 더 줄이면 분산은 조금 늘지만 5장이 서로 겹치는 묶음이 생긴다(3만 개 2.5%, 5천 개 15%).
-            size = self.SPREAD_CANDIDATES
-            if len(pool) > size:
-                cost = shared_win_cost(pool, sorted(issued)) + np.random.default_rng(seed).random(len(pool))
-                nearest = np.sort(np.argpartition(cost, size - 1)[:size])
-                # 덜 겹치는 후보는 적게 나간 번호 몇 개에 쏠려(실제 455장 뒤 93%) 서로 안 겹치는 5장이 그 안에 없을 수 있다.
-                # 그때 모자란 장을 채울 수 있게 전체 후보도 넘긴다.
-                reserve = pool, quality, cost
-                pool, quality = pool[nearest], quality[nearest]
+
+        pool, quality = self._quiet_pool()
+        size = self.SPREAD_CANDIDATES
+        if len(pool) > size:
+            # 후보 전체에서 덜 겹치는 것을 고르면 발행이 쌓인 뒤에는 seed 와 상관없이 같은 5장이 나온다(실제 455장 뒤 10번 모두 같았다).
+            # 화면 서버와 매시 작업은 기록이 따로라 서로 같은 번호를 내게 되므로, 매번 다른 일부에서 고른다.
+            generator = np.random.default_rng(seed)
+            some = np.sort(generator.choice(len(pool), max(size, int(len(pool) * self.DRAW_SHARE)), replace=False))
+            pool, quality, cost = pool[some], quality[some], generator.random(len(some))
+            if prior_triples is not None:
+                cost += shared_win_cost(pool, sorted(issued))
+            nearest = np.sort(np.argpartition(cost, size - 1)[:size])
+            # 덜 겹치는 후보는 적게 나간 번호 몇 개에 쏠려(실제 455장 뒤 93%) 서로 안 겹치는 5장이 그 안에 없을 수 있다.
+            # 그때 모자란 장을 채울 수 있게 뽑은 후보를 모두 넘긴다.
+            reserve = pool, quality, cost
+            pool, quality = pool[nearest], quality[nearest]
 
         selector = DiversitySelector(number_weights=weights)
         tickets, portfolio_summary = selector.select_prize_portfolio(
