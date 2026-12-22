@@ -62,8 +62,20 @@ def missing_rounds(limit=None):
     return out[:limit] if limit else out
 
 
+def types_missing() -> bool:
+    """1등 자동, 수동, 반자동 수를 아직 채우지 않은 회차가 있는지. 공식 자료는 262회부터 있다."""
+    with sqlite3.connect(DB) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(lotto_statistics)")}
+        unknown = "AND first_auto IS NULL" if "first_auto" in columns else ""
+        return conn.execute(
+            f"SELECT 1 FROM lotto_statistics WHERE round >= 262 AND first_winners > 0 {unknown} LIMIT 1"
+        ).fetchone() is not None
+
+
 def fetch_all_stats():
     """전체 회차를 한 번에 받아 회차별 통계 dict 로 반환(단건 반복보다 훨씬 가볍다)."""
+    from src.data_collector import first_prize_types
+
     resp = requests.get(f'{API}?srchLtEpsd=all', headers=HEADERS, timeout=30)
     resp.raise_for_status()
     out = {}
@@ -84,6 +96,7 @@ def fetch_all_stats():
             'fifth_winners': item.get('rnk5WnNope', 0) or 0,
             'fifth_prize': item.get('rnk5WnAmt', 0) or 0,
             'total_sales': int(total_sales),
+            **first_prize_types(item),
         }
     return out
 
@@ -99,11 +112,13 @@ def backfill_missing(limit=None, quiet=False) -> int:
         quiet: True면 누락이 없을 때 조용히 넘어간다(정기 실행용)
     """
     todo = missing_rounds(limit)
-    if not todo:
+    types = types_missing()
+    if not todo and not types:
         if not quiet:
             log.info("채울 통계가 없습니다(모든 회차 보유).")
         return 0
-    log.info(f"통계 누락 {len(todo)}개 회차: {todo[:6]}{' ...' if len(todo) > 6 else ''}")
+    if todo:
+        log.info(f"통계 누락 {len(todo)}개 회차: {todo[:6]}{' ...' if len(todo) > 6 else ''}")
 
     t0 = time.time()
     stats = fetch_all_stats()
@@ -133,6 +148,8 @@ def backfill_missing(limit=None, quiet=False) -> int:
             log.warning(f"  {rnd}회 저장 실패: {e}")
             skipped += 1
 
+    if types:
+        log.info(f"1등 자동·수동·반자동 수를 {db.fill_first_types(stats)}개 회차에 채웠습니다")
     log.info(f"완료: 저장 {ok}개 / 건너뜀 {skipped}개")
     return ok
 

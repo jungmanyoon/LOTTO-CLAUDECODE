@@ -99,3 +99,38 @@ def test_statistics_without_prizes_are_collected_again(database, monkeypatch):
     monkeypatch.setattr(backfill, "fetch_all_stats", lambda: {1: {"total_sales": 1000, "third_prize": 1328049}})
     assert ensure_statistics(1) is True and backfill.missing_rounds() == []
     assert database.get_statistics(1)["third_prize"] == 1328049
+
+
+def test_first_prize_types_are_saved_and_filled_in_for_older_rounds(database, monkeypatch):
+    """1등 게임이 자동인지 수동인지. 몰림 추정이 우연을 배웠는지 볼 때 자동 1등과 견준다."""
+    from src.data_collector import DataCollector, first_prize_types
+    from src.scripts import backfill_winning_statistics as backfill
+
+    item = {"rnk1WnNope": 14, "winType1": 10, "winType2": 4, "winType3": 0, "wholEpsdSumNtslAmt": 1000, "rnk3WnAmt": 1}
+    assert first_prize_types(item) == {"first_auto": 10, "first_manual": 4, "first_semi": 0}
+    unknown = {"first_auto": None, "first_manual": None, "first_semi": None}
+    assert first_prize_types({"rnk1WnNope": 3, "winType1": 0, "winType2": 0, "winType3": 0}) == unknown
+    assert first_prize_types({"rnk1WnNope": 14}) == unknown
+    assert DataCollector()._parse_statistics_from_api(item)["first_manual"] == 4
+
+    monkeypatch.setattr(backfill, "DB", database.db_path)
+    for number in (261, 262, 263):
+        database.insert_numbers_with_bonus(number, [1, 2, 3, 4, 5, 6], 7, "2026-01-03")
+        database.insert_statistics(number, {"first_winners": 14, "total_sales": 1000, "third_prize": 1})
+    asked = []
+    full = {n: {"first_winners": 14, "total_sales": 1000, "third_prize": 1, **first_prize_types(item)} for n in (262, 263)}
+    monkeypatch.setattr(backfill, "fetch_all_stats", lambda: asked.append(1) or {261: unknown, **full})
+    assert backfill.types_missing() and backfill.backfill_missing(quiet=True) == 0
+    with sqlite3.connect(database.db_path) as conn:
+        assert conn.execute("SELECT round, first_auto, first_manual, first_semi FROM lotto_statistics "
+                            "ORDER BY round").fetchall() == [(261, None, None, None), (262, 10, 4, 0), (263, 10, 4, 0)]
+    assert not backfill.types_missing() and backfill.backfill_missing(quiet=True) == 0 and asked == [1]
+
+
+def test_opening_the_database_does_not_change_its_tables(database):
+    """매시 발행은 읽기만 한다. 여는 것만으로 표가 바뀌면 커밋하지 않은 DB가 작업 폴더에 남는다."""
+    with sqlite3.connect(database.db_path) as conn:
+        before = conn.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
+    type(database)(database.db_path).get_statistics(1)
+    with sqlite3.connect(database.db_path) as conn:
+        assert conn.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall() == before

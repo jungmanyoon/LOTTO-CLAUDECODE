@@ -13,6 +13,17 @@ class DrawSyncError(RuntimeError):
     """Official draw data could not be synchronized in the current cycle."""
 
 
+def first_prize_types(item: Dict) -> Dict[str, Optional[int]]:
+    """공식 응답에서 1등 게임의 자동, 수동, 반자동 수를 꺼낸다. 합이 1등 게임 수와 다르면 모르는 것으로 둔다.
+
+    자동 1등은 번호를 기계가 고르므로 사람들이 몰리는 정도와 무관하다. 몰림 추정을 검사할 때 비교 기준이 된다.
+    262회 전에는 항목이 모두 0이라 1등이 있던 회차는 비워 둔다.
+    """
+    counts = [item.get(f'winType{kind}') for kind in (1, 2, 3)]
+    known = all(type(count) is int for count in counts) and sum(counts) == item.get('rnk1WnNope')
+    return dict(zip(('first_auto', 'first_manual', 'first_semi'), counts if known else (None, None, None)))
+
+
 class DataCollector:
     def __init__(self, db_manager=None, meta_manager=None, lotto_numbers_db=None):
         self.db_manager = db_manager
@@ -303,7 +314,8 @@ class DataCollector:
                 'fourth_prize': item.get('rnk4WnAmt', 0),
                 'fifth_winners': item.get('rnk5WnNope', 0),
                 'fifth_prize': item.get('rnk5WnAmt', 0),
-                'total_sales': total_sales
+                'total_sales': total_sales,
+                **first_prize_types(item)
             }
             return statistics
         except Exception as e:

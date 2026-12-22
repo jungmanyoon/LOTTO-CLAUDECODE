@@ -322,6 +322,26 @@ class LottoNumbersDB(BaseDatabase):
 
     # ============ 당첨 통계 관련 메서드 ============
 
+    @staticmethod
+    def _add_type_columns(cursor) -> None:
+        """1등 게임의 자동, 수동, 반자동 수를 적는 칸. 쓰기 직전에만 만들어 읽기만 하는 작업이 DB 파일을 바꾸지 않게 한다."""
+        columns = {column[1] for column in cursor.execute('PRAGMA table_info(lotto_statistics)').fetchall()}
+        for name in ('first_auto', 'first_manual', 'first_semi'):
+            if name not in columns:
+                cursor.execute(f'ALTER TABLE lotto_statistics ADD COLUMN {name} INTEGER')
+
+    def fill_first_types(self, statistics: Dict[int, Dict[str, Any]]) -> int:
+        """이미 저장된 회차에 1등 자동, 수동, 반자동 수만 채운다. 채운 회차 수를 돌려준다."""
+        rows = [(s['first_auto'], s['first_manual'], s['first_semi'], round_num)
+                for round_num, s in statistics.items() if s.get('first_auto') is not None]
+        with self._create_connection() as conn:
+            cursor = conn.cursor()
+            self._add_type_columns(cursor)
+            cursor.executemany("""UPDATE lotto_statistics SET first_auto = ?, first_manual = ?, first_semi = ?
+                                  WHERE round = ? AND first_auto IS NULL""", rows)
+            conn.commit()
+            return cursor.rowcount
+
     def insert_statistics(self, round_num: int, statistics: Dict[str, Any]) -> bool:
         """당첨 통계 데이터 삽입
 
@@ -334,6 +354,7 @@ class LottoNumbersDB(BaseDatabase):
                 - fourth_winners, fourth_prize: 4등 당첨자 수, 당첨금
                 - fifth_winners, fifth_prize: 5등 당첨자 수, 당첨금
                 - total_sales: 총 판매액
+                - first_auto, first_manual, first_semi: 1등 게임의 자동, 수동, 반자동 수(모르면 없음)
 
         Returns:
             bool: 삽입 성공 여부
@@ -341,12 +362,13 @@ class LottoNumbersDB(BaseDatabase):
         try:
             with self._create_connection() as conn:
                 cursor = conn.cursor()
+                self._add_type_columns(cursor)
                 cursor.execute('''
                     INSERT OR REPLACE INTO lotto_statistics
                     (round, first_winners, first_prize, second_winners, second_prize,
                      third_winners, third_prize, fourth_winners, fourth_prize,
-                     fifth_winners, fifth_prize, total_sales, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                     fifth_winners, fifth_prize, total_sales, first_auto, first_manual, first_semi, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ''', (
                     round_num,
                     statistics.get('first_winners', 0),
@@ -359,7 +381,10 @@ class LottoNumbersDB(BaseDatabase):
                     statistics.get('fourth_prize', 0),
                     statistics.get('fifth_winners', 0),
                     statistics.get('fifth_prize', 0),
-                    statistics.get('total_sales', 0)
+                    statistics.get('total_sales', 0),
+                    statistics.get('first_auto'),
+                    statistics.get('first_manual'),
+                    statistics.get('first_semi')
                 ))
                 conn.commit()
                 logging.info(f"회차 {round_num} 당첨 통계 저장 완료")
