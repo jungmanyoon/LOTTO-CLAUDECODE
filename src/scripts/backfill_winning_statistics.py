@@ -12,8 +12,7 @@
  2) 총 판매액을 구 필드명(totSelAmt)에서 읽고 있었는데 현행 API에는 그 필드가 없다.
 둘 다 수정했고, 이 스크립트는 그 이전에 누락된 과거 회차를 소급해서 채운다.
 
-기존 fetch_missing_statistics()는 레거시 HTML 페이지를 파싱하는데 그 경로는 이미
-동작하지 않으므로(meta[name=description] 제거됨) 새 API를 쓴다.
+레거시 HTML 페이지는 이미 동작하지 않으므로(meta[name=description] 제거됨) 새 API를 쓴다.
 
 사용:
   python src/scripts/backfill_winning_statistics.py            # 누락분 전체

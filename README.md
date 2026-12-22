@@ -126,7 +126,7 @@ python src/scripts/clear_model_cache.py
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-**핵심 데이터 흐름**: 데이터 수집 → 과거 발생률 갱신 → 지정한 미출현·희귀 조건으로 전체 후보 제외 → 점수·분산 선택 → 실제 손실·당첨 성적 기록
+**핵심 데이터 흐름**: 데이터 수집 → 전체 814만 조합에 극단성 점수 계산 → 극단적인 조합부터 제외하고 150만 개만 유지 → 번호가 겹치지 않게 5장 선택 → 실제 당첨 성적 기록
 
 📖 **상세 아키텍처**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
@@ -403,10 +403,12 @@ python src/scripts/kill_db_locks.py
 | 파일 | 용도 |
 |------|------|
 | `config.yaml` | 시스템 설정 (워커, 배치 크기, 메모리) |
-| `configs/historical_filter_policy.yaml` | 현재 운영 정책·발생률 임계값 |
+| `configs/extremeness_pool_policy.json` | 현재 운영 방식의 후보 수 K (새 회차마다 자동 재확인) |
+| `configs/extremeness_weights.json` | 극단성 점수의 최적화 가중치 |
+| `configs/historical_filter_policy.yaml` | 이력 필터 방식 설정 (`LOTTO_POOL_MODE=historical_filters` 일 때만) |
 | `configs/adaptive_filter_config.yaml` | 이전 개별 필터 경로 설정 |
 
-현재 발생률 제외 기준은 `historical_filter_policy.yaml`에서 변경합니다.
+기본 방식은 점수가 극단적인 조합부터 제외합니다. 발생률 제외 기준은 이력 필터 방식을 켰을 때만 `historical_filter_policy.yaml`에서 바꿉니다.
 
 ## 📝 라이선스
 

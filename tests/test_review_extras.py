@@ -25,7 +25,8 @@ def test_legacy_monitor_control_flow(causal, skip, expected):
     report = dash.return_value.generate_comprehensive_report
     report.return_value = {}
     args = SimpleNamespace(monitoring=True, auto_improve=True, skip_backtest=skip, ml_only=False)
-    scope = dict(args=args, _causal_pool_mode=causal, PerformanceDashboard=dash, db_manager=Mock(), logging=logging)
+    scope = dict(args=args, _causal_pool_mode=causal, _fast_extreme=False, PerformanceDashboard=dash,
+                 db_manager=Mock(), logging=logging)
     exec(compile(ast.Module(body=[branch], type_ignores=[]), "<monitoring>", "exec"), scope)
     assert report.call_count == expected
     if expected:

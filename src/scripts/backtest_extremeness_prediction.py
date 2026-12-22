@@ -73,7 +73,7 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
     반환 dict:
       {n, mean_bm, rank_hit_rate, p4, rand_pool_bm, rand_pool_hit, rand_all_bm, rand_all_hit,
        lift_bm_vs_all, lift_rounds_vs_all, lift_bm_vs_pool, lift_rounds_vs_pool, win_rounds,
-       rand_pool_rounds, rand_all_rounds, K, folds, window}
+       rand_pool_rounds, rand_all_rounds, K, folds, window, weighted_folds}
     실패/데이터부족 시 None.
     """
     log = logger or logging.getLogger(__name__)
@@ -110,6 +110,7 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
     prod_bm, prod_rank = [], []
     rp_bm, rp_rank = [], []
     ra_bm, ra_rank = [], []
+    weighted_folds = 0
 
     def random_all_sets():
         return [sorted(rng.choice(range(1, 46), 6, replace=False).tolist()) for _ in range(num_sets)]
@@ -123,6 +124,7 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
             sets = epp.predict(num_sets=num_sets, ml_predictions=ml_predictions, seed=seed)
             prod_sets = [s2['numbers'] for s2 in sets]
             pool = epp._pool_combos
+            weighted_folds += bool(getattr(epp, 'weights_applied', False))
         except Exception as e:
             log.warning(f"[풀백테스트] fold(train<={train_until}) 실패: {e}")
             return None  # Never pool a selected subset of successful folds.
@@ -149,7 +151,7 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
     ra_arr = np.array(ra_bm, dtype=float)
     win = hits(prod_rank); rpw = hits(rp_rank); raw = hits(ra_rank)
     return {
-        'n': n, 'K': K, 'folds': len(fold_specs), 'window': window,
+        'n': n, 'K': K, 'folds': len(fold_specs), 'window': window, 'weighted_folds': weighted_folds,
         'mean_bm': float(prod_arr.mean()),
         'rank_hit_rate': float(win / n),
         'p4': float((prod_arr >= 4).mean()),

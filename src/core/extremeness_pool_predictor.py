@@ -212,6 +212,7 @@ class ExtremenessPoolPredictor:
         import hashlib
         history = sorted((int(r), s) for r, s, _ in self.db.get_all_numbers() if int(r) <= train_until)
         weight_json = self._load_weight_params() if sel_method == 'mahalanobis' else None
+        self.weights_applied = bool(weight_json and 'best_params' in weight_json)
         identity = json.dumps([history, weight_json], sort_keys=True)
         wver = f"{wver}_{hashlib.sha256(identity.encode()).hexdigest()[:20]}"
         cache_path = os.path.join(self._project_root(), self.cache_dir,

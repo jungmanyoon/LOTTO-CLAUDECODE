@@ -68,8 +68,10 @@ class LottoNumbersDB(BaseDatabase):
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_statistics_round ON lotto_statistics(round)')
             conn.commit()
 
+    # 아래 조회들은 DB를 읽지 못하면 기록을 남기고 예외를 올린다. 빈 값으로 돌려주면 '이력이 없다'와
+    # 구분되지 않아, 이미 있는 회차를 처음부터 다시 받거나 이력이 빠진 채 예측을 만들 수 있다.
     def get_last_round(self) -> int:
-        """마지막으로 저장된 회차 번호 조회"""
+        """마지막으로 저장된 회차 번호 조회. 저장된 회차가 없으면 0."""
         try:
             with self._create_connection() as conn:
                 cursor = conn.cursor()
@@ -78,16 +80,17 @@ class LottoNumbersDB(BaseDatabase):
                 return result if result is not None else 0
         except Exception as e:
             logging.error(f"마지막 회차 조회 중 오류 발생: {str(e)}")
-            return 0
+            raise
 
     def insert_numbers(self, round_num: int, numbers: List[int], draw_date: str) -> bool:
         """로또 번호 데이터 삽입"""
         try:
             with self._create_connection() as conn:
                 cursor = conn.cursor()
+                # INSERT OR REPLACE는 행을 새로 써서 이미 저장된 보너스 번호를 지운다.
                 cursor.execute('''
-                    INSERT OR REPLACE INTO lotto_numbers (round, numbers, draw_date)
-                    VALUES (?, ?, ?)
+                    INSERT INTO lotto_numbers (round, numbers, draw_date) VALUES (?, ?, ?)
+                    ON CONFLICT(round) DO UPDATE SET numbers = excluded.numbers, draw_date = excluded.draw_date
                 ''', (round_num, ','.join(map(str, numbers)), draw_date))
                 conn.commit()
                 LottoNumbersDB.invalidate_cache()
@@ -121,7 +124,7 @@ class LottoNumbersDB(BaseDatabase):
                 return cursor.fetchall()
         except Exception as e:
             logging.error(f"데이터 조회 중 오류 발생: {str(e)}")
-            return []
+            raise
 
     def get_numbers_by_round(self, round_num: int) -> Optional[Tuple[int, str, str]]:
         """특정 회차의 로또 번호 데이터 조회"""
@@ -136,7 +139,7 @@ class LottoNumbersDB(BaseDatabase):
                 return cursor.fetchone()
         except Exception as e:
             logging.error(f"회차 {round_num} 데이터 조회 중 오류 발생: {str(e)}")
-            return None
+            raise
 
     def get_all_winning_numbers(self) -> List[str]:
         """모든 당첨 번호 목록 조회 (인메모리 캐시 활용)"""
@@ -155,7 +158,7 @@ class LottoNumbersDB(BaseDatabase):
                 return list(result)
         except Exception as e:
             logging.error(f"당첨 번호 조회 중 오류 발생: {str(e)}")
-            return []
+            raise
 
     def get_recent_numbers(self, count: int) -> List[Tuple[int, str, str]]:
         """최근 n회의 당첨 번호 데이터 조회
@@ -178,7 +181,7 @@ class LottoNumbersDB(BaseDatabase):
                 return cursor.fetchall()
         except Exception as e:
             logging.error(f"최근 {count}회 당첨 번호 조회 중 오류 발생: {str(e)}")
-            return []
+            raise
 
     def get_numbers_since_round(self, last_round: int) -> List[str]:
         """특정 회차 이후의 당첨 번호들 조회"""
@@ -194,7 +197,7 @@ class LottoNumbersDB(BaseDatabase):
                 return [row[0] for row in cursor.fetchall()]
         except Exception as e:
             logging.error(f"당첨 번호 조회 중 오류 발생: {str(e)}")
-            return []
+            raise
 
     def get_winning_numbers_range(self, min_round: int, current_round: int) -> List[str]:
         """특정 범위의 당첨 번호 조회"""
@@ -210,7 +213,7 @@ class LottoNumbersDB(BaseDatabase):
                 return [row[0] for row in cursor.fetchall()]
         except Exception as e:
             logging.error(f"당첨 번호 범위 조회 중 오류 발생: {str(e)}")
-            return []
+            raise
     
     def get_winning_numbers_before(self, round_num: int) -> List[str]:
         """특정 회차 이전의 당첨 번호들 조회 (백테스팅용)
@@ -233,7 +236,7 @@ class LottoNumbersDB(BaseDatabase):
                 return [row[0] for row in cursor.fetchall()]
         except Exception as e:
             logging.error(f"회차 {round_num} 이전 당첨 번호 조회 중 오류 발생: {str(e)}")
-            return []
+            raise
     
     def get_missing_bonus_rounds(self) -> List[int]:
         """보너스 번호가 없는 회차 목록 조회
@@ -253,7 +256,7 @@ class LottoNumbersDB(BaseDatabase):
                 return [row[0] for row in cursor.fetchall()]
         except Exception as e:
             logging.error(f"보너스 번호 누락 회차 조회 중 오류 발생: {str(e)}")
-            return []
+            raise
     
     def count_rounds_with_bonus(self) -> int:
         """보너스 번호가 있는 회차 수 조회
@@ -273,7 +276,7 @@ class LottoNumbersDB(BaseDatabase):
                 return result if result is not None else 0
         except Exception as e:
             logging.error(f"보너스 번호 있는 회차 수 조회 중 오류 발생: {str(e)}")
-            return 0
+            raise
     
     def get_latest_round(self) -> int:
         """get_last_round의 별칭 메서드 (호환성을 위해)"""
@@ -312,7 +315,7 @@ class LottoNumbersDB(BaseDatabase):
                 return list(results)
         except Exception as e:
             logging.error(f"보너스 포함 당첨번호 조회 중 오류: {e}")
-            return []
+            raise
 
     # ============ 당첨 통계 관련 메서드 ============
 

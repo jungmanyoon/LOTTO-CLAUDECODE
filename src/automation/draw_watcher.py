@@ -80,8 +80,11 @@ def default_probe(round_num: int):
 # GitHub 작업 즉시 호출 (예약 실행이 3~5시간씩 늦게 켜지는 문제를 피한다)
 # ---------------------------------------------------------------------------
 def dispatch_workflow(workflow: str, since: datetime, inputs: Optional[Dict] = None, token: Optional[str] = None,
-                      repo: Optional[str] = None, session=None) -> Dict:
-    """GitHub 작업을 바로 실행한다. since 이후 이미 대기·실행 중인 같은 작업이 있으면 다시 부르지 않는다."""
+                      repo: Optional[str] = None, session=None, skip_if_done: bool = False) -> Dict:
+    """GitHub 작업을 바로 실행한다. since 이후 이미 대기·실행 중인 같은 작업이 있으면 다시 부르지 않는다.
+
+    skip_if_done 이면 since 이후 성공으로 끝난 작업이 있어도 부르지 않는다(실패한 호출을 다시 시도할 때 쓴다).
+    """
     token = token if token is not None else os.environ.get("GH_DISPATCH_TOKEN", "").strip()
     if not token:
         return {"status": "no_token"}
@@ -102,6 +105,8 @@ def dispatch_workflow(workflow: str, since: datetime, inputs: Optional[Dict] = N
             for run in runs.json().get("workflow_runs", []):
                 if run.get("status") in ACTIVE_RUN_STATES:
                     return {"status": "already_running", "run_id": run.get("id"), "run_status": run.get("status")}
+                if skip_if_done and run.get("conclusion") == "success":
+                    return {"status": "already_done", "run_id": run.get("id")}
         payload = {"ref": "main"}
         if inputs:
             payload["inputs"] = inputs
@@ -114,7 +119,7 @@ def dispatch_workflow(workflow: str, since: datetime, inputs: Optional[Dict] = N
 
 
 def dispatch_reanalysis(draw: Dict, draw_time: datetime, token: Optional[str] = None,
-                        repo: Optional[str] = None, session=None) -> Dict:
+                        repo: Optional[str] = None, session=None, skip_if_done: bool = False) -> Dict:
     """주간 작업(재분석·새 예측)을 즉시 실행하며 당첨번호를 함께 넘긴다."""
     inputs = {
         "round": str(draw["round"]),
@@ -122,7 +127,8 @@ def dispatch_reanalysis(draw: Dict, draw_time: datetime, token: Optional[str] = 
         "bonus": str(draw["bonus"]),
         "draw_date": draw.get("draw_date") or "",
     }
-    return dispatch_workflow(REANALYSIS_WORKFLOW, draw_time, inputs, token=token, repo=repo, session=session)
+    return dispatch_workflow(REANALYSIS_WORKFLOW, draw_time, inputs, token=token, repo=repo, session=session,
+                             skip_if_done=skip_if_done)
 
 
 def check_dispatch_access(token: Optional[str] = None, repo: Optional[str] = None, session=None) -> Dict:
@@ -156,6 +162,9 @@ class DrawWatcher:
     MAX_IDLE_SLEEP = 300.0
     STATS_RETRY_SECONDS = 300.0
     STATS_RETRY_WINDOW = timedelta(hours=6)
+    # 재분석 호출이 실패하면 몇 시간 늦는 예약 실행만 남는다. 그 전에 5분마다 다시 부른다.
+    DISPATCH_RETRY_SECONDS = 300.0
+    DISPATCH_RETRY_WINDOW = timedelta(hours=6)
     # [2026-09-27] 매시 발행(bulk-predict)도 예약이 밀리고 버려져 회차당 발행이 400~800장에서 약 200장으로
     # 줄었다(8/6 실측: 하루 48회 요구 중 13.8회만 실행). HF 서버가 1시간마다 직접 호출해 발행량을 되살린다.
     BULK_INTERVAL = timedelta(hours=1)
@@ -176,6 +185,7 @@ class DrawWatcher:
         self._thread = None
         self._errors = 0
         self._stats_pending = None  # (round, 처음 실패 시각, 마지막 시도 시각)
+        self._dispatch_pending = None  # (당첨번호, 추첨 시각, 처음 실패 시각, 마지막 시도 시각)
         self._state = {
             "enabled": True,
             "phase": "starting",
@@ -205,6 +215,7 @@ class DrawWatcher:
         start = draw_time + self.START_DELAY
         self._set(last_round=last_round, target_round=target,
                   draw_at=draw_time.isoformat(timespec="minutes"), poll_start_at=start.isoformat(timespec="minutes"))
+        self._retry_dispatch(now)
         self._retry_statistics(now)
         self._maybe_dispatch_bulk(now, target)
         if now < start:
@@ -255,6 +266,25 @@ class DrawWatcher:
             if result.get("status") == "dispatched":
                 self._state["bulk_dispatched"] = self._state.get("bulk_dispatched", 0) + 1
 
+    def _retry_dispatch(self, now: datetime) -> None:
+        """추첨 직후 재분석 호출이 실패했으면 성공하거나 시간이 다 될 때까지 다시 부른다."""
+        if not self._dispatch_pending:
+            return
+        draw, draw_time, first_fail, last_try = self._dispatch_pending
+        if now - first_fail > self.DISPATCH_RETRY_WINDOW:
+            log.error("[추첨 감시] %s회 재분석 호출을 끝내 못 했습니다. 예약 실행이 이어받습니다", draw["round"])
+            self._dispatch_pending = None
+            self._set(dispatch_pending=None)
+            return
+        if (now - last_try).total_seconds() < self.DISPATCH_RETRY_SECONDS:
+            return
+        result = dispatch_reanalysis(draw, draw_time, skip_if_done=True)
+        failed = result.get("status") == "failed"
+        log.log(logging.WARNING if failed else logging.INFO,
+                "[추첨 감시] %s회 재분석 재호출: %s", draw["round"], result)
+        self._dispatch_pending = (draw, draw_time, first_fail, now) if failed else None
+        self._set(dispatch_pending=draw["round"] if failed else None, dispatch_retry=result)
+
     def _retry_statistics(self, now: datetime) -> None:
         if not self._stats_pending:
             return
@@ -303,6 +333,10 @@ class DrawWatcher:
 
         out["dispatch"] = dispatch_reanalysis(draw, draw_time)
         log.info("[추첨 감시] GitHub 재분석 호출: %s", out["dispatch"].get("status"))
+        if out["dispatch"].get("status") == "failed":
+            failed_at = self._clock()
+            self._dispatch_pending = (draw, draw_time, failed_at, failed_at)
+            self._set(dispatch_pending=target)
 
         stats_ok = ensure_statistics(target)
         out["stats"] = stats_ok

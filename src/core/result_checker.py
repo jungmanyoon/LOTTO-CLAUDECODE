@@ -106,6 +106,7 @@ class ResultChecker:
             rank_distribution = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
             total_prize = 0
             match_distribution = {0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0}
+            official_prizes = self.official_prizes(round_num)
             
             for i, pred in enumerate(predictions, 1):
                 # 일치 개수 계산
@@ -115,8 +116,9 @@ class ResultChecker:
                 # 등수 계산
                 rank = self.calculate_rank(match_count, bonus_match)
                 
-                # 당첨금 추정
-                prize = self.estimate_prize(rank)
+                prize = official_prizes.get(rank, 0)
+                if rank and not prize:
+                    self.logger.warning("%s회 %s등 공식 당첨금이 아직 없어 금액을 0으로 기록합니다", round_num, rank)
                 
                 # 결과 저장
                 result = {
@@ -162,7 +164,7 @@ class ResultChecker:
                 for rank in range(1, 6):
                     if rank_distribution[rank] > 0:
                         self.logger.info(f"  {rank}등: {rank_distribution[rank]}세트")
-                self.logger.info(f"\n총 예상 당첨금: {total_prize:,}원")
+                self.logger.info(f"\n총 당첨금(세전, 공식 금액): {total_prize:,}원")
             
             self.logger.info(f"\n일치 개수 분포:")
             for match in range(7):
@@ -272,27 +274,20 @@ class ResultChecker:
         else:
             return 0  # 미당첨
     
-    def estimate_prize(self, rank: int) -> int:
+    def official_prizes(self, round_num: int) -> Dict[int, int]:
+        """그 회차의 등수별 공식 1인당 당첨금(세전). 게시되지 않은 1~3등은 넣지 않는다.
+
+        4등과 5등은 회차와 관계없이 5만원과 5천원으로 정해져 있다.
         """
-        예상 당첨금 계산
-        
-        Args:
-            rank: 등수
-        
-        Returns:
-            예상 당첨금
-        """
-        # 평균 당첨금 기준 (실제와 다를 수 있음)
-        prize_map = {
-            1: 2000000000,  # 20억 (평균)
-            2: 50000000,    # 5천만원
-            3: 1500000,     # 150만원
-            4: 50000,       # 5만원
-            5: 5000,        # 5천원
-            0: 0
-        }
-        return prize_map.get(rank, 0)
-    
+        prizes = {4: 50000, 5: 5000}
+        statistics = self.db_manager.lotto_db.get_statistics(round_num)
+        if isinstance(statistics, dict):
+            for rank, key in enumerate(('first', 'second', 'third', 'fourth', 'fifth'), 1):
+                amount = statistics.get(f'{key}_prize')
+                if amount:
+                    prizes[rank] = int(amount)
+        return prizes
+
     def _commit_results(self, round_num, numbers, bonus, results, expected_count,
                         best_rank, ranks, prize, average, best_match):
         """Persist all eligible grades and the completion flag in one transaction."""
@@ -426,7 +421,7 @@ class ResultChecker:
         report.append(f"• 평균 일치 개수: {avg_matches:.2f}개")
         
         if total_wins > 0:
-            report.append(f"• 총 예상 당첨금: {total_prize:,}원")
+            report.append(f"• 총 당첨금(세전, 공식 금액): {total_prize:,}원")
             report.append("")
             report.append("• 등수별 분포:")
             for rank in range(1, 6):

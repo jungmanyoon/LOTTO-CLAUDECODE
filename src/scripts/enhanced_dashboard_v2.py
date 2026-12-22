@@ -2844,6 +2844,7 @@ HTML_TEMPLATE_V2 = """
                     ? '같은 크기를 무작위로 뽑을 때보다 ' + lift + '배' +
                       (liftSolid ? '' : ' · <b>아직 무작위와 구분 안 됨</b>')
                     : '측정 데이터 없음') +
+                (pool && pool.scorer === 'unweighted' ? '<br>최적화 가중치를 뺀 같은 방식으로 잰 값' : '') +
                 '</div></div>';
 
             // 4) 이번 회차: 추첨됐으면 평균 일치, 아니면 예측 세트 수
@@ -3854,6 +3855,7 @@ def get_extremeness_pool():
                     'observed_hits': entry.get('observed_hits'),
                     'expected_random_hits': entry.get('expected_random_hits'),
                     'curve_round': policy['round'],
+                    'scorer': policy['curve_snapshot'].get('scorer'),
                 })
                 if entry.get('pool_ratio') is not None:
                     resp['pool_ratio'] = entry.get('pool_ratio')
@@ -3951,13 +3953,8 @@ def generate_new_predictions():
         if os.environ.get('LOTTO_USE_EXTREMENESS_POOL', '1') != '0':
             try:
                 import random as _random
-                # [지속학습 감사 2026-07-04 P2] 정책 json(SSOT) 상속: 과거엔 K를 env/하드코딩
-                # 1.5M으로 '명시 전달'해 자동 K 재탐색이 effective_target_K를 바꿔도 대시보드
-                # 예측은 옛 K 풀로 만들어지는 잠재 단절이 있었다. env 미지정 시 target_K=None
-                # -> predictor가 정책 json -> env -> 기본값 순으로 해석(main.py와 동일 경로).
-                _k_env = os.environ.get('LOTTO_TARGET_POOL_K')
-                _epp = get_pool_predictor(
-                    db_manager, target_K=int(_k_env) if _k_env else None)
+                # K는 main.py, 매시 발행과 같은 순서로 정한다(정책 json -> 환경변수 -> 기본값).
+                _epp = get_pool_predictor(db_manager)
                 _epp.build_pool()  # 학습회차+K+가중치 동일 시 디스크 캐시 재사용
                 # [2026-06-05] '새 예측 생성' 버튼을 누를 때마다 다른 5세트가 나오도록 seed 를 매번
                 # 무작위로 바꾼다. (기존 seed=42 고정 -> 매번 동일 5세트 -> 누적 불가 문제 해결)

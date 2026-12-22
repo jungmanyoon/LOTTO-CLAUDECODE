@@ -218,7 +218,10 @@ def test_cli_flags_and_monitoring_do_not_restore_legacy_backtests():
     args.ml_only = args.skip_backtest = False
     assert not eval(compile(ast.Expression(monitoring.test), "<monitor guard>", "eval"), scope)
     scope["_causal_pool_mode"] = False
+    scope["_fast_extreme"] = False
     assert eval(compile(ast.Expression(monitoring.test), "<monitor guard>", "eval"), scope)
+    scope["_fast_extreme"] = True  # 채점하지 않은 보조 모델의 성적표를 그리지 않는다
+    assert not eval(compile(ast.Expression(monitoring.test), "<monitor guard>", "eval"), scope)
 
 
 @pytest.mark.parametrize("hour,minute,blocked", [(19, 59, False), (20, 0, True), (20, 17, True)])

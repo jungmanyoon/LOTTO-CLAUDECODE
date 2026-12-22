@@ -275,6 +275,48 @@ def test_check_dispatch_access_is_read_only():
     assert check_dispatch_access(token="", repo="o/r", session=session) == {"status": "no_token"}
 
 
+def test_retry_does_not_repeat_a_reanalysis_that_already_succeeded():
+    session = _Session(runs=[{"id": 9, "status": "completed", "conclusion": "success"}])
+    assert dispatch_reanalysis(DRAW, DRAW_TIME, token="t", repo="o/r", session=session)["status"] == "dispatched"
+    session.posts.clear()
+    out = dispatch_reanalysis(DRAW, DRAW_TIME, token="t", repo="o/r", session=session, skip_if_done=True)
+    assert out == {"status": "already_done", "run_id": 9} and session.posts == []
+
+
+def test_failed_reanalysis_call_is_retried_until_it_goes_through(tmp_path, monkeypatch):
+    answers = [{"status": "failed", "http": 502}, {"status": "dispatched"}]
+    calls = []
+
+    def fake(draw, draw_time, **kwargs):
+        calls.append((draw["round"], draw_time, kwargs))
+        return answers.pop(0)
+
+    monkeypatch.setattr("src.automation.draw_watcher.dispatch_reanalysis", fake)
+    clock = _Clock(datetime(2026, 10, 3, 20, 50, tzinfo=KST))
+    watcher, _ = _watcher(tmp_path, clock, lambda r: None)
+    watcher._dispatch_pending = (DRAW, DRAW_TIME, clock.now, clock.now)
+    watcher.step()
+    assert calls == []  # 5분이 지나기 전에는 다시 부르지 않는다
+    for expected in (1244, None):
+        clock.now += timedelta(minutes=5)
+        watcher.step()
+        assert watcher.status()["dispatch_pending"] == expected
+    clock.now += timedelta(minutes=30)
+    watcher.step()
+    assert calls == [(1244, DRAW_TIME, {"skip_if_done": True})] * 2
+
+
+def test_reanalysis_retry_gives_up_after_the_window_and_says_so(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr("src.automation.draw_watcher.dispatch_reanalysis",
+                        lambda *a, **k: pytest.fail("시간이 지난 뒤에는 부르지 않는다"))
+    clock = _Clock(datetime(2026, 10, 4, 3, 0, tzinfo=KST))
+    watcher, _ = _watcher(tmp_path, clock, lambda r: None)
+    watcher._dispatch_pending = (DRAW, DRAW_TIME, DRAW_TIME, DRAW_TIME)
+    with caplog.at_level("ERROR"):
+        watcher.step()
+    assert watcher._dispatch_pending is None and "1244회" in caplog.text
+
+
 def test_dispatch_reports_http_failure():
     out = dispatch_reanalysis(DRAW, DRAW_TIME, token="t", repo="o/r", session=_Session(post_status=422))
     assert out["status"] == "failed" and out["http"] == 422

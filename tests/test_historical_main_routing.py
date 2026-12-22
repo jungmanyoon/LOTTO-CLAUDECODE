@@ -431,3 +431,63 @@ def test_final_prediction_display_and_payload_preserve_unknown_confidence(isolat
     assert ("미제공" in displayed) is (confidence is None)
     if confidence is None:
         assert "0.0%" not in displayed
+
+
+@pytest.mark.parametrize("has_signal,state_saved", [(True, True), (False, True), (True, False)])
+def test_score_mode_records_only_the_work_that_finished(isolated_main, has_signal, state_saved):
+    context = isolated_main
+    context.mode[0] = "score"
+    context.env["_causal_pool_mode"] = False
+    context.env["os"].environ["LOTTO_REFRESH_K_ON_PREDICT"] = "0"
+    context.signal_extractor.return_value = [1.0] * 45 if has_signal else None
+    context.state.update_state.return_value = state_saved
+    run_statements(final_prediction_block(context.tree), context.env)
+    expected = ["pattern", "filter"] + (["ml"] if has_signal else [])
+    context.state.update_state.assert_called_once_with(1239, components=expected)
+    assert len(context.env["final_predictions"]) == 5
+    assert context.env["logging"].warning.called is (not state_saved)
+
+
+def backtest_stage(tree):
+    return next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.If) and "args.skip_backtest" in ast.unparse(node.test)
+        and "_fast_extreme" in ast.unparse(node.test) and "report_pool_backtest" in ast.unparse(node)
+    )
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_fast_mode_checks_only_the_method_that_makes_the_five_tickets(isolated_main, skip):
+    context = isolated_main
+    context.env["args"].skip_backtest = skip
+    report = Mock()
+    context.env.update(_causal_pool_mode=False, _fast_extreme=True, report_pool_backtest=report,
+                       auto_adjustment=None, OptimizedBacktestingFramework=context.forbidden)
+    run_statements([backtest_stage(context.tree)], context.env)
+    context.forbidden.assert_not_called()
+    assert report.call_count == int(not skip)
+
+
+@pytest.mark.parametrize("mode,result", [("historical_filters", None), ("score", None), ("score", "ok"),
+                                         ("score", RuntimeError("fold failed"))])
+def test_pool_backtest_report_never_keeps_an_old_or_partial_result(isolated_main, monkeypatch, mode, result):
+    context = isolated_main
+    context.mode[0] = mode
+    summary = {"rank_hit_rate": 0.1, "rand_pool_hit": 0.1, "rand_all_hit": 0.12, "mean_bm": 1.8, "rand_pool_bm": 1.8,
+               "rand_all_bm": 1.8, "lift_rounds_vs_all": -3, "lift_rounds_vs_pool": 0, "n": 150, "folds": 5,
+               "weighted_folds": 0}
+    run = Mock(side_effect=result if isinstance(result, Exception) else None,
+               return_value=summary if result == "ok" else None)
+    module = ModuleType("src.scripts.backtest_extremeness_prediction")
+    module.run_pool_selection_backtest = run
+    monkeypatch.setitem(__import__("sys").modules, module.__name__, module)
+    helper = next(node for node in context.tree.body
+                  if isinstance(node, ast.FunctionDef) and node.name == "report_pool_backtest")
+    run_statements([helper], context.env)
+    context.env["_POOL_BACKTEST_SUMMARY"] = {"old": True}
+    context.env["report_pool_backtest"](context.env["db_manager"])
+    assert context.env.get("_POOL_BACKTEST_SUMMARY") == (summary if result == "ok" else None)
+    assert run.called is (mode == "score")
+    text = "\n".join(str(call.args[0]) for call in context.env["logging"].info.call_args_list)
+    if result == "ok":
+        assert "-3회" in text and "0/5" in text and "우위" not in text and "더 적중" not in text

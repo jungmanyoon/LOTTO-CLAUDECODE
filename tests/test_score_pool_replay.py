@@ -21,6 +21,8 @@ def blind_folds(monkeypatch):
         seen.append((train_until, self.target_K))
         self._pool_combos = np.array([[1, 2, 3, 4, 5, n] for n in range(6, 11)])
 
+        self.weights_applied = train_until >= 7
+
     def predict(self, **kwargs):
         return [{"numbers": list(row)} for row in self._pool_combos]
 
@@ -41,6 +43,7 @@ def test_blind_pool_uses_only_policy_available_before_first_holdout(blind_folds,
     result = run()
     assert seen == [(4, expected), (7, expected)]
     assert result["K"] == expected and result["n"] == 6 and result["folds"] == 2
+    assert result["weighted_folds"] == 1  # 가중치를 쓸 수 있었던 구간만 센다
     assert run(K=123456)["K"] == 123456
 
 

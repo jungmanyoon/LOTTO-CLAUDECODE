@@ -1135,11 +1135,15 @@ class OptimizedBacktestingFramework(metaclass=SingletonMeta):
                 result['filter_pass_rate'] = overall_pass_rate
                 result['filtered_pool_inclusion_rate'] = overall_pool_rate
                 
+                # 이 회차의 옛 16필터 풀이 DB에 없으면 포함 여부를 잴 수 없다. 통과율을 다시 적지 않는다.
+                pool_text = (
+                    f"DB 풀 포함률: {overall_pool_rate:.1f}% ({in_filtered_pool}/{total_predictions})"
+                    if self._round_has_db_pool(round_num) else "DB 풀 포함률: 측정 안 함(이 회차 풀 없음)"
+                )
                 logging.info(
                     f"[백테스팅 요약/ML보조신호] "
                     f"전체 필터 통과율(런타임): {overall_pass_rate:.1f}% ({passed_predictions}/{total_predictions}), "
-                    f"DB 풀 포함률: {overall_pool_rate:.1f}% ({in_filtered_pool}/{total_predictions}) "
-                    f"- 최종 5세트(극단성 풀)는 별도 [풀 백테스트]가 검증"
+                    f"{pool_text} - 최종 5세트(극단성 풀)는 별도 [풀 백테스트]가 검증"
                 )
 
                 # Only warn if DB pool data exists for this round

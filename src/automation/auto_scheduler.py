@@ -762,8 +762,8 @@ class AutoScheduler:
     def _refresh_extremeness_k(self, round_num: int):
         """Refresh the active production policy, retaining the historical method name.
 
-        Historical filters validate the newest source fingerprint on every call;
-        unchanged input reuses the policy. Only explicit score mode refreshes K.
+        Score mode, the default, refreshes K. Explicit historical-filter mode
+        validates the newest source fingerprint; unchanged input reuses the policy.
         Errors propagate so callers cannot mark a failed refresh as completed.
         """
         try:

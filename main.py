@@ -79,8 +79,6 @@ from src.core.filter_validator import FilterValidator  # 신규 추가
 from src.optimization.adaptive_filter_optimizer import AdaptiveFilterOptimizer  # 신규 추가
 from src.backtesting.optimized_backtesting_framework import OptimizedBacktestingFramework  # 최적화된 백테스팅
 from src.ml.auto_ml_optimizer import AutoMLOptimizer  # 신규 추가
-from src.optimization.feedback_loop_system import FeedbackLoopSystem  # 신규 추가
-from src.optimization.enhanced_feedback_loop import EnhancedFeedbackLoop  # 향상된 피드백 루프
 from src.ml.realtime_learning_system import RealtimeLearningSystem  # 신규 추가
 from src.monitoring.performance_dashboard import PerformanceDashboard  # 신규 추가
 # [2026-06-14 근본제거] AutoAdjustmentSystemV2 import 제거: 죽은 손잡이(global_probability_threshold)만
@@ -2035,9 +2033,9 @@ def parse_args():
     
     # 자동 개선 시스템 옵션
     parser.add_argument('--auto-improve', action='store_true', help='자동 개선 모드 (모든 최적화 활성화)')
-    parser.add_argument('--feedback-loop', action='store_true', help='피드백 루프 시스템 활성화')
-    parser.add_argument('--enhanced-feedback', action='store_true', default=True, help='향상된 피드백 루프 (영구 상태 저장)')
-    parser.add_argument('--no-enhanced-feedback', dest='enhanced_feedback', action='store_false', help='향상된 피드백 루프 비활성화')
+    parser.add_argument('--feedback-loop', action='store_true', help='(사용 중지, 효과 없음) 이전 명령과의 호환용')
+    parser.add_argument('--enhanced-feedback', action='store_true', default=True, help='(사용 중지, 효과 없음) 이전 명령과의 호환용')
+    parser.add_argument('--no-enhanced-feedback', dest='enhanced_feedback', action='store_false', help='(사용 중지, 효과 없음) 이전 명령과의 호환용')
     parser.add_argument('--realtime-learning', action='store_true', help='실시간 학습 활성화')
     parser.add_argument('--monitoring', action='store_true', help='성능 모니터링 대시보드 생성')
     parser.add_argument('--hyperparameter-tuning', action='store_true', help='하이퍼파라미터 자동 튜닝')
@@ -2256,6 +2254,45 @@ def _uses_causal_pool(args):
             "candidate-selection을 legacy로 설정해야 하며 이는 별도의 예측 방식입니다."
         )
     return calibrated
+
+
+def report_pool_backtest(db_manager):
+    """실제로 받는 5세트 방식(풀 -> 다양성 선택)을 과거 시점 기준으로 다시 돌려 성적을 남긴다.
+
+    표시용이다. 실패해도 최종 예측에는 영향이 없다. 결과는 _POOL_BACKTEST_SUMMARY 로 넘긴다.
+    """
+    globals().pop('_POOL_BACKTEST_SUMMARY', None)
+    try:
+        from src.core.pool_prediction_factory import get_pool_mode
+        from src.scripts.backtest_extremeness_prediction import run_pool_selection_backtest
+
+        if get_pool_mode() != 'score':
+            # 고정 K 극단성 풀의 성적을 이력 필터 예측의 성적으로 표시하지 않는다.
+            logging.info("[이력 필터] 개별·복합 규칙의 별도 기간 검증은 최종 풀 구성 시 수행합니다")
+            return
+        result = run_pool_selection_backtest(db_manager, folds=5, window=30)
+        if not result:
+            logging.warning("[풀 백테스트] 이력이 부족하거나 일부 구간이 실패해 성적을 내지 않습니다")
+            return
+        logging.info("\n" + "="*60)
+        logging.info("[풀 백테스트] 실제로 받는 5게임을 '과거 시점 기준'으로 공정 검증 (미래 안 봄)")
+        logging.info("="*60)
+        logging.info(
+            f"  - 5게임 중 하나라도 3개+ 맞은 비율(=등수 든 비율): {result['rank_hit_rate']*100:.1f}% "
+            f"(같은 풀 무작위 {result['rand_pool_hit']*100:.1f}% / 완전 무작위 {result['rand_all_hit']*100:.1f}%)")
+        logging.info(
+            f"  - 한 회차에서 가장 많이 맞은 개수의 평균: {result['mean_bm']:.3f}개 "
+            f"(같은 풀 무작위 {result['rand_pool_bm']:.3f} / 완전 무작위 {result['rand_all_bm']:.3f})")
+        logging.info(
+            f"  - 등수 든 회차 수 차이: 완전 무작위와 {result['lift_rounds_vs_all']:+d}회, "
+            f"같은 풀 무작위와 {result['lift_rounds_vs_pool']:+d}회 (검증 {result['n']}회차)")
+        logging.info(
+            f"  - 최적화 가중치를 쓴 구간: {result['weighted_folds']}/{result['folds']} "
+            "(가중치가 이후 회차까지 보고 만들어진 구간은 균등 가중으로 측정)")
+        logging.info("="*60)
+        globals()['_POOL_BACKTEST_SUMMARY'] = result
+    except Exception as exc:
+        logging.warning(f"[풀 백테스트] 실행 실패(스킵, 최종예측엔 영향 없음): {exc}")
 
 
 def main():
@@ -3442,15 +3479,14 @@ def main():
                                             + ("" if _rec_round == latest_round else " [주의: 이전 회차 모델]"))
                             except Exception as _rec_e:
                                 logging.debug(f"  - 앙상블 캐시 복구 시도 실패: {_rec_e}")
-                        # [가시화 2026-06-03] 캐시 복구도 실패해 여전히 0개면 사일런트 실패(scaler 입력
-                        # feature 차원 불일치 학습 vs 예측, 또는 샘플링 전수 제외) 가능성이 높다.
-                        # INFO로만 묻히지 않게 WARNING으로 원인 진단을 유도한다.
-                        # (최종 5세트는 극단성 풀이 생성하므로 결과엔 영향 없음 - ML 보조신호만 결손.)
+                        # 앙상블은 옛 16필터 풀에서만 학습한다. 그 풀이 없으면 0개가 정상이고, 있는데도 0개면 이상이다.
                         if not ensemble_predictions:
-                            logging.warning(
-                                "  - [진단] 앙상블 예측 0개 (fresh+캐시 복구 모두 실패) - "
-                                "scaler feature 차원 불일치 또는 샘플링 전수 제외 가능성 -> 원인 점검 필요. "
-                                "최종 5세트는 극단성 풀이 생성하므로 결과엔 영향 없음(ML 보조신호만 결손).")
+                            if db_manager.combinations_db.get_filtered_combinations_count(latest_round) == 0:
+                                logging.info("  - 앙상블 보조 신호 없음: 학습에 쓰는 옛 16필터 풀이 이 실행에 없습니다")
+                            else:
+                                logging.warning(
+                                    "  - [진단] 필터 풀이 있는데도 앙상블 예측이 0개입니다. 모델 특징 수와 표본 추출을 "
+                                    "확인하세요(최종 5세트는 극단성 풀이 만들며, 보조 신호만 빠집니다).")
                         for i, pred in enumerate(ensemble_predictions[:3], 1):
                             logging.info(f"    {i}. {pred['numbers']} (신뢰도: {pred['confidence']:.2%})")
 
@@ -3613,7 +3649,12 @@ def main():
         # 백테스팅 - 필터링+ML 통합 검증 (최적화)
         # ================================================================
         # [FIX] 수정: auto_adjustment와 관계없이 백테스팅 항상 실행 (DB 저장을 위해)
-        if not args.skip_backtest and not _causal_pool_mode:
+        if not args.skip_backtest and not _causal_pool_mode and _fast_extreme:
+            # 빠른 모드는 최종 5세트에 쓰이는 계산만 한다. ML 보조 모델을 회차마다 다시 학습해 채점하는
+            # 성적은 최종 예측에 쓰이지 않고, 주간 서버 작업에서는 저장되지도 않는다.
+            logging.info("[백테스팅] 빠른 모드 - ML 보조 모델 채점은 생략하고 실제 5세트 방식만 검증합니다")
+            report_pool_backtest(db_manager)
+        elif not args.skip_backtest and not _causal_pool_mode:
             logging.info("\n" + "="*60)
             logging.info("[백테스팅] ML 보조신호(LSTM/Ensemble/MC) 자유예측 성능 검증 - 최종 5세트(극단성 풀)는 아래 [풀 백테스트]가 검증")
             logging.info("="*60)
@@ -3630,13 +3671,9 @@ def main():
             filtered_count = db_manager.combinations_db.get_filtered_combinations_count(latest_round)
             logging.info(f"  - 회차 {latest_round}: {filtered_count:,}개 조합")
 
-            if filtered_count == 0 and (_fast_extreme or filter_manager is None):
-                # [최적화 2026-06-01] fast 극단성 풀 모드에서는 구 16필터 풀이 없는 게 정상.
-                # 자동복구로 apply_filters(full)를 돌리면 스킵한 의미가 사라지므로 차단한다.
-                # 백테스트의 예측/매치 계산은 구 필터 풀과 무관(LSTM/Ensemble/MC가 생성),
-                # combinations_db는 '풀 포함률 통계'에만 쓰이므로 이 지표만 미측정 처리된다.
-                logging.info("[fast 모드] 구 16필터 풀 부재는 정상 - 자동복구 스킵 "
-                             "(풀 포함률 통계만 미측정, 예측/매치/DB저장은 정상)")
+            if filtered_count == 0 and filter_manager is None:
+                # --predict-only 처럼 필터 단계를 건너뛴 실행이다. 채점에는 옛 16필터 풀이 필요 없다.
+                logging.info("[백테스팅] 옛 16필터 풀 없음 - 풀 포함률만 측정하지 않습니다")
             elif filtered_count == 0:
                 logging.warning(f"[자동 복구] 회차 {latest_round}에 필터링된 조합이 없습니다!")
                 logging.info("  - 필터링 재실행 중...")
@@ -3696,37 +3733,7 @@ def main():
                     backtest_results['threshold_info'] = threshold_info
                 logging.info("백테스팅 최종 검증 완료")
 
-                # [2026-06-06 정합] 풀-선택 백테스트: 사용자가 실제 받는 '1.5M 극단성 풀 5세트'를 blind 검증.
-                # 위 legacy 백테스트는 ML 모델(8.14M 자유예측)을 채점하지만, 최종 예측은 극단성 풀이
-                # 담당하므로 그 '실제 예측 경로'를 직접 채점한다(Codex gpt-5.5 + Gemini 3.1-pro 합의).
-                # 무작위(같은 풀 / 전체) 대비 lift로 '진짜 우위'를 정직하게 보고. 최종예측엔 영향 없음(표시용).
-                try:
-                    from src.core.pool_prediction_factory import get_pool_mode
-                    from src.scripts.backtest_extremeness_prediction import run_pool_selection_backtest
-                    # 고정 K 극단성 풀의 성적을 새 이력 필터 예측의 성적으로 표시하지 않는다.
-                    globals().pop('_POOL_BACKTEST_SUMMARY', None)
-                    _pool_bt = None
-                    if get_pool_mode() == 'score':
-                        _pool_bt = run_pool_selection_backtest(db_manager, folds=5, window=30)
-                    else:
-                        logging.info("[이력 필터] 개별·복합 규칙의 별도 기간 검증은 최종 풀 구성 시 수행합니다")
-                    if _pool_bt:
-                        logging.info("\n" + "="*60)
-                        logging.info("[풀 백테스트] 실제로 받는 5게임을 '과거 시점 기준'으로 공정 검증 (미래 안 봄)")
-                        logging.info("="*60)
-                        logging.info(
-                            f"  - 5게임 중 하나라도 3개+ 맞은 비율(=등수 든 비율): {_pool_bt['rank_hit_rate']*100:.1f}% "
-                            f"(같은 풀 무작위 {_pool_bt['rand_pool_hit']*100:.1f}% / 완전 무작위 {_pool_bt['rand_all_hit']*100:.1f}%)")
-                        logging.info(
-                            f"  - 한 회차에서 가장 많이 맞은 개수의 평균: {_pool_bt['mean_bm']:.3f}개 "
-                            f"(같은 풀 무작위 {_pool_bt['rand_pool_bm']:.3f} / 완전 무작위 {_pool_bt['rand_all_bm']:.3f})")
-                        logging.info(
-                            f"  - 무작위보다 나은 정도: 등수 {_pool_bt['lift_rounds_vs_all']:+d}회 더 적중 "
-                            f"(번호 다양화 효과만 {_pool_bt['lift_rounds_vs_pool']:+d}회), 검증 {_pool_bt['n']}회차")
-                        logging.info("="*60)
-                        globals()['_POOL_BACKTEST_SUMMARY'] = _pool_bt
-                except Exception as _pe:
-                    logging.warning(f"[풀 백테스트] 실행 실패(스킵, 최종예측엔 영향 없음): {_pe}")
+                report_pool_backtest(db_manager)
 
                 # [정리 2026-06-06] prediction_details 무한증가 방지: 30일 지난 백테스트 상세기록만 삭제.
                 # (감사 확정: cleanup_old_data가 정의만 되고 호출처 0 -> 988MB/524만행 누적.)
@@ -3792,65 +3799,6 @@ def main():
                                 dashboard.update_metrics('performance', model_type, avg_matches)
                         except Exception as e:
                             logging.error(f"모니터링 업데이트 실패: {str(e)}")
-                    
-                    # [2026-06-06] 레거시 no-op 피드백 루프 비실행: EnhancedFeedbackLoop/FeedbackLoopSystem 은
-                    # 실질 no-op(개선이 best_params={}로 최종 예측에 미반영)이라 '[피드백 루프]' 로그가 혼란만 유발했다.
-                    # 실제 '실행할수록 좋아지는' 최적화는 PoolOptimizer(OPTUNA, 백그라운드 누적 trial)가 담당.
-                    # (본문은 비실행 - 변수 의존성 때문에 즉시 물리삭제 대신 게이트 차단. 추후 전용 정리에서 파일째 제거 예정.)
-                    if False and (args.feedback_loop or args.enhanced_feedback) and backtest_results:
-                        try:
-                            logging.info("\n" + "="*60)
-                            if args.enhanced_feedback:
-                                # [정직화 2026-06-06] 감사 확정: 이 EnhancedFeedbackLoop.run_improvement_cycle은
-                                # 실질 no-op이다(resume 캐시 반환, AutoMLOptimizer 0회 호출, best_models.params={},
-                                # 개선 모델이 최종 예측(극단성 풀)에 도달하지 않음). 상태 영속/대시보드 표시 전용으로만 유지.
-                                # 실제 '실행할수록 좋아지는' 최적화는 PoolOptimizer(OPTUNA, 백그라운드 누적 trial)가 담당한다.
-                                logging.info("[피드백 루프(레거시)] 상태 영속 전용 - 실제 풀 최적화는 PoolOptimizer(OPTUNA)가 담당")
-                            else:
-                                logging.info("[피드백 루프(레거시)] 상태 점검 - 실제 최적화는 PoolOptimizer가 담당")
-                            logging.info("="*60)
-                            
-                            # 향상된 피드백 루프 사용
-                            if args.enhanced_feedback:
-                                enhanced_feedback = EnhancedFeedbackLoop(db_manager)
-                                cycle_results = enhanced_feedback.run_improvement_cycle(
-                                    start_round=max(1, latest_round - 50),
-                                    end_round=latest_round - 1,
-                                    max_iterations=5
-                                )
-                                
-                                # 최적 설정 적용
-                                enhanced_feedback.apply_best_settings()
-                                
-                                # 업데이트된 모델 사용
-                                updated_models = enhanced_feedback.get_models()
-                                if 'lstm' in updated_models:
-                                    lstm_predictor = updated_models['lstm']
-                                if 'ensemble' in updated_models:
-                                    ensemble_predictor = updated_models['ensemble']
-                                if 'monte_carlo' in updated_models:
-                                    mc_simulator = updated_models['monte_carlo']
-                            else:
-                                # 기존 피드백 루프 사용
-                                # 모델 수집
-                                models = {}
-                                if 'lstm_predictor' in locals() and lstm_predictor:
-                                    models['lstm'] = lstm_predictor
-                                if 'ensemble_predictor' in locals() and ensemble_predictor:
-                                    models['ensemble'] = ensemble_predictor
-                                if 'mc_simulator' in locals() and mc_simulator:
-                                    models['monte_carlo'] = mc_simulator
-                                
-                                feedback_system = FeedbackLoopSystem(db_manager)
-                                feedback_results = feedback_system.run_feedback_loop(
-                                    models,
-                                    start_round=max(1, latest_round - 50),
-                                    end_round=latest_round - 1
-                                )
-                                
-                                logging.info(feedback_system.get_optimization_report())
-                        except Exception as e:
-                            logging.error(f"피드백 루프 실패: {str(e)}")
                     
                     # 하이퍼파라미터 튜닝 (최대 반복 횟수 제한)
                     if args.hyperparameter_tuning:
@@ -3932,7 +3880,8 @@ def main():
                 logging.error(f"실시간 학습 실패: {str(e)}")
         
         # 성능 모니터링 대시보드 생성
-        if args.monitoring and not _causal_pool_mode and not args.skip_backtest and not args.ml_only:
+        if (args.monitoring and not _causal_pool_mode and not args.skip_backtest and not args.ml_only
+                and not _fast_extreme):
             try:
                 logging.info("\n" + "="*60)
                 logging.info("[모니터링] 성능 대시보드 생성...")
@@ -3955,16 +3904,6 @@ def main():
                         
                         if high_priority_recommendations:
                             logging.info(f"\n[ALERT] {len(high_priority_recommendations)}개의 긴급 개선사항 발견!")
-                            
-                            # 피드백 루프 시스템 추가 실행
-                            if 'feedback_system' in locals() and models:
-                                logging.info("\n[LOOP] 추가 피드백 루프 실행...")
-                                additional_feedback = feedback_system.run_feedback_loop(
-                                    models,
-                                    start_round=max(1, latest_round - 49),
-                                    end_round=latest_round - 1
-                                )
-                                logging.info(feedback_system.get_optimization_report())
                 else:
                     # 일반 모니터링 모드
                     dashboard_path = dashboard.generate_dashboard()
@@ -4153,14 +4092,21 @@ def main():
                 # [2026-07-04] ML 신호(45개) 저장. 매시 발행과 대시보드가 이 값을 읽어 같은 가중을 쓴다.
                 # 신호는 회차가 같으면 변하지 않으므로 주간 1회 계산이 그 회차 내내 유효하다.
                 # 저장에 실패해도 이번 5장은 유효하다. 다만 이후 발행의 가중이 빠지므로 경고로 남긴다.
+                _signal_saved = False
                 try:
                     from src.core.weekly_signal import save_weekly_signal
                     _sig = None if _causal_pool_mode else ExtremenessPoolPredictor._ml_number_signal(_ml_preds_bundle)
                     if _sig is not None:
                         save_weekly_signal(_prediction_cutoff + 1, _sig)
+                        _signal_saved = True
                         logging.info(f"[최종 예측] ML 신호 저장 (round={_prediction_cutoff + 1}, 45번호 선호도)")
                 except Exception as _se:
                     logging.warning(f"[최종 예측] ML 신호 저장 실패 - 이후 발행은 보조 가중 없이 진행됩니다: {_se}")
+                if _pool_mode == 'score' and final_predictions:
+                    from src.core.system_state_manager import SystemStateManager
+                    _done = ['pattern', 'filter'] + (['ml'] if _signal_saved else [])
+                    if not SystemStateManager().update_state(_prediction_cutoff, components=_done):
+                        logging.warning("[최종 예측] 작업 완료 기록 실패 - 다음 시작 때 '동기화 필요'로 표시됩니다")
             except Exception as _e:
                 # 풀을 만들지 못했는데 다른 방식의 번호를 내보내면 극단 조합 제거가 빠진 채 나간다. 실패로 끝낸다.
                 logging.error(f"[최종 예측] {_pool_mode} 풀 예측 실패: {_e}")
@@ -4314,15 +4260,6 @@ def main():
                 unified_optimizer_global.stop()
         except Exception:
             pass
-        
-        # 향상된 피드백 루프 상태 저장
-        try:
-            if 'enhanced_feedback' in locals() and enhanced_feedback:
-                logging.info("프로그램 종료 시 상태 저장 중...")
-                enhanced_feedback.improvement_manager.save_state()
-                logging.info("상태 저장 완료")
-        except Exception as e:
-            logging.error(f"상태 저장 실패: {e}")
         
         # 메모리 모니터링 종료 및 리포트
         try:
