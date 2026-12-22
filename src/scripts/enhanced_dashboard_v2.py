@@ -2902,7 +2902,9 @@ HTML_TEMPLATE_V2 = """
         async function displayKpis(data) {
             const grid = document.getElementById('kpiGrid');
             document.getElementById('kpiSub').textContent = currentRound ? currentRound + '회차' : '';
+            const asked = weekRequest;
             const m = await loadSystemMetrics();
+            if (asked !== weekRequest) return;  // 기다리는 사이 다른 회차를 골랐다.
             const storedPreds = data.all_predictions || [];
             const preds = data.winning_numbers ? storedPreds.filter(p => p.performance_eligible !== false) : storedPreds;
             const win = data.winning_numbers;

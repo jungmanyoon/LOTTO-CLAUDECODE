@@ -154,5 +154,21 @@ const fetchJson = url => new Promise(done => waiting[url.split('/').pop()] = don
     assert out == {"shown": ["1256", "new"], "last": "1256회차 · 정상"}
 
 
+@needs_node
+def test_a_late_metric_answer_does_not_overwrite_the_chosen_round():
+    out = run_page_script("async function displayKpis(data)", "// ===== 통계 영역", """
+let currentRound = '1255', weekRequest = 1;
+const made = {}, document = {getElementById: id => made[id] = made[id] || {}}, waiting = [];
+const loadSystemMetrics = () => new Promise(done => waiting.push(done));
+""", """
+(async () => {
+  const first = displayKpis({total_predictions: 111}); weekRequest = 2;
+  const second = displayKpis({total_predictions: 222});
+  waiting[1]({}); await second; waiting[0]({}); await first;
+  process.stdout.write(JSON.stringify(made.kpiGrid.innerHTML));
+})();""")
+    assert ">222<" in out and "111" not in out
+
+
 def test_reading_the_page_repeatedly_is_not_blocked(client):
     assert {client.get("/api/filter-criteria").status_code for _ in range(30)} == {200}

@@ -170,7 +170,7 @@ class ExtremenessPoolPredictor:
     # ------------------------------------------------------------------
     def build_pool(self, train_until: Optional[int] = None, force: bool = False) -> int:
         """극단 제거 풀 형성 (캐시 활용). 반환: 풀 크기."""
-        from src.core import occurrence_patterns
+        from src.core import historical_filter_features, occurrence_patterns
         from src.core.extremeness_scorer import ExtremenessScorer
 
         if train_until is None:
@@ -220,7 +220,7 @@ class ExtremenessPoolPredictor:
         self.weights_applied = bool(weight_json and 'best_params' in weight_json)
         # 수정 시각은 배포나 복사로 같아질 수 있으므로 후보를 정하는 코드의 내용도 키에 넣는다.
         sources = []
-        for path in (_pred_py, _scorer_py, occurrence_patterns.__file__):
+        for path in (_pred_py, _scorer_py, occurrence_patterns.__file__, historical_filter_features.__file__):
             with open(path, 'rb') as source:
                 sources.append(hashlib.sha256(source.read()).hexdigest())
         identity = json.dumps([history, weight_json, sources], sort_keys=True)
