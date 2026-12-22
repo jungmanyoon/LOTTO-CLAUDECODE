@@ -30,6 +30,7 @@ NOTE (모듈 구분): 동명의 `src/utils/diversity_selector.py`(Farthest-Point
   - ml_signal   : (선택) 외부 ML pool-diversity 가중치 주입
 """
 import logging
+from itertools import combinations
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -130,6 +131,37 @@ def combo_triples(combo: Sequence[int]) -> List[int]:
         return keys
     return [(s[i] - 1) * 2025 + (s[j] - 1) * 45 + (s[k] - 1)
             for i in range(4) for j in range(i + 1, 5) for k in range(j + 1, 6)]
+
+
+# 두 장이 번호 s개를 공유할 때 '둘 다 4개 이상 맞는' 추첨 결과의 수는 s=2부터 36, 369, 1434 이다
+# (814만 가지 전수 기준). 이를 공유한 2, 3, 4개 묶음의 수로 풀어 쓴 계수다.
+SHARED_WIN_COEFFICIENTS = {2: 36, 3: 261, 4: 174}
+
+
+def shared_win_cost(pool, issued, chunk_size: int = 100_000) -> np.ndarray:
+    """조합마다 '이미 발행한 표와 같은 추첨에서 함께 4개 이상 맞는' 결과의 수를 더한 값.
+
+    값이 작을수록 발행분이 아직 덮지 못한 추첨 결과를 덮는다. 한 장의 당첨 확률은 모두 같으므로
+    이 값은 당첨 확률이 아니라 발행한 표들이 한 회차에 몰리지 않게 하는 분산 지표다.
+    """
+    issued = np.sort(np.asarray(issued, dtype=np.int64).reshape(-1, 6), axis=1)
+    cost = np.zeros(len(pool), dtype=np.int64)
+    if not len(issued) or not len(pool):
+        return cost
+    tables = {}
+    for size in SHARED_WIN_COEFFICIENTS:
+        place = 46 ** np.arange(size, dtype=np.int64)
+        table = np.zeros(46 ** size, dtype=np.int32)
+        for columns in combinations(range(6), size):
+            np.add.at(table, issued[:, columns] @ place, 1)
+        tables[size] = (place, table)
+    for start in range(0, len(pool), chunk_size):
+        rows = np.sort(np.asarray(pool[start:start + chunk_size], dtype=np.int64), axis=1)
+        for size, weight in SHARED_WIN_COEFFICIENTS.items():
+            place, table = tables[size]
+            for columns in combinations(range(6), size):
+                cost[start:start + chunk_size] += weight * table[rows[:, columns] @ place]
+    return cost
 
 
 class DiversitySelector:

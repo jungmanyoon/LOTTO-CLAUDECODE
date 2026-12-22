@@ -28,6 +28,8 @@ TOTAL_COMBINATIONS = 8_145_060  # C(45, 6)
 class ExtremenessPoolPredictor:
     """극단 제거 풀 + 5장 다양성 예측 (main.py 통합용 어댑터)."""
 
+    SPREAD_CANDIDATES = 30_000  # 선택기가 한 번에 견주는 후보 수
+
     def __init__(self, db_manager, target_K: Optional[int] = None,
                  weights_path: str = "configs/extremeness_weights.json",
                  cache_dir: str = "cache",
@@ -168,6 +170,7 @@ class ExtremenessPoolPredictor:
     # ------------------------------------------------------------------
     def build_pool(self, train_until: Optional[int] = None, force: bool = False) -> int:
         """극단 제거 풀 형성 (캐시 활용). 반환: 풀 크기."""
+        from src.core import occurrence_patterns
         from src.core.extremeness_scorer import ExtremenessScorer
 
         if train_until is None:
@@ -206,6 +209,8 @@ class ExtremenessPoolPredictor:
             _scorer_py = os.path.join(self._project_root(), 'src', 'core', 'tail_probability_scorer.py')
             _tmt = int(os.path.getmtime(_scorer_py)) if os.path.exists(_scorer_py) else 0
             wver = max(_tmt, _pmt)
+        # 역대 0회 모습의 정의가 바뀌어도 옛 풀을 다시 쓰지 않는다.
+        wver = max(wver, int(os.path.getmtime(occurrence_patterns.__file__)))
         # 캐시 키에 '선택 방식' 포함 -> tail/mahalanobis 캐시 분리 공존(hybrid는 마할라와 공유).
         # A draw correction or policy change at the same round must invalidate
         # the score-mode pool even when file mtimes have not changed.
@@ -256,10 +261,11 @@ class ExtremenessPoolPredictor:
             scorer = TailProbabilityScorer(self.db, mode='group_max')
             scorer.fit(win_train)
             scores = scorer.score(combos).astype(np.float32)
-            pool_idx = TailProbabilityScorer.select_pool(scores, self.target_K)
+            pool_idx, blocked = self._select_seen_pool(scores, combos, win_train)
             self._pool_combos = combos[pool_idx]
             self._pool_quality = (-scores[pool_idx]).astype(np.float32)
             diag = self._build_tail_diagnostics(scorer, scores, pool_idx, train_until)
+            diag['never_seen_removed'] = blocked
             self._log_tail_diagnostics(diag)
         else:
             # 'mahalanobis' (구 현행, 롤백용): 마할라노비스거리^2 + 페널티.
@@ -272,11 +278,13 @@ class ExtremenessPoolPredictor:
             # 그대로 사용하므로 점수/풀이 score() 사용과 비트 단위로 동일하다(회귀 보장).
             comp = scorer.score_components(combos)
             scores = comp['total']
-            pool_idx = ExtremenessScorer.select_pool(scores, self.target_K)
+            pool_idx, blocked = self._select_seen_pool(scores, combos, win_train)
             self._pool_combos = combos[pool_idx]
             self._pool_quality = (-scores[pool_idx]).astype(np.float32)
             # 진단 요약 생성(원본 scores 절대 수정 금지, 전체정렬 금지). 로그 + 캐시 저장.
             diag = self._build_pool_diagnostics(comp, scores, pool_idx, weighted, train_until)
+            diag['never_seen_removed'] = blocked
+            diag['patterns'] = self._pattern_table(combos, comp['features'], pool_idx, win_train)
             self._log_pool_diagnostics(diag)
             if self.scoring_method == 'hybrid':
                 # 화이트박스 설명(표시 전용, 예측 불변): 선택은 마할라(정확도)로 하되, 제거된
@@ -320,6 +328,55 @@ class ExtremenessPoolPredictor:
             self.logger.warning(f"[극단풀] 캐시 저장 실패({e})")
 
         return len(pool_idx)
+
+    def _select_seen_pool(self, scores, combos, win_train):
+        """덜 극단적인 순서로 K개를 고르되 역대 한 번도 없던 모습의 조합은 건너뛴다.
+
+        점수만으로 고르면 여러 특징이 평범한 조합 속에 0회 패턴이 조금 남는다(1255회 기준 약 1,400개).
+        반환: (풀 인덱스, 점수로는 K 안에 들었지만 0회 패턴이라 뺀 개수)
+        """
+        from src.core.extremeness_scorer import ExtremenessScorer
+        from src.core.occurrence_patterns import never_seen
+
+        size = min(max(self.target_K, 1), len(scores))
+        take = min(len(scores), size + max(1000, size // 50))
+        while True:
+            idx = ExtremenessScorer.select_pool(scores, take)
+            blocked = np.concatenate([never_seen(combos[idx[i:i + 500_000]], win_train)
+                                      for i in range(0, len(idx), 500_000)])
+            kept = idx[~blocked]
+            if len(kept) >= size or take == len(scores):
+                break
+            take = min(len(scores), take * 2)
+        pool_idx = kept[ExtremenessScorer.select_pool(scores[kept], size)]
+        cutoff = scores[ExtremenessScorer.select_pool(scores, size)].max()
+        removed = int((scores[idx[blocked]] <= cutoff).sum())
+        self.logger.info(f"[극단풀] 역대 0회 모습 {removed:,}개를 후보에서 빼고 다음 순위로 채움")
+        return pool_idx, removed
+
+    @staticmethod
+    def _pattern_table(combos, features, pool_idx, win_train):
+        """패턴 값마다 [역대 1등 횟수, 전체 조합 수, 후보에 남긴 수]. 화면 표시용이며 선택에는 쓰지 않는다."""
+        from src.core.occurrence_patterns import static_values
+
+        shown = (('odd_count', '홀수 개수', '개'), ('max_consecutive', '이어진 번호 길이', '개'),
+                 ('max_same_last_digit', '끝자리가 같은 번호', '개'), ('max_section_occupancy', '같은 색 공', '개'))
+        past = static_values(win_train, [name for name, _, _ in shown])
+        measured = [(name, label, np.asarray(features[name]), past[name], [f'{v}{unit}' for v in range(7)])
+                    for name, label, unit in shown]
+        # 합계는 값이 많아 여섯 구간으로 묶는다.
+        edges = np.array([81, 111, 141, 171, 201])
+        names = ['80 이하', '81~110', '111~140', '141~170', '171~200', '201 이상']
+        measured.append(('sum', '번호 여섯 개의 합', np.digitize(combos.sum(axis=1, dtype=np.int32), edges),
+                         np.digitize(win_train.sum(axis=1), edges), names))
+        table = []
+        for name, label, values, wins, texts in measured:
+            total, kept, won = (np.bincount(np.asarray(v).astype(np.int64), minlength=len(texts))
+                                for v in (values, values[pool_idx], wins))
+            table.append({'name': name, 'label': label, 'rows': [
+                {'value': texts[i], 'wins': int(won[i]), 'total': int(total[i]), 'kept': int(kept[i])}
+                for i in np.flatnonzero(total)]})
+        return table
 
     # ------------------------------------------------------------------
     # 꼬리확률 제거 진단 (2026-06-07 사용자 채택 - '왜 버렸는지' 투명 표시)
@@ -759,7 +816,8 @@ class ExtremenessPoolPredictor:
         67.5%보다도 나빴다). 과거 실험의 트리플 커버 개선은 당첨확률 개선을 의미하지 않는다.
         환경변수 LOTTO_GLOBAL_COVER=0 은 트리플 신규성만 끄며, 기발행 조합 재선택은 항상 막는다.
         """
-        from src.core.diversity_selector import FrequencyAnalyzer, DiversitySelector, combo_triples
+        from src.core.diversity_selector import (
+            FrequencyAnalyzer, DiversitySelector, combo_triples, shared_win_cost)
 
         if isinstance(num_sets, bool) or not isinstance(num_sets, (int, np.integer)) or num_sets < 0:
             raise ValueError("num_sets must be a nonnegative integer")
@@ -790,17 +848,26 @@ class ExtremenessPoolPredictor:
 
         # 전역 커버(이미 발행한 조합이 덮은 트리플을 피하기). 킬 스위치: LOTTO_GLOBAL_COVER=0
         prior_triples = None
+        pool, quality = self._pool_combos, self._pool_quality
         if issued and os.environ.get('LOTTO_GLOBAL_COVER', '1') != '0':
             prior_triples = set()
             for ticket in issued:
                 prior_triples.update(combo_triples(ticket))
             self.logger.info(f"[극단풀] 전역 커버 적용: 기발행 {len(issued)}장이 덮은 "
                              f"3번호묶음 {len(prior_triples):,}개(전체 14,190) 회피")
+            # 풀 전체를 훑어 발행분과 덜 겹치는 조합만 후보로 넘긴다. 무작위 3만 개만 보면
+            # 발행이 쌓일수록 이미 덮은 영역을 다시 고른다(실제 450장 뒤에 200장을 더한 결과로 확인).
+            # 후보를 더 줄이면 분산은 조금 늘지만 5장이 서로 겹치는 묶음이 생긴다(3만 개 2.5%, 5천 개 15%).
+            size = self.SPREAD_CANDIDATES
+            if len(pool) > size:
+                cost = shared_win_cost(pool, sorted(issued)) + np.random.default_rng(seed).random(len(pool))
+                nearest = np.sort(np.argpartition(cost, size - 1)[:size])
+                pool, quality = pool[nearest], quality[nearest]
 
         selector = DiversitySelector(number_weights=weights)
         tickets, portfolio_summary = selector.select_prize_portfolio(
-            self._pool_combos, num_tickets=num_sets, quality=self._pool_quality,
-            candidate_sample=30000, seed=seed, prior_triples=prior_triples, excluded_tickets=issued,
+            pool, num_tickets=num_sets, quality=quality,
+            candidate_sample=self.SPREAD_CANDIDATES, seed=seed, prior_triples=prior_triples, excluded_tickets=issued,
         )
         rep = DiversitySelector.coverage_report(tickets)
 

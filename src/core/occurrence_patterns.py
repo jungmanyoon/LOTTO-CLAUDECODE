@@ -148,6 +148,27 @@ def static_values(tickets, names=None):
     return {name: output[name] for name in names}
 
 
+def never_seen(tickets, history):
+    """역대 당첨번호(history)에 한 번도 없던 모습의 조합이면 True.
+
+    개수처럼 끊어지는 값은 나온 적 없는 값일 때, 합계처럼 이어지는 값은 역대 최솟값과 최댓값을
+    벗어날 때 해당한다. 과거 1등과 여섯 개가 모두 같은 조합도 나온 적이 없으므로 포함한다.
+    """
+    tickets = np.sort(_as_combinations(tickets), axis=1)
+    history = np.sort(_as_combinations(history), axis=1)
+    if not len(history):
+        raise ValueError("Never-seen patterns need winning history")
+    place = 46 ** np.arange(6, dtype=np.int64)
+    blocked = np.isin(tickets.astype(np.int64) @ place, history.astype(np.int64) @ place)
+    seen, values = static_values(history), static_values(tickets)
+    for name, past in seen.items():
+        if name in CATEGORICAL:
+            blocked |= ~np.isin(values[name], past)
+        else:
+            blocked |= (values[name] < past.min()) | (values[name] > past.max())
+    return blocked
+
+
 def history_values(rows):
     """Return arrays and known-context masks; labels never enter their own context."""
     from src.core.historical_match import analyze_historical_matches

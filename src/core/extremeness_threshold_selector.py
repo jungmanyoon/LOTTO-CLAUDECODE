@@ -196,6 +196,7 @@ def evaluate_threshold_curve(db_manager,
             lift, coverage_lcb, lift_lcb, reliable}
     """
     from src.core.extremeness_scorer import ExtremenessScorer
+    from src.core.occurrence_patterns import never_seen
 
     if grid is None:
         grid = list(DEFAULT_GRID)
@@ -263,6 +264,8 @@ def evaluate_threshold_curve(db_manager,
         scorer = _make_curve_scorer(db_manager, best_params, win_train)
         scores = scorer.score(combos)
         s_holdout = scorer.score(win_holdout)
+        # 실제 풀은 역대 0회 모습의 조합을 뺀다. 그런 당첨번호는 풀에 없었던 것으로 센다.
+        s_holdout[never_seen(win_holdout, win_train)] = np.inf
 
         for k in eval_grid:
             cutoff = ExtremenessScorer.cutoff_for_size(scores, k)
