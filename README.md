@@ -5,7 +5,7 @@
 [![Tests](https://img.shields.io/badge/tests-70%25%2B%20coverage-green.svg)](tests/)
 
 역대 당첨번호의 분포에서 멀리 떨어진 **극단 조합을 점수로 골라 제거**합니다.
-8,145,060개 중 1,500,000개만 남기고(약 81.6% 제거), 남은 풀에서 서로 겹치지 않게 5장을 고릅니다.
+8,145,060개 중 1,500,000개만 남기고(약 81.6% 제거), 남은 풀에서 사람들이 덜 사는 쪽을 서로 겹치지 않게 5장 고릅니다.
 새 당첨 회차가 들어오거나 과거 데이터가 정정되면 풀을 다시 만듭니다.
 
 > **당첨 확률을 높이지 않습니다.** 로또는 매 회차 독립 추첨이며 1등 확률은 1장당 1/8,145,060으로, 이 시스템이 내는 번호도 동일합니다.
@@ -18,6 +18,11 @@
 남기는 개수는 [극단성 풀 정책](configs/extremeness_pool_policy.json)이, 점수 가중치는
 [가중치 파일](configs/extremeness_weights.json)이 정합니다. 2026-12-21에 아래 이력 필터 방식으로 바꿨다가,
 제거량이 1~15%에 그쳐 2026-12-22에 되돌렸습니다.
+
+발행은 후보 150만 개 가운데 사람들이 덜 사는 쪽에서만 하고, 화면의 묶음 고르기는 가장 덜 사는 5%에서 서로 덜 겹치게 고릅니다.
+1등일 때 당첨금을 덜 나눠 갖습니다.
+등수별 당첨 게임 수로 배운 [몰림 모형](configs/popularity_model.json)은 주간 작업이 새 회차마다 갱신합니다.
+근거와 채점 방법은 [덜 나눠 갖는 번호와 덜 겹치는 묶음](docs/POPULARITY_AND_BUNDLES.md)에 있습니다.
 
 ### 이력 필터 방식 (선택)
 
@@ -126,7 +131,7 @@ python src/scripts/clear_model_cache.py
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-**핵심 데이터 흐름**: 데이터 수집 → 전체 814만 조합에 극단성 점수 계산 → 극단적인 조합부터 제외하고 150만 개만 유지 → 번호가 겹치지 않게 5장 선택 → 실제 당첨 성적 기록
+**핵심 데이터 흐름**: 데이터 수집 → 전체 814만 조합에 극단성 점수 계산 → 극단적인 조합부터 제외하고 150만 개만 유지 → 사람들이 덜 사는 쪽에서 번호가 겹치지 않게 5장 선택 → 실제 당첨 성적 기록
 
 📖 **상세 아키텍처**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
@@ -405,6 +410,7 @@ python src/scripts/kill_db_locks.py
 | `config.yaml` | 시스템 설정 (워커, 배치 크기, 메모리) |
 | `configs/extremeness_pool_policy.json` | 현재 운영 방식의 후보 수 K (새 회차마다 자동 재확인) |
 | `configs/extremeness_weights.json` | 극단성 점수의 최적화 가중치 |
+| `configs/popularity_model.json` | 사람들이 많이 사는 조합 추정(몰림). 주간 작업이 새 회차마다 다시 배움 |
 | `configs/historical_filter_policy.yaml` | 이력 필터 방식 설정 (`LOTTO_POOL_MODE=historical_filters` 일 때만) |
 | `configs/adaptive_filter_config.yaml` | 이전 개별 필터 경로 설정 |
 
