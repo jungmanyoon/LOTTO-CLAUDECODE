@@ -5,6 +5,7 @@ from typing import Optional, Dict, Any, Tuple
 import datetime
 
 from src.core.db_structure import DatabasePaths
+from src.core.specialized_databases import CombinationsDB
 from src.meta_data_manager import MetaDataManager
 
 
@@ -185,7 +186,9 @@ class DatabaseMigrator:
                 logging.error(f"메타데이터 초기화 중 오류 발생: {str(meta_err)}")
                 # 메타데이터 초기화 실패는 치명적이지 않으므로 계속 진행
                 
-            # DB 파일을 새로 생성하는 대신, 목록만 지우고 DB 매니저가 나중에 생성하도록 함
+            # DatabaseManager는 싱글톤이라 이미 만들어졌으면 표를 다시 만들지 않는다. 파일만 지우고 끝내면
+            # 다음 연결이 표 없는 빈 파일을 만들어 'no such table'로 실패하므로 여기서 바로 만든다.
+            CombinationsDB(combinations_path)
             return True
             
         except Exception as e:

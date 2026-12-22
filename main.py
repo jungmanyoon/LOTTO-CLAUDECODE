@@ -2944,6 +2944,13 @@ def main():
         _historical_mode = (get_pool_mode() == 'historical_filters'
                             and os.environ.get('LOTTO_USE_EXTREMENESS_POOL', '1') != '0')
         _skip_legacy_filters = args.predict_only or _historical_mode
+        # [최적화 2026-06-01] 극단성 풀 전용 fast 모드 판정 (Codex+Gemini 합의).
+        # 최종 예측이 ExtremenessPoolPredictor(자체 풀 생성)이고 fast 모드가 켜져 있으면
+        # 구 16필터 전체/증분 필터링은 불필요한 낭비 -> 스킵. 백테스트 자동복구도 함께 차단.
+        # [2026-12-22] 그 필터링의 입력인 기본 조합 815만 개 생성도 함께 건너뛰므로 여기서 먼저 정한다.
+        _fast_extreme = (getattr(args, 'fast_extremeness_only', False)
+                         or os.environ.get('LOTTO_FAST_EXTREMENESS_ONLY', '0') == '1'
+                         or _historical_mode)
         filter_manager = None
         enhanced_filter_manager = None
         filtered_combinations = []
@@ -2983,7 +2990,9 @@ def main():
         if not _skip_legacy_filters:
             # 기본 조합 확인 및 생성
             combination_manager = CombinationManager(db_manager)
-            if not db_manager.combinations_db.check_base_combinations_exist():
+            if _fast_extreme:
+                logging.info("[기본 조합 생성] 생략 - 16필터 계산을 건너뛰므로 쓰이지 않습니다")
+            elif not db_manager.combinations_db.check_base_combinations_exist():
                 logging.info("\n[기본 조합 생성] 시작...")
                 combination_manager.generate_base_combinations()
          
@@ -3156,13 +3165,6 @@ def main():
         
         # 필터링 모드 결정 및 필터 적용
         update_mode = 'full' if args.full_filter or args.force_filter else 'incremental'
-
-        # [최적화 2026-06-01] 극단성 풀 전용 fast 모드 판정 (Codex+Gemini 합의).
-        # 최종 예측이 ExtremenessPoolPredictor(자체 풀 생성)이고 fast 모드가 켜져 있으면
-        # 구 16필터 전체/증분 필터링은 불필요한 낭비 -> 스킵. 백테스트 자동복구도 함께 차단.
-        _fast_extreme = (getattr(args, 'fast_extremeness_only', False)
-                         or os.environ.get('LOTTO_FAST_EXTREMENESS_ONLY', '0') == '1'
-                         or _historical_mode)
 
         # 성능 측정 시작
         filter_start_time = time.time()

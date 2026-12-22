@@ -183,6 +183,26 @@ def test_pool_kill_switch_and_explicit_score_mode_preserve_legacy_routing(
     assert context.env["_skip_legacy_filters"] is skip
 
 
+@pytest.mark.parametrize("fast,generated", [("1", False), ("0", True)])
+def test_unused_base_combinations_are_not_generated_in_fast_mode(isolated_main, fast, generated):
+    env = isolated_main.env
+    isolated_main.mode[0] = "score"
+    env["os"].environ["LOTTO_FAST_EXTREMENESS_ONLY"] = fast
+    env["db_manager"].combinations_db = SimpleNamespace(check_base_combinations_exist=lambda: False)
+    manager = Mock()
+    env["CombinationManager"] = Mock(return_value=manager)
+    env["args"].dynamic_filter = False
+    body = block_with_assignment(isolated_main.tree, "_historical_mode")
+    start = next(i for i, node in enumerate(body) if assigns(node, "_historical_mode")) - 1
+    end = next(
+        i + 1
+        for i in range(start, len(body))
+        if isinstance(body[i], ast.If) and "check_base_combinations_exist" in ast.unparse(body[i])
+    )
+    run_statements(body[start:end], env)
+    assert manager.generate_base_combinations.called is generated
+
+
 def test_fetch_only_startup_records_data_without_claiming_work(isolated_main):
     context = isolated_main
     context.env["args"].fetch_only = True
