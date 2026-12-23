@@ -4,17 +4,22 @@ No feature is evidence of prediction by itself. Values are measured identically
 on draws and tickets; opportunity masks distinguish missing context from zero.
 """
 
-from itertools import combinations
-
 import numpy as np
 
+from src.core.extremeness_scorer import LOW, Tickets, bit_mask, count_bits
 from src.core.historical_filter_features import (
     DYNAMIC_FEATURES,
     FEATURE_DESCRIPTIONS,
     FEATURE_NAMES,
+    MULTIPLES,
+    STATIC_FORMULAS,
+    _INT16_FEATURES,
     _as_combinations,
+    _feature_names,
     _history_rows,
-    compute_features,
+    measure,
+    tens_sum,
+    ticket_chunks,
 )
 
 
@@ -103,49 +108,47 @@ for _section in range(1, 6):
     DESCRIPTIONS[f"section_{_section}"] = f"색상 구간 {_section}의 번호 개수"
 
 
+def _mirror_pairs(tickets):
+    """합이 46인 쌍의 수. 46 에서 뺀 번호의 비트와 겹치는 작은 쪽(22 이하)을 센다."""
+    mirrored = 0
+    for column in 46 - tickets.columns:
+        mirrored = mirrored | 1 << column
+    return tickets.count(LOW & mirrored)
+
+
+SQUARES = bit_mask(lambda n: n in (1, 4, 9, 16, 25, 36))
+SECTIONS_15 = [bit_mask(lambda n: (n - 1) // 15 == section) for section in range(3)]
+RESIDUES = {divisor: [bit_mask(lambda n: n % divisor == rest) for rest in range(divisor)] for divisor in (3, 4)}
+FORMULAS = {
+    **{name: STATIC_FORMULAS[name] for name in STATIC_NAMES},
+    "min_gap": lambda t: t.gaps.min(axis=0),
+    "gap_square_sum": lambda t: (t.gaps * t.gaps).sum(axis=0),
+    "adjacent_pairs": lambda t: count_bits(t.bits & t.bits >> 1),
+    "mirror_pairs": _mirror_pairs,
+    "square_count": lambda t: t.count(SQUARES),
+    "section15_max": lambda t: t.most(SECTIONS_15),
+    "section10_distinct": lambda t: (t.sections > 0).sum(axis=0, dtype=np.uint8),
+    "end_digit_sum": lambda t: t.total - 10 * tens_sum(t),
+    "middle_sum": lambda t: t.numbers[2] + t.numbers[3],
+    "edge_sum": lambda t: t.numbers[0] + t.numbers[5],
+    **{f"multiple_{divisor}": lambda t, mask=MULTIPLES[divisor]: t.count(mask) for divisor in (3, 4, 5, 7)},
+    **{f"residue{divisor}_max": lambda t, masks=masks: t.most(masks) for divisor, masks in RESIDUES.items()},
+    **{f"section_{number}": lambda t, number=number: t.sections[number - 1] for number in range(1, 6)},
+}
+_INT16_NAMES = _INT16_FEATURES | {"min_gap", "middle_sum", "edge_sum"}
+
+
 def static_values(tickets, names=None):
     """Compute only requested static features, also for empty candidate chunks."""
     tickets = _as_combinations(tickets)
-    names = tuple(STATIC_NAMES + EXTRA_NAMES if names is None else names)
-    unknown = set(names) - set(STATIC_NAMES + EXTRA_NAMES)
+    names = tuple(FORMULAS if names is None else names)
+    unknown = set(names) - set(FORMULAS)
     if unknown:
         raise ValueError(f"Unknown static features: {sorted(unknown)}")
-    base = tuple(name for name in names if name in STATIC_NAMES)
-    output = compute_features(tickets, names=base)
+    _feature_names(name for name in names if name in STATIC_NAMES)
     if not len(tickets):
         return {name: np.empty(0, dtype=np.int16) for name in names}
-    wanted = set(names) - set(base)
-    gaps = np.diff(tickets, axis=1)
-    for name in wanted:
-        if name == "min_gap":
-            values = gaps.min(axis=1)
-        elif name == "gap_square_sum":
-            values = (gaps.astype(np.int32) ** 2).sum(axis=1)
-        elif name == "adjacent_pairs":
-            values = (gaps == 1).sum(axis=1)
-        elif name == "mirror_pairs":
-            values = sum((tickets[:, a] + tickets[:, b] == 46) for a, b in combinations(range(6), 2))
-        elif name == "square_count":
-            values = np.isin(tickets, [1, 4, 9, 16, 25, 36]).sum(axis=1)
-        elif name == "section15_max":
-            values = np.max([((tickets - 1) // 15 == i).sum(axis=1) for i in range(3)], axis=0)
-        elif name == "section10_distinct":
-            values = 1 + (np.diff((tickets - 1) // 10, axis=1) != 0).sum(axis=1)
-        elif name == "end_digit_sum":
-            values = (tickets % 10).sum(axis=1)
-        elif name == "middle_sum":
-            values = tickets[:, 2] + tickets[:, 3]
-        elif name == "edge_sum":
-            values = tickets[:, 0] + tickets[:, -1]
-        elif name.startswith("multiple_"):
-            values = (tickets % int(name.rsplit("_", 1)[1]) == 0).sum(axis=1)
-        elif name.startswith("residue"):
-            modulus = int(name[7])
-            values = np.max([(tickets % modulus == i).sum(axis=1) for i in range(modulus)], axis=0)
-        else:
-            values = ((tickets - 1) // 10 == int(name.rsplit("_", 1)[1]) - 1).sum(axis=1)
-        output[name] = np.asarray(values)
-    return {name: output[name] for name in names}
+    return measure(tickets, {name: FORMULAS[name] for name in names}, _INT16_NAMES)
 
 
 def never_seen(tickets, history, values=None):
@@ -155,19 +158,29 @@ def never_seen(tickets, history, values=None):
     벗어날 때 해당한다. 과거 1등과 여섯 개가 모두 같은 조합도 나온 적이 없으므로 포함한다.
     values 는 tickets 의 static_values 를 이미 구했을 때 넘겨 다시 계산하지 않게 한다.
     """
-    tickets = np.sort(_as_combinations(tickets), axis=1)
-    history = np.sort(_as_combinations(history), axis=1)
+    tickets, history = _as_combinations(tickets), _as_combinations(history)
     if not len(history):
         raise ValueError("Never-seen patterns need winning history")
-    place = 46 ** np.arange(6, dtype=np.int64)
-    blocked = np.isin(tickets.astype(np.int64) @ place, history.astype(np.int64) @ place)
-    seen = static_values(history)
-    values = static_values(tickets) if values is None else values
-    for name, past in seen.items():
-        if name in CATEGORICAL:
-            blocked |= ~np.isin(values[name], past)
-        else:
-            blocked |= (values[name] < past.min()) | (values[name] > past.max())
+    limits = {}
+    for name, past in static_values(history).items():
+        low, high = int(past.min()), int(past.max())
+        # 끊어지는 값은 최솟값과 최댓값 사이에서 빠진 값도 나온 적 없는 값이다.
+        limits[name] = low, high, set(range(low, high)) - set(past.tolist()) if name in CATEGORICAL else ()
+    # 과거 1등과 같은지는 번호 비트를 소수로 나눈 나머지의 표로 먼저 거르고, 남은 2% 만 정확히 견준다.
+    winners, shortlist = Tickets(history).bits, np.zeros(65_521, dtype=bool)
+    shortlist[winners % len(shortlist)] = True
+    blocked, similar = np.empty((2, len(tickets)), dtype=bool)
+    for part, chunk in ticket_chunks(tickets):
+        similar[part] = shortlist[chunk.bits % len(shortlist)]
+        found = np.zeros(len(chunk.bits), dtype=bool)
+        for name, (low, high, missing) in limits.items():
+            value = FORMULAS[name](chunk) if values is None else values[name][part]
+            found |= (value < low) | (value > high)
+            for number in missing:
+                found |= value == number
+        blocked[part] = found
+    similar = np.flatnonzero(similar)
+    blocked[similar] |= np.isin(Tickets(tickets[similar]).bits, winners)
     return blocked
 
 

@@ -47,13 +47,6 @@ import numpy as np
 
 from src.core.extremeness_scorer import ExtremenessScorer, TOTAL_COMBINATIONS
 
-try:
-    from scipy.special import ndtri  # 표준정규 역CDF (copula 모드용)
-    from scipy.stats import rankdata
-    _HAS_SCIPY = True
-except Exception:  # scipy 없으면 copula 모드 비활성(sum/group_max 는 정상 동작)
-    _HAS_SCIPY = False
-
 
 # 가장자리(양끝) 번호 - 생존율 가드레일 대상
 EDGE_NUMBERS = (1, 2, 3, 4, 5, 41, 42, 43, 44, 45)
@@ -98,8 +91,14 @@ class TailProbabilityScorer:
         self._R_inv: Optional[np.ndarray] = None   # copula 모드 R^-1
         self._fitted = False
 
-        if self.mode == 'copula' and not _HAS_SCIPY:
-            raise RuntimeError("copula 모드는 scipy 필요 (scipy.special.ndtri/scipy.stats.rankdata)")
+        if self.mode == 'copula':
+            # scipy 는 불러오는 데 1초쯤 걸리고 이 방식만 쓰므로 여기서 불러온다.
+            try:
+                from scipy.special import ndtri  # 표준정규 역CDF
+                from scipy.stats import rankdata
+            except Exception as error:
+                raise RuntimeError("copula 모드는 scipy 필요 (scipy.special.ndtri/scipy.stats.rankdata)") from error
+            self._ndtri, self._rankdata = ndtri, rankdata
 
     # ------------------------------------------------------------------
     # 특징 추출 (현행 ExtremenessScorer 와 '동일 정의' 재사용 -> 공정 비교)
@@ -137,7 +136,7 @@ class TailProbabilityScorer:
 
         if self.mode == 'copula':
             # Spearman 상관 = 랭크의 Pearson. (D,N) 랭크 행렬 -> 상관 -> 정칙화 -> 역행렬.
-            cols = [rankdata(feats[name]) for name in self.feature_set]
+            cols = [self._rankdata(feats[name]) for name in self.feature_set]
             ranks = np.vstack(cols).astype(np.float64)      # (D,N)
             R = np.corrcoef(ranks)                          # (D,D)
             R = R + np.eye(R.shape[0]) * self.copula_reg
@@ -178,7 +177,7 @@ class TailProbabilityScorer:
         cl = np.searchsorted(Ys, x, side='right').astype(np.float64)
         cdf = (cl + a) / (N + 2 * a)
         cdf = np.clip(cdf, 1e-6, 1.0 - 1e-6)
-        return ndtri(cdf)
+        return self._ndtri(cdf)
 
     # ------------------------------------------------------------------
     # 채점

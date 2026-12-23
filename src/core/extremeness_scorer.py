@@ -27,13 +27,109 @@
 """
 import logging
 import math
-from itertools import combinations
-from typing import List, Optional, Tuple
+from functools import cached_property
+from typing import Optional
 
 import numpy as np
 
 TOTAL_COMBINATIONS = 8_145_060  # C(45, 6)
 PRIMES_1_45 = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43}
+# 조합을 이만큼씩 나눠 계산한다(결과는 같다). 중간 배열이 작아야 CPU 캐시에 들어가고, 윈도우에서 메모리를 돌려주고
+# 다시 받는 시간이 들지 않는다.
+CHUNK = 4_096
+
+
+def bit_mask(test) -> int:
+    """조건에 맞는 번호 n 마다 n 번째 비트를 켠 정수."""
+    return sum(1 << n for n in range(1, 46) if test(n))
+
+
+ODD = bit_mask(lambda n: n % 2)
+LOW = bit_mask(lambda n: n <= 22)
+PRIME = bit_mask(lambda n: n in PRIMES_1_45)
+LAST_DIGITS = [bit_mask(lambda n: n % 10 == digit) for digit in range(10)]
+SECTIONS = [bit_mask(lambda n: (n - 1) // 10 == section) for section in range(5)]
+_ONES = np.unpackbits(np.arange(1 << 16, dtype=np.uint16)[:, None].view(np.uint8), axis=1).sum(axis=1, dtype=np.uint8)
+
+
+def _count_bits_by_table(words: np.ndarray) -> np.ndarray:
+    """정수마다 켜진 비트의 개수 (uint8)."""
+    return sum(_ONES[quarter] for quarter in words[:, None].view(np.uint16).T)
+
+
+count_bits = getattr(np, 'bitwise_count', _count_bits_by_table)  # numpy 2.0 부터 있다
+
+
+class Tickets:
+    """조합 (M,6) 한 묶음에서 여러 특징이 함께 쓰는 중간값. 한 번만 계산한다.
+
+    덧셈과 비교는 float32 로 한다. 작은 정수는 정확히 나타나고, numpy 는 정수보다 float32 를 빨리 계산한다.
+    """
+
+    def __init__(self, combos: np.ndarray):
+        columns = combos.T.astype(np.int64, order='C')
+        if (columns[1:] <= columns[:-1]).any():
+            columns.sort(axis=0)
+            if (columns[1:] == columns[:-1]).any():
+                raise ValueError("한 조합에 같은 번호가 두 번 있습니다")
+        if columns.shape[1] and (columns[0].min() < 1 or columns[5].max() > 45):
+            raise ValueError("번호는 1~45 여야 합니다")
+        self.columns = columns  # 오름차순 자리별 번호 (6,M)
+        self.bits = 1 << columns[0]  # 든 번호의 비트를 켠 정수 (M,)
+        for column in columns[1:]:
+            self.bits |= 1 << column
+        self.numbers = columns.astype(np.float32)
+
+    def count(self, mask: int) -> np.ndarray:
+        """mask 에 든 번호의 개수."""
+        return count_bits(self.bits & mask)
+
+    def most(self, masks) -> np.ndarray:
+        """여러 묶음 가운데 번호가 가장 많이 든 묶음의 개수."""
+        return np.array([self.count(mask) for mask in masks]).max(axis=0)
+
+    @cached_property
+    def gaps(self) -> np.ndarray:
+        """이웃 번호의 간격 (5,M)."""
+        return self.numbers[1:] - self.numbers[:-1]
+
+    @cached_property
+    def total(self) -> np.ndarray:
+        return self.numbers.sum(axis=0)
+
+    @cached_property
+    def odd_count(self) -> np.ndarray:
+        return self.count(ODD)
+
+    @cached_property
+    def sections(self) -> np.ndarray:
+        """다섯 구간마다 든 번호의 개수 (5,M)."""
+        return np.array([self.count(mask) for mask in SECTIONS])
+
+    def distinct_last_digits(self) -> np.ndarray:
+        """십의 자리를 지워 한 자리로 겹친 뒤 센다."""
+        bits = self.bits
+        for tens in (40, 20, 10):
+            bits = bits | bits >> tens
+        return count_bits(bits & 1023)
+
+    def ac_value(self) -> np.ndarray:
+        """서로 다른 번호 차이의 개수 - 5.
+
+        비트를 각 번호만큼 내리면 그 번호와의 차이가 켜진다. 자기 자신과의 차이 0 도 켜지므로 6 을 뺀다.
+        """
+        differences = self.bits >> self.columns[0]
+        for column in self.columns[1:5]:
+            differences |= self.bits >> column
+        return count_bits(differences) - np.uint8(6)
+
+    def max_consecutive(self) -> np.ndarray:
+        """1씩 이어지는 번호의 최장 길이."""
+        best = current = np.ones(len(self.bits), dtype=np.uint8)
+        for follows in self.gaps == 1:
+            current = current * follows.view(np.uint8) + np.uint8(1)
+            best = np.maximum(best, current)
+        return best
 
 
 class ExtremenessScorer:
@@ -79,14 +175,21 @@ class ExtremenessScorer:
 
         params 무관 상수 배열이므로 클래스 레벨 캐시에 1회 생성 후 재사용한다.
         반환 배열은 읽기 전용(writeable=False)으로 표시하여 캐시 오염을 방지한다
-        (score() 등은 내부에서 _to_array로 astype 복사하므로 원본을 변형하지 않음).
+        (score() 등은 내부에서 복사해 쓰므로 원본을 변형하지 않음).
         """
         if cls._ALL_COMBINATIONS_CACHE is None:
-            arr = np.fromiter(
-                (n for combo in combinations(range(1, 46), 6) for n in combo),
-                dtype=np.int8, count=TOTAL_COMBINATIONS * 6,
-            )
-            arr = arr.reshape(TOTAL_COMBINATIONS, 6)
+            arr = np.arange(1, 46, dtype=np.int8)[:, None]
+            for size in range(2, 7):
+                # 첫 번호 n 뒤에는 n 보다 큰 번호로 시작하는 조합이 온다. 사전순이라 이어진 뒷부분이다.
+                longer, start = np.empty((math.comb(45, size), size), dtype=np.int8), 0
+                for n in range(1, 46):
+                    tail = arr[np.searchsorted(arr[:, 0], n, side='right'):]
+                    part = longer[start:start + len(tail)]
+                    part[:, 0] = n
+                    for place in range(1, size):
+                        part[:, place] = tail[:, place - 1]
+                    start += len(tail)
+                arr = longer
             arr.setflags(write=False)  # 캐시 무결성 보호 (호출자 우발 변형 차단)
             cls._ALL_COMBINATIONS_CACHE = arr
         return cls._ALL_COMBINATIONS_CACHE
@@ -104,82 +207,46 @@ class ExtremenessScorer:
                 else:
                     rows.append(list(c))
             arr = np.array(rows, dtype=np.int16)
-        arr.sort(axis=1)
+        if (arr[:, 1:] < arr[:, :-1]).any():
+            arr.sort(axis=1)
         return arr
 
     @classmethod
     def _continuous_features(cls, combos: np.ndarray) -> np.ndarray:
         """(M,6) -> (M, D) 연속 특징 행렬 (float32). CONTINUOUS_FEATURES 순서."""
-        c = combos.astype(np.float32)
-        M = c.shape[0]
-        gaps = np.diff(c, axis=1)  # (M,5)
+        return np.ascontiguousarray(cls._continuous(Tickets(combos)))
 
-        sum_ = c.sum(axis=1)
-        std_ = c.std(axis=1)
-        max_gap = gaps.max(axis=1)
-        rng = c[:, -1] - c[:, 0]
-        odd = (combos % 2 == 1).sum(axis=1).astype(np.float32)
-        low = (combos <= 22).sum(axis=1).astype(np.float32)
-
-        # AC value = (서로 다른 양의 차이 개수) - (n-1=5)
-        ci = combos.astype(np.int16)
-        # 15개 쌍 차이
-        pair_idx = np.array(list(combinations(range(6), 2)))  # (15,2)
-        diffs = np.abs(ci[:, pair_idx[:, 1]] - ci[:, pair_idx[:, 0]])  # (M,15)
-        ds = np.sort(diffs, axis=1)
-        distinct_diffs = 1 + (ds[:, 1:] != ds[:, :-1]).sum(axis=1)
-        ac = (distinct_diffs - 5).astype(np.float32)
-
-        # 소수 개수
-        is_prime = np.zeros(46, dtype=bool)
-        for p in PRIMES_1_45:
-            is_prime[p] = True
-        prime_count = is_prime[combos].sum(axis=1).astype(np.float32)
-
-        # 서로 다른 끝자리 개수
-        last = (combos % 10).astype(np.int16)
-        ls = np.sort(last, axis=1)
-        distinct_last = (1 + (ls[:, 1:] != ls[:, :-1]).sum(axis=1)).astype(np.float32)
-
-        F = np.column_stack([
-            sum_, std_, max_gap, rng, odd, low, ac, prime_count, distinct_last,
-        ]).astype(np.float32)
-        return F
+    @staticmethod
+    def _continuous(tickets: Tickets) -> np.ndarray:
+        """_continuous_features 와 값은 같고, 거리 계산이 빠르도록 특징마다 한 줄로 이어진 배열."""
+        F = np.empty((9, len(tickets.bits)), dtype=np.float32)
+        F[0] = tickets.total
+        # 끝자리가 np.std(axis=1) 과 같도록 앞 번호부터 더한다.
+        spread = tickets.numbers - tickets.total / 6
+        spread *= spread
+        F[1] = np.sqrt(spread.sum(axis=0) / 6)
+        F[2] = tickets.gaps.max(axis=0)
+        F[3] = tickets.numbers[5] - tickets.numbers[0]
+        F[4] = tickets.odd_count
+        F[5] = tickets.count(LOW)
+        F[6] = tickets.ac_value()
+        F[7] = tickets.count(PRIME)
+        F[8] = tickets.distinct_last_digits()
+        return F.T
 
     @classmethod
     def _discrete_values(cls, combos: np.ndarray) -> dict:
         """페널티용 이산 차원 값들 -> {dim: (M,) int 배열}."""
-        gaps = np.diff(combos.astype(np.int16), axis=1)  # (M,5)
-        isc = (gaps == 1).astype(np.int16)
+        return cls._discrete(Tickets(combos))
 
-        # 최장 연속 길이
-        best = np.zeros(combos.shape[0], dtype=np.int16)
-        cur = np.zeros(combos.shape[0], dtype=np.int16)
-        for j in range(isc.shape[1]):
-            cur = (cur + 1) * isc[:, j]
-            best = np.maximum(best, cur)
-        max_consecutive = best + 1  # 연속 없으면 1
-
-        odd = (combos % 2 == 1).sum(axis=1).astype(np.int16)
-
-        last = (combos % 10).astype(np.int16)
-        max_same_last = np.zeros(combos.shape[0], dtype=np.int16)
-        for d in range(10):
-            cnt = (last == d).sum(axis=1).astype(np.int16)
-            max_same_last = np.maximum(max_same_last, cnt)
-
-        sec = np.minimum((combos.astype(np.int16) - 1) // 10, 4)  # 0..4
-        max_sec = np.zeros(combos.shape[0], dtype=np.int16)
-        for s in range(5):
-            cnt = (sec == s).sum(axis=1).astype(np.int16)
-            max_sec = np.maximum(max_sec, cnt)
-
-        return {
-            'max_consecutive': max_consecutive,
-            'odd_count': odd,
-            'max_same_last_digit': max_same_last,
-            'max_section_occupancy': max_sec,
-        }
+    @staticmethod
+    def _discrete(tickets: Tickets) -> dict:
+        return {name: values.astype(np.int16) for name, values in {
+            'max_consecutive': tickets.max_consecutive(),
+            'odd_count': tickets.odd_count,
+            'max_same_last_digit': tickets.most(LAST_DIGITS),
+            'max_section_occupancy': tickets.sections.max(axis=0),
+        }.items()}
 
     # ------------------------------------------------------------------
     # 학습 (역사적 당첨번호 분포)
@@ -234,9 +301,9 @@ class ExtremenessScorer:
     # 채점
     # ------------------------------------------------------------------
     def mahalanobis2(self, F: np.ndarray) -> np.ndarray:
-        d = F - self.mu
-        # (M,D)@(D,D) elementwise (M,D) -> sum axis1
-        return np.einsum('ij,jk,ik->i', d, self.cov_inv, d).astype(np.float32)
+        # 특징마다 한 줄로 이어 놓으면 더하는 순서는 'ij,jk,ik->i' 와 같고(끝자리까지 같다) 6배쯤 빠르다.
+        d = np.ascontiguousarray((F - self.mu).T)
+        return np.einsum('ji,jk,ki->i', d, self.cov_inv, d).astype(np.float32)
 
     def _penalty_one_dim(self, dim: str, vals: np.ndarray) -> np.ndarray:
         """단일 페널티 차원 기여분 (가중치 적용 전 w*pen 그대로). penalty()/score()와
@@ -249,11 +316,8 @@ class ExtremenessScorer:
             return np.zeros(len(vals), dtype=np.float32)
         table = self._penalty_tables[dim]
         default = max(table.values())  # 미관측 값은 최대 페널티
-        # np.unique를 한 번만 계산해 pen/lut 모두 재사용 (결과 불변, 효율 개선)
-        uniq = np.unique(vals)
-        pen = np.array([table.get(int(v), default) for v in uniq], dtype=np.float32)
-        lut = {int(u): pen[i] for i, u in enumerate(uniq)}
-        return w * np.array([lut[int(v)] for v in vals], dtype=np.float32)
+        # 번호가 여섯 개라 값은 0~6 이다. 색인을 intp 로 바꿔 넘기면 표를 두 배쯤 빨리 찾는다.
+        return (w * np.array([table.get(v, default) for v in range(7)], dtype=np.float32))[vals.astype(np.intp)]
 
     def penalty(self, combos: np.ndarray) -> np.ndarray:
         disc = self._discrete_values(combos)
@@ -263,24 +327,31 @@ class ExtremenessScorer:
             out += self._penalty_one_dim(dim, disc[dim])
         return out
 
-    def score(self, combos, chunk_size: int = 1_000_000) -> np.ndarray:
-        """조합 점수 (높을수록 극단 -> 우선 제거). 대량은 청크 처리."""
+    def _score_chunks(self, combos, chunk_size: int):
+        """조합을 나눠 채점한다. (구간, 거리^2, 이산 특징, 차원별 페널티, 점수)를 차례로 낸다.
+
+        점수는 float32 로 페널티를 PENALTY_DIMS 순서로 더한 뒤 거리^2 에 더한다(순서가 바뀌면 끝자리가 달라진다).
+        """
         if not self._fitted:
             raise RuntimeError("fit() 먼저 호출 필요")
-        combos = self._to_array(combos)
-        M = combos.shape[0]
-        if M <= chunk_size:
-            F = self._continuous_features(combos)
-            return self.mahalanobis2(F) + self.penalty(combos)
-        out = np.empty(M, dtype=np.float32)
-        for s in range(0, M, chunk_size):
-            e = min(s + chunk_size, M)
-            sub = combos[s:e]
-            F = self._continuous_features(sub)
-            out[s:e] = self.mahalanobis2(F) + self.penalty(sub)
+        if not isinstance(combos, np.ndarray):
+            combos = self._to_array(combos)
+        for start in range(0, len(combos), chunk_size):
+            part = slice(start, start + chunk_size)
+            tickets = Tickets(combos[part])
+            distance = self.mahalanobis2(self._continuous(tickets))
+            values = self._discrete(tickets)
+            penalties = {dim: self._penalty_one_dim(dim, values[dim]) for dim in self.PENALTY_DIMS}
+            yield part, distance, values, penalties, distance + sum(penalties.values())
+
+    def score(self, combos, chunk_size: int = CHUNK) -> np.ndarray:
+        """조합 점수 (높을수록 극단 -> 우선 제거). 대량은 청크 처리."""
+        out = np.empty(len(combos), dtype=np.float32)
+        for part, _, _, _, total in self._score_chunks(combos, chunk_size):
+            out[part] = total
         return out
 
-    def score_components(self, combos, chunk_size: int = 1_000_000) -> dict:
+    def score_components(self, combos, chunk_size: int = CHUNK) -> dict:
         """score()와 '완전히 동일한 수식/순서/dtype'으로 점수를 계산하되, 성분별로 분해해
         반환한다(진단/로그 전용). total은 score()와 비트 단위로 동일하다.
 
@@ -298,51 +369,19 @@ class ExtremenessScorer:
             }
           }
 
-        동일성 보장: total[s:e] = mahalanobis2(F) + sum_dim(_penalty_one_dim(dim))
-        이며, penalty()는 동일한 _penalty_one_dim을 동일 순서로 합산하므로
-        total == score() (np.testing.assert_allclose rtol=0 atol=0 통과)."""
-        if not self._fitted:
-            raise RuntimeError("fit() 먼저 호출 필요")
-        combos = self._to_array(combos)
-        M = combos.shape[0]
-
-        total = np.empty(M, dtype=np.float32)
-        maha = np.empty(M, dtype=np.float32)
-        pen_parts = {dim: np.empty(M, dtype=np.float32) for dim in self.PENALTY_DIMS}
-        feat_parts = {dim: np.empty(M, dtype=np.int16) for dim in self.PENALTY_DIMS}
-
-        for s in range(0, M, chunk_size):
-            e = min(s + chunk_size, M)
-            sub = combos[s:e]
-            F = self._continuous_features(sub)
-            m = self.mahalanobis2(F)
-            maha[s:e] = m
-            disc = self._discrete_values(sub)
-            # 동일성 보장(핵심): score()는 `mahalanobis2(F) + penalty(sub)`이고
-            # penalty()는 float32 0배열에서 PENALTY_DIMS 순서로 _penalty_one_dim을 누적한다.
-            # 따라서 여기서도 '동일하게' float32 0에서 동일 순서로 페널티를 합산한 뒤
-            # 마지막에 mahalanobis2를 더해야 부동소수 연산순서까지 일치한다.
-            pen_sum = np.zeros(e - s, dtype=np.float32)
+        동일성 보장: score()와 이 함수는 같은 _score_chunks 를 쓴다."""
+        total, maha = np.empty(len(combos), dtype=np.float32), np.empty(len(combos), dtype=np.float32)
+        pen_parts = {dim: np.empty(len(combos), dtype=np.float32) for dim in self.PENALTY_DIMS}
+        feat_parts = {dim: np.empty(len(combos), dtype=np.int16) for dim in self.PENALTY_DIMS}
+        for part, distance, values, penalties, score in self._score_chunks(combos, chunk_size):
+            total[part], maha[part] = score, distance
             for dim in self.PENALTY_DIMS:
-                p = self._penalty_one_dim(dim, disc[dim])
-                pen_parts[dim][s:e] = p
-                feat_parts[dim][s:e] = disc[dim].astype(np.int16)
-                pen_sum = pen_sum + p
-            total[s:e] = m + pen_sum
-
+                pen_parts[dim][part], feat_parts[dim][part] = penalties[dim], values[dim]
         return {
             'total': total,
             'mahalanobis2': maha,
-            'pen_max_consecutive': pen_parts['max_consecutive'],
-            'pen_odd_count': pen_parts['odd_count'],
-            'pen_max_same_last_digit': pen_parts['max_same_last_digit'],
-            'pen_max_section_occupancy': pen_parts['max_section_occupancy'],
-            'features': {
-                'max_consecutive': feat_parts['max_consecutive'],
-                'odd_count': feat_parts['odd_count'],
-                'max_same_last_digit': feat_parts['max_same_last_digit'],
-                'max_section_occupancy': feat_parts['max_section_occupancy'],
-            },
+            **{f'pen_{dim}': pen_parts[dim] for dim in self.PENALTY_DIMS},
+            'features': feat_parts,
         }
 
     # ------------------------------------------------------------------

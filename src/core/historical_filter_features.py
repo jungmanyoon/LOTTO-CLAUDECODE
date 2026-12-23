@@ -16,7 +16,7 @@ from typing import Mapping, Optional, Sequence
 
 import numpy as np
 
-from src.core.extremeness_scorer import PRIMES_1_45
+from src.core.extremeness_scorer import CHUNK, LAST_DIGITS, LOW, PRIME, Tickets, bit_mask
 
 
 FEATURE_NAMES = (
@@ -103,9 +103,30 @@ LEGACY_FILTER_NOTES = {
 DYNAMIC_FEATURES = frozenset({"previous_overlap", "max_streak_extension"})
 STREAK_BASELINE = 6 / 45
 STREAK_MIN_OPPORTUNITIES = 30
-_PAIR_INDICES = tuple(combinations(range(6), 2))
 _TRIPLE_INDICES = tuple(combinations(range(6), 3))
-_PRIME_LOOKUP = np.array([n in PRIMES_1_45 for n in range(46)], dtype=np.int8)
+MULTIPLES = {divisor: bit_mask(lambda n: n % divisor == 0) for divisor in range(3, 8)}
+# 이력이 필요 없는 특징의 식. t 는 조합 한 묶음(Tickets)이다.
+STATIC_FORMULAS = {
+    "sum": lambda t: t.total,
+    "odd_count": lambda t: t.odd_count,
+    "max_gap": lambda t: t.gaps.max(axis=0),
+    "range": lambda t: t.numbers[5] - t.numbers[0],
+    "std_x10": lambda t: _std_x10(t.numbers),
+    "ac_value": Tickets.ac_value,
+    "prime_count": lambda t: t.count(PRIME),
+    "distinct_last_digits": Tickets.distinct_last_digits,
+    "max_consecutive": Tickets.max_consecutive,
+    "max_same_last_digit": lambda t: t.most(LAST_DIGITS),
+    "max_section_occupancy": lambda t: t.sections.max(axis=0),
+    "digit_sum": lambda t: t.total - 9 * tens_sum(t),
+    "low_count": lambda t: t.count(LOW),
+    "max_multiple_count": lambda t: t.most(MULTIPLES.values()),
+    "max_arithmetic_length": lambda t: _arithmetic_lengths(t.numbers),
+    "geometric_triples": lambda t: _geometric_triples(t.numbers),
+}
+_INT16_FEATURES = frozenset(
+    {"max_gap", "range", "std_x10", "max_consecutive", "max_arithmetic_length", "geometric_triples"}
+)
 
 
 def _feature_names(names) -> tuple:
@@ -141,11 +162,13 @@ def _as_combinations(combos) -> np.ndarray:
         return np.empty((0, 6), dtype=np.int16)
     if combos.ndim != 2 or combos.shape[1] != 6 or combos.dtype.kind not in "iu":
         raise ValueError("Tickets must have shape (N, 6) and integer dtype")
-    if np.any(combos < 1) or np.any(combos > 45):
+    if combos.min() < 1 or combos.max() > 45:
         raise ValueError("Ticket numbers must be in 1..45")
-    ordered = np.sort(combos.astype(np.int16), axis=1)
-    if np.any(np.diff(ordered, axis=1) == 0):
-        raise ValueError("A ticket must contain six distinct numbers")
+    ordered = combos.astype(np.int16)
+    if np.any(ordered[:, 1:] <= ordered[:, :-1]):
+        ordered.sort(axis=1)
+        if np.any(ordered[:, 1:] == ordered[:, :-1]):
+            raise ValueError("A ticket must contain six distinct numbers")
     return ordered
 
 
@@ -171,19 +194,51 @@ def _context_values(context: Optional[Mapping]) -> tuple:
     return previous, streaks.astype(np.int64, copy=False)
 
 
-def _arithmetic_lengths(ordered: np.ndarray) -> np.ndarray:
-    """Vectorized dynamic programming over the 15 possible final-number pairs."""
-    count = len(ordered)
-    lengths = np.full((count, 6, 6), 2, dtype=np.int8)
-    best = np.full(count, 2, dtype=np.int16)
-    for right in range(2, 6):
-        for middle in range(1, right):
-            for left in range(middle):
-                extends = ordered[:, left] + ordered[:, right] == 2 * ordered[:, middle]
-                candidate = np.where(extends, lengths[:, left, middle] + 1, 2)
-                lengths[:, middle, right] = np.maximum(lengths[:, middle, right], candidate)
-            best = np.maximum(best, lengths[:, middle, right])
-    return best
+def tens_sum(tickets: Tickets) -> np.ndarray:
+    """십의 자리 숫자의 합."""
+    return (tickets.columns.astype(np.int8) // 10).sum(axis=0, dtype=np.int8).astype(np.float32)
+
+
+def _std_x10(columns: np.ndarray) -> np.ndarray:
+    """표준편차의 10배를 반올림한 값. 표준편차 = sqrt(6 * 제곱합 - 합의 제곱) / 6 이고 괄호 안은 정수다.
+
+    나올 수 있는 정수(0~16,200) 모두에서 float32 로 구해도 np.std 를 쓴 것과 같음을 시험으로 확인한다.
+    """
+    return np.rint(np.sqrt(6 * (columns * columns).sum(axis=0) - columns.sum(axis=0) ** 2) * (10 / 6))
+
+
+def _arithmetic_lengths(numbers: np.ndarray) -> np.ndarray:
+    """차이가 일정한 번호의 최장 개수. 앞의 여럿이 등차이고 끝의 셋도 등차이면 전체가 등차다."""
+    twice = numbers + numbers
+    steady = {(a, b, c): numbers[a] + numbers[c] == twice[b] for a, b, c in _TRIPLE_INDICES}
+    length = np.full(numbers.shape[1], 2, dtype=np.int8)
+    for size in range(3, 7):
+        places = list(combinations(range(6), size))
+        for place in places if size > 3 else ():
+            steady[place] = steady[place[:-1]] & steady[place[-3:]]
+        length += np.logical_or.reduce([steady[place] for place in places]).view(np.int8)
+    return length
+
+
+def _geometric_triples(numbers: np.ndarray) -> np.ndarray:
+    squares = numbers * numbers
+    return sum((numbers[a] * numbers[c] == squares[b]).view(np.uint8) for a, b, c in _TRIPLE_INDICES)
+
+
+def ticket_chunks(ordered: np.ndarray):
+    """조합을 CHUNK 개씩 나눠 (구간, Tickets)를 차례로 낸다."""
+    for start in range(0, len(ordered), CHUNK):
+        part = slice(start, start + CHUNK)
+        yield part, Tickets(ordered[part])
+
+
+def measure(ordered: np.ndarray, formulas: Mapping, int16_names) -> dict:
+    """조합 전체의 {이름: 값}. int16_names 는 int16, 나머지는 int64 배열이다."""
+    output = {name: np.empty(len(ordered), np.int16 if name in int16_names else np.int64) for name in formulas}
+    for part, tickets in ticket_chunks(ordered):
+        for name, formula in formulas.items():
+            output[name][part] = formula(tickets)
+    return output
 
 
 def compute_features(combos, context=None, names=None) -> dict:
@@ -200,68 +255,10 @@ def compute_features(combos, context=None, names=None) -> dict:
     ordered = _as_combinations(combos)
     wanted = set(selected)
     dynamic_context = _context_values(context) if wanted & DYNAMIC_FEATURES else None
-    count = len(ordered)
-    output = {}
-    if not selected:
-        return output
-    if count == 0:
+    if not len(ordered):
         return {name: np.empty(0, dtype=np.int64) for name in selected}
-    if "sum" in wanted:
-        output["sum"] = ordered.sum(axis=1)
-    if "odd_count" in wanted:
-        output["odd_count"] = (ordered % 2).sum(axis=1)
-    if wanted & {"max_gap", "max_consecutive"}:
-        gaps = np.diff(ordered, axis=1)
-        if "max_gap" in wanted:
-            output["max_gap"] = gaps.max(axis=1)
-        if "max_consecutive" in wanted:
-            best = current = np.ones(count, dtype=np.int16)
-            for column in range(5):
-                current = np.where(gaps[:, column] == 1, current + 1, 1)
-                best = np.maximum(best, current)
-            output["max_consecutive"] = best
-    if "range" in wanted:
-        output["range"] = ordered[:, -1] - ordered[:, 0]
-    if "std_x10" in wanted:
-        output["std_x10"] = np.rint(10 * ordered.std(axis=1)).astype(np.int16)
-    if "ac_value" in wanted:
-        differences = np.column_stack([ordered[:, j] - ordered[:, i] for i, j in _PAIR_INDICES])
-        differences.sort(axis=1)
-        output["ac_value"] = (np.diff(differences, axis=1) != 0).sum(axis=1) - 4
-    if "prime_count" in wanted:
-        output["prime_count"] = _PRIME_LOOKUP[ordered].sum(axis=1)
-    if wanted & {"distinct_last_digits", "max_same_last_digit", "digit_sum"}:
-        last_digits = ordered % 10
-        if "distinct_last_digits" in wanted:
-            sorted_digits = np.sort(last_digits, axis=1)
-            output["distinct_last_digits"] = 1 + (np.diff(sorted_digits, axis=1) != 0).sum(axis=1)
-        if "max_same_last_digit" in wanted:
-            maximum = np.zeros(count, dtype=np.int16)
-            for digit in range(10):
-                maximum = np.maximum(maximum, (last_digits == digit).sum(axis=1))
-            output["max_same_last_digit"] = maximum
-        if "digit_sum" in wanted:
-            output["digit_sum"] = (ordered // 10 + last_digits).sum(axis=1)
-    if "max_section_occupancy" in wanted:
-        sections = (ordered - 1) // 10
-        maximum = np.zeros(count, dtype=np.int16)
-        for section in range(5):
-            maximum = np.maximum(maximum, (sections == section).sum(axis=1))
-        output["max_section_occupancy"] = maximum
-    if "low_count" in wanted:
-        output["low_count"] = (ordered <= 22).sum(axis=1)
-    if "max_multiple_count" in wanted:
-        maximum = np.zeros(count, dtype=np.int16)
-        for divisor in range(3, 8):
-            maximum = np.maximum(maximum, (ordered % divisor == 0).sum(axis=1))
-        output["max_multiple_count"] = maximum
-    if "max_arithmetic_length" in wanted:
-        output["max_arithmetic_length"] = _arithmetic_lengths(ordered)
-    if "geometric_triples" in wanted:
-        total = np.zeros(count, dtype=np.int16)
-        for a, b, c in _TRIPLE_INDICES:
-            total += ordered[:, a] * ordered[:, c] == ordered[:, b] ** 2
-        output["geometric_triples"] = total
+    output = measure(ordered, {name: STATIC_FORMULAS[name] for name in selected if name not in DYNAMIC_FEATURES},
+                     _INT16_FEATURES)
     if wanted & DYNAMIC_FEATURES:
         previous, streaks = dynamic_context
         if "previous_overlap" in wanted:

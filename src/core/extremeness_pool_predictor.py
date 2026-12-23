@@ -322,9 +322,8 @@ class ExtremenessPoolPredictor:
             diag_str = json.dumps(diag, ensure_ascii=True)
             tmp_cache = cache_path + '.tmp'
             with open(tmp_cache, 'wb') as f:
-                np.savez_compressed(f, combos=self._pool_combos,
-                                    quality=self._pool_quality,
-                                    diagnostics=np.array(diag_str))
+                # 압축하지 않는다. 9MB 가 15MB 로 늘지만 쓰기가 1초쯤, 다음 실행의 읽기가 0.1초쯤 빨라진다.
+                np.savez(f, combos=self._pool_combos, quality=self._pool_quality, diagnostics=np.array(diag_str))
             os.replace(tmp_cache, cache_path)
             # [코드리뷰 2026-06-27 P2] 같은 (선택방식, 학습회차, K)의 옛 wver npz 정리.
             # 캐시키가 결정적이라 옛 wver는 절대 재로드되지 않지만 디스크에 영구 누적되므로
@@ -365,7 +364,9 @@ class ExtremenessPoolPredictor:
                 break
             take = min(len(scores), take * 2)
         pool_idx = kept[ExtremenessScorer.select_pool(scores[kept], size)]
-        removed = int(np.isin(ExtremenessScorer.select_pool(scores, size), idx[blocked]).sum())
+        inside = np.zeros(len(scores), dtype=bool)
+        inside[ExtremenessScorer.select_pool(scores, size)] = True
+        removed = int(np.count_nonzero(inside[idx[blocked]]))
         self.logger.info(f"[극단풀] 역대 0회 모습 {removed:,}개를 후보에서 빼고 다음 순위로 채움")
         return pool_idx, removed
 
@@ -381,19 +382,34 @@ class ExtremenessPoolPredictor:
         measured = [(name, label, np.asarray(features[name]), past[name],
                      ['없음' if v == 1 and name != 'odd_count' else f'{v}{unit}' for v in range(7)])
                     for name, label, unit in shown]
-        # 합계는 값이 많아 여섯 구간으로 묶는다.
-        edges = np.array([81, 111, 141, 171, 201])
+        # 합계는 값이 많아 여섯 구간으로 묶는다. 합은 255 이하라 한 바이트로 더하고, 합마다의 구간을 표에서 찾는다.
+        section = np.digitize(np.arange(256), [81, 111, 141, 171, 201]).astype(np.uint8)
         names = ['80 이하', '81~110', '111~140', '141~170', '171~200', '201 이상']
-        measured.append(('sum', '번호 여섯 개의 합', np.digitize(combos.sum(axis=1, dtype=np.int32), edges),
-                         np.digitize(win_train.sum(axis=1), edges), names))
+        sums = np.zeros(len(combos), dtype=np.uint8)
+        for column in combos.T:
+            sums += column.astype(np.uint8)
+        measured.append(('sum', '번호 여섯 개의 합', section[sums], section[win_train.sum(axis=1)], names))
         table = []
         for name, label, values, wins, texts in measured:
-            total, kept, won = (np.bincount(np.asarray(v).astype(np.int64), minlength=len(texts))
+            total, kept, won = ([int(np.count_nonzero(v == i)) for i in range(len(texts))]
                                 for v in (values, values[pool_idx], wins))
             table.append({'name': name, 'label': label, 'rows': [
-                {'value': texts[i], 'wins': int(won[i]), 'total': int(total[i]), 'kept': int(kept[i])}
-                for i in np.flatnonzero(total)]})
+                {'value': texts[i], 'wins': won[i], 'total': total[i], 'kept': kept[i]}
+                for i in range(len(texts)) if total[i]]})
         return table
+
+    @staticmethod
+    def _removed_extremes(scores, pool_idx, count=5):
+        """(후보에서 빠진 조합의 인덱스, 그 가운데 점수가 가장 높은 count개를 높은 순으로). 전체 정렬은 하지 않는다."""
+        outside = np.ones(len(scores), dtype=bool)
+        outside[pool_idx] = False
+        removed = np.flatnonzero(outside)
+        count = min(count, len(removed))
+        if count == 0:
+            return removed, removed
+        left = scores[removed]
+        top = np.argpartition(left, len(left) - count)[len(left) - count:]
+        return removed, removed[top[np.argsort(left[top])[::-1]]]
 
     # ------------------------------------------------------------------
     # 꼬리확률 제거 진단 (2026-06-07 사용자 채택 - '왜 버렸는지' 투명 표시)
@@ -409,29 +425,21 @@ class ExtremenessPoolPredictor:
         total_n = len(scores)
         keep_n = len(pool_idx)
         removed_n = total_n - keep_n
-        keep_mask = np.zeros(total_n, dtype=bool)
-        keep_mask[pool_idx] = True
-        removed_mask = ~keep_mask
+        removed_mask = np.ones(total_n, dtype=bool)
+        removed_mask[pool_idx] = False
         cutoff = float(scores[pool_idx].max()) if keep_n > 0 else float('nan')
         combos_all = _ES.all_combinations()
 
-        # 제거된 가장 극단적 조합 Top-5 + 특징별 사유 (argpartition - 전체정렬 금지)
+        # 제거된 가장 극단적 조합 Top-5 + 특징별 사유
         examples = []
-        if removed_n > 0:
-            rem_idx = np.flatnonzero(removed_mask)
-            rem_sc = scores[rem_idx]
-            topn = min(5, removed_n)
-            part = np.argpartition(rem_sc, removed_n - topn)[removed_n - topn:]
-            part = part[np.argsort(rem_sc[part])[::-1]]
-            for p in part:
-                gi = int(rem_idx[p])
-                nums = [int(x) for x in combos_all[gi]]
-                ex = scorer.explain(nums)[:3]  # 상위 3개 제거 사유
-                examples.append({
-                    'numbers': nums,
-                    'score': round(float(scores[gi]), 2),
-                    'reasons': [[r['feature'], r['tail_pct'], r['tail_side']] for r in ex],
-                })
+        for gi in self._removed_extremes(scores, pool_idx)[1]:
+            nums = [int(x) for x in combos_all[gi]]
+            ex = scorer.explain(nums)[:3]  # 상위 3개 제거 사유
+            examples.append({
+                'numbers': nums,
+                'score': round(float(scores[gi]), 2),
+                'reasons': [[r['feature'], r['tail_pct'], r['tail_side']] for r in ex],
+            })
 
         # 가장자리 제거율 (양끝은 역사상 드물어 데이터 본질적으로 많이 제거됨 - 검증 확인됨)
         has1 = (combos_all == 1).any(axis=1)
@@ -502,24 +510,14 @@ class ExtremenessPoolPredictor:
         재계산 경로에서만 보이고 캐시 히트하는 정상 운영 다수 사이클에선 설명이 통째로 누락됐다.
         """
         from src.core.tail_probability_scorer import TailProbabilityScorer
-        total_n = len(scores)
-        keep_mask = np.zeros(total_n, dtype=bool)
-        keep_mask[pool_idx] = True
-        removed_mask = ~keep_mask
-        removed_n = int(removed_mask.sum())
-        if removed_n == 0:
+        # 마할라 점수가 가장 큰(=가장 극단) 제거 조합 Top-5
+        extremes = self._removed_extremes(scores, pool_idx)[1]
+        if len(extremes) == 0:
             return []
         tail = TailProbabilityScorer(self.db, mode='group_max')
         tail.fit(win_train)
-        # 마할라 점수가 가장 큰(=가장 극단) 제거 조합 Top-5 (argpartition - 전체정렬 금지)
-        rem_idx = np.flatnonzero(removed_mask)
-        rem_sc = scores[rem_idx]
-        topn = min(5, removed_n)
-        part = np.argpartition(rem_sc, removed_n - topn)[removed_n - topn:]
-        part = part[np.argsort(rem_sc[part])[::-1]]
         lines = ["[극단풀-하이브리드] 선택=마할라노비스(정확도), 제거사유는 아래 tail 꼬리확률로 설명(표시전용):"]
-        for p in part:
-            gi = int(rem_idx[p])
+        for gi in extremes:
             nums = [int(x) for x in combos[gi]]
             try:
                 ex = tail.explain(nums)[:3]
@@ -563,10 +561,9 @@ class ExtremenessPoolPredictor:
         keep_n = len(pool_idx)
         removed_n = total_n - keep_n
 
-        # 유지군/제거군 마스크 (원본 scores 불변 - 인덱스 마스크만 사용)
-        keep_mask = np.zeros(total_n, dtype=bool)
-        keep_mask[pool_idx] = True
-        removed_mask = ~keep_mask
+        # 유지군/제거군 인덱스 (원본 scores 불변). 평균의 끝자리는 더하는 순서에 달려 있어 둘 다 조합 순서로 둔다.
+        removed, extremes = self._removed_extremes(scores, pool_idx)
+        kept = np.sort(pool_idx)
 
         # 컷오프(설명용): 유지된 K개 중 최대 점수 = 컷오프 경계. 이 값 초과분이 제거됨.
         cutoff = float(scores[pool_idx].max()) if keep_n > 0 else float('nan')
@@ -583,7 +580,7 @@ class ExtremenessPoolPredictor:
         for label, key in comp_keys:
             arr = comp[key]
             if removed_n > 0 and keep_n > 0:
-                d = float(arr[removed_mask].mean() - arr[keep_mask].mean())
+                d = float(arr[removed].mean() - arr[kept].mean())
             else:
                 d = 0.0
             deltas[label] = max(0.0, d)  # 음수 클램프
@@ -596,46 +593,33 @@ class ExtremenessPoolPredictor:
         feats = comp['features']
         intuitive = {}
         if removed_n > 0:
-            mc = feats['max_consecutive'][removed_mask]
-            msld = feats['max_same_last_digit'][removed_mask]
-            mso = feats['max_section_occupancy'][removed_mask]
-            oc = feats['odd_count'][removed_mask]
-            intuitive['구간 4+몰림'] = float((mso >= 4).mean() * 100.0)
-            intuitive['끝자리 3+동일'] = float((msld >= 3).mean() * 100.0)
+            def share(found):
+                """제거군 가운데 해당하는 비율(%) = (전체에서 센 수 - 유지군에서 센 수) / 제거군."""
+                return (np.count_nonzero(found) - np.count_nonzero(found[kept])) / removed_n * 100.0
+
+            intuitive['구간 4+몰림'] = share(feats['max_section_occupancy'] >= 4)
+            intuitive['끝자리 3+동일'] = share(feats['max_same_last_digit'] >= 3)
             # 홀짝 쏠림: 0,1,5,6 (6홀/6짝/5홀1짝/1홀5짝)
-            intuitive['홀짝 쏠림'] = float(np.isin(oc, [0, 1, 5, 6]).mean() * 100.0)
-            intuitive['연속 4+'] = float((mc >= 4).mean() * 100.0)
+            intuitive['홀짝 쏠림'] = share((feats['odd_count'] <= 1) | (feats['odd_count'] >= 5))
+            intuitive['연속 4+'] = share(feats['max_consecutive'] >= 4)
         else:
             intuitive = {'구간 4+몰림': 0.0, '끝자리 3+동일': 0.0, '홀짝 쏠림': 0.0, '연속 4+': 0.0}
 
-        # --- 제거된 가장 극단적 조합 Top-5 (argpartition - 전체정렬 금지) ---
-        examples = []
-        if removed_n > 0:
-            removed_indices = np.flatnonzero(removed_mask)
-            removed_scores = scores[removed_indices]  # 원본 불변(읽기만)
-            topn = min(5, removed_n)
-            # 점수 내림차순 Top-N: 부분선택 후 그 안에서만 정렬(전체정렬 금지)
-            part = np.argpartition(removed_scores, removed_n - topn)[removed_n - topn:]
-            part = part[np.argsort(removed_scores[part])[::-1]]
-            from src.core.extremeness_scorer import ExtremenessScorer as _ES
-            combos_all = _ES.all_combinations()
-            mc_all = feats['max_consecutive']
-            for p in part:
-                gi = int(removed_indices[p])
-                nums = [int(x) for x in combos_all[gi]]
-                examples.append({
-                    'numbers': nums,
-                    'score': round(float(scores[gi]), 2),
-                    'max_consecutive': int(mc_all[gi]),
-                })
+        # --- 제거된 가장 극단적 조합 Top-5 ---
+        from src.core.extremeness_scorer import ExtremenessScorer as _ES
+        combos_all = _ES.all_combinations()
+        examples = [{
+            'numbers': [int(x) for x in combos_all[gi]],
+            'score': round(float(scores[gi]), 2),
+            'max_consecutive': int(feats['max_consecutive'][gi]),
+        } for gi in extremes]
 
         # --- 남은 풀 평균(역대 분포 근접 확인용) ---
         pool_sum_mean = 0.0
         pool_odd_mean = 0.0
         if keep_n > 0:
-            kc = self._pool_combos.astype(np.int32)
-            pool_sum_mean = float(kc.sum(axis=1).mean())
-            pool_odd_mean = float((kc % 2 == 1).sum(axis=1).mean())
+            pool_sum_mean = float(self._pool_combos.sum(dtype=np.int64) / keep_n)
+            pool_odd_mean = float(np.count_nonzero(self._pool_combos & 1) / keep_n)
 
         return {
             'total': int(total_n),
