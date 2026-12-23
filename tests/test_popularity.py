@@ -234,6 +234,9 @@ def test_a_bundle_uses_typical_candidates_that_people_buy_least(predictor, monke
     assert predictor.bundle(5, seed=1) == predictor.bundle(5, seed=1)
     assert all(3 in ticket["numbers"] for ticket in predictor.bundle(5, include=[3]))
     assert predictor.bundle(5, include=[1, 2, 3, 4, 5, 6]) == []
+    # 번호를 정해 넣어 조합이 적어도 누를 때마다 다른 묶음이 나온다.
+    few = {frozenset(tuple(t["numbers"]) for t in predictor.bundle(5, include=[3, 17], seed=seed)) for seed in range(20)}
+    assert len(few) > 8
     predictor._bundle_pool = None
     monkeypatch.setattr(popularity, "load_model", lambda cutoff: None)
     with pytest.raises(RuntimeError, match="몰림 모형이 없어"):

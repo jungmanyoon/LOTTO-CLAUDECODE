@@ -170,6 +170,55 @@ process.stdout.write(JSON.stringify([a.innerHTML, b.textContent, c.innerHTML]));
     assert "준비하는 중" in waiting
 
 
+@needs_node
+def test_stage_tests_show_every_step_and_mark_what_is_used():
+    row = {"side": "이상", "expected": 20.0, "recent": [1, 5.2], "luck": 0.5, "passed": False}
+    result = {"round": 1256, "changes": {"in": ["홀수 개수 5 이상"], "out": []}, "labels": {"odd_count": "홀수 개수", "match_all": "과거 1등과 같은 번호"}, "rows": [
+        {**row, "name": "odd_count", "k": 5, "removed": 814506, "caught": 4, "luck": 1e-9, "passed": True},
+        {**row, "name": "odd_count", "k": 6, "removed": 8145, "caught": 1},
+        {**row, "name": "match_all", "k": 6, "removed": 1256, "caught": 0, "expected": 0.1}]}
+    amounts = [{"kept": 1500000, "removed": 0.816, "hits": 147, "expected": 138.1, "current": True},
+               {"kept": 200000, "removed": 0.975, "hits": 17, "expected": 18.4, "current": False}]
+    data = {"result": result, "amounts": amounts, "amount_rounds": 750, "amount_window": 150, "total": 8145060, "recent": 300}
+    out = run_page_script("let __stageTests", "let __sysMetrics", """
+const boxes = {}, made = {}, escapeHtml = String; let answer = {ok: false};
+const document = {querySelector: q => boxes[q] = boxes[q] || {innerHTML: '', isConnected: true},
+  getElementById: id => made[id] = made[id] || {value: 'match_all', addEventListener: (_, run) => made[id].change = run}};
+let asked = 0; const fetchJson = async () => { asked++; return answer; };
+""", """
+(async () => {
+  const amount = '#amountTests .disc-body', stage = '#stageTests .disc-body';
+  await showStageTests(); const failed = boxes[stage].innerHTML;  // 실패하면 다시 열 때 또 묻는다.
+  answer = {ok: true, data: """ + json.dumps(data) + """}; await showStageTests(); await showStageTests();
+  const first = made.stageRows.innerHTML; made.stagePattern.value = 'odd_count'; made.stagePattern.change();
+  const seen = [failed, boxes[amount].innerHTML, boxes[stage].innerHTML, first, made.stageRows.innerHTML];
+  __stageTests = {...__stageTests, result: null, amounts: []}; boxes[stage].innerHTML = ''; await showStageTests();
+  seen.push(boxes[amount].innerHTML, boxes[stage].innerHTML, asked);
+  __stageTests = null; boxes[amount] = null; boxes[stage] = null; const late = showStageTests(), gone = boxes[stage];
+  gone.isConnected = false; await late; seen.push(gone.innerHTML);  // 받는 사이 새로 그려졌으면 옛 칸에 그리지 않는다.
+  process.stdout.write(JSON.stringify(seen));
+})();""")
+    failed, amount, stage, match, odd, no_amount, no_stage, asked, late = out
+    assert "다시 열어 주세요" in failed and asked == 2 and "불러오는 중" in late
+    assert "최근 750회를 150회씩 나눠" in amount and '<tr class="now"><td>81.6%</td>' in amount and "<td>147회</td><td>138.1회</td><td>1.06배</td>" in amount and "<tr><td>97.5%</td>" in amount
+    assert "통과한 단계 1개를 후보에서 뺍니다" in stage and "1,256회 추첨으로 바뀐 것 · 새로 통과: 홀수 개수 5 이상" in stage
+    assert "과거 1등과 같은 번호 6 이상" in match and "0.02%" in match and "0 / 0.1" in match
+    assert odd.index("홀수 개수 6 이상") < odd.index("홀수 개수 5 이상") and '<tr class="now"><td>홀수 개수 5 이상</td>' in odd
+    assert "다음 주간 작업" in no_amount and "다음 주간 작업" in no_stage
+
+
+def test_stage_api_tells_what_is_saved(client, monkeypatch):
+    from src.core import extremeness_threshold_selector, stage_rules
+
+    found = client.get("/api/stage-rules").get_json()
+    current = [row for row in found["amounts"] if row["current"]]
+    assert len(found["result"]["rows"]) > 1000 and len(current) == 1 and current[0]["removed"] > 0.8
+    monkeypatch.setattr(stage_rules, "load", lambda: None)
+    monkeypatch.setattr(extremeness_threshold_selector, "load_policy", lambda: None)
+    empty = client.get("/api/stage-rules")
+    assert empty.status_code == 200 and empty.get_json()["result"] is None and empty.get_json()["amounts"] == []
+
+
 def test_removed_patterns_come_from_the_newest_pool_file(client, monkeypatch, tmp_path):
     monkeypatch.setitem(dash.app.config, "HISTORICAL_STATUS_ROOT", str(tmp_path))
     monkeypatch.delenv("LOTTO_POOL_MODE", raising=False)
@@ -403,6 +452,9 @@ def bundle_server(client, monkeypatch):
             calls["built"] += 1
             calls["latest"] += calls["arrived"]
             self._train_until = calls["latest"]
+
+        def outdated(self, latest):
+            return self._train_until < latest
 
         def bundle(self, count, include=()):
             calls["asked"].append((count, list(include)))

@@ -33,7 +33,12 @@ FULL_TABLE_FEATURES = frozenset(
         "previous_overlap",
     }
 )
-_SOURCES = ("occurrence_patterns.py", "historical_filter_features.py", "legacy_occurrence_patterns.py")
+_SOURCES = (
+    "occurrence_patterns.py",
+    "historical_filter_features.py",
+    "legacy_occurrence_patterns.py",
+    "extremeness_scorer.py",
+)
 _CHOOSE = np.asarray([[math.comb(n, k) for k in range(7)] for n in range(46)], dtype=np.int64)
 _KEEP5 = np.asarray(list(combinations(range(6), 5)))
 _KEEP4 = np.asarray(list(combinations(range(6), 4)))

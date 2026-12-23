@@ -81,7 +81,7 @@ class ExtremenessPoolPredictor:
         self._train_until = None
         self._quiet = None            # (풀, 덜 몰리는 후보, 선택 점수). 같은 풀이면 다시 계산하지 않는다
         self._bundle_pool = None      # (전형성이 위 절반인 후보, 몰림, 전형성 백분위)
-        self._stages = []             # 단계 시험을 통과해 자동으로 빠지는 기준
+        self._stages = None           # 단계 시험을 통과해 자동으로 빠지는 기준. 단계를 쓰지 않는 방식이면 None
 
     # ------------------------------------------------------------------
     def _resolve_target_k(self, cutoff: Optional[int] = None) -> int:
@@ -183,7 +183,8 @@ class ExtremenessPoolPredictor:
     # ------------------------------------------------------------------
     def build_pool(self, train_until: Optional[int] = None, force: bool = False) -> int:
         """극단 제거 풀 형성 (캐시 활용). 반환: 풀 크기."""
-        from src.core import historical_filter_features, legacy_occurrence_patterns, occurrence_patterns, stage_rules
+        from src.core import (extremeness_scorer, historical_filter_features, legacy_occurrence_patterns,
+                              occurrence_patterns, stage_rules)
         from src.core.extremeness_scorer import ExtremenessScorer
 
         if train_until is None:
@@ -233,11 +234,11 @@ class ExtremenessPoolPredictor:
         self.weights_applied = bool(weight_json and 'best_params' in weight_json)
         # 수정 시각은 배포나 복사로 같아질 수 있으므로 후보를 정하는 코드의 내용도 키에 넣는다.
         sources = []
-        for path in (_pred_py, _scorer_py, occurrence_patterns.__file__, historical_filter_features.__file__,
-                     stage_rules.__file__, legacy_occurrence_patterns.__file__):
+        for path in (_pred_py, _scorer_py, extremeness_scorer.__file__, occurrence_patterns.__file__,
+                     historical_filter_features.__file__, stage_rules.__file__, legacy_occurrence_patterns.__file__):
             with open(path, 'rb') as source:
                 sources.append(hashlib.sha256(source.read()).hexdigest())
-        self._stages = self._passed_stages(train_until)
+        self._stages = stage_rules.in_force(train_until)
         identity = json.dumps([history, weight_json, sources, self._stages], sort_keys=True)
         wver = f"{wver}_{hashlib.sha256(identity.encode()).hexdigest()[:20]}"
         cache_path = os.path.join(self._project_root(), self.cache_dir,
@@ -348,14 +349,12 @@ class ExtremenessPoolPredictor:
 
         return len(pool_idx)
 
-    def _passed_stages(self, train_until):
-        """단계 시험(stage_rules.py)을 통과해 자동으로 빠지는 기준. 바로 그 회차까지 보고 잰 결과만 쓴다."""
+    def outdated(self, latest: int) -> bool:
+        """새 회차가 들어왔거나, 후보를 만든 뒤 단계 시험을 통과한 기준이 바뀌었으면 True."""
         from src.core import stage_rules
 
-        result = stage_rules.load(cutoff=train_until)
-        if result is None or result['round'] != train_until:
-            return []
-        return [{key: row[key] for key in ('name', 'side', 'k')} for row in result['rows'] if row['passed']]
+        return self._train_until < latest or (
+            self._stages is not None and self._stages != stage_rules.in_force(self._train_until))
 
     def _stage_blocked(self, tickets):
         """통과한 단계에 걸리는 조합이면 True."""
@@ -378,18 +377,16 @@ class ExtremenessPoolPredictor:
         take = min(len(scores), size + max(1000, size // 50))
         while True:
             idx = ExtremenessScorer.select_pool(scores, take)
-            blocked = np.concatenate([never_seen(combos[idx[i:i + 500_000]], win_train)
-                                      for i in range(0, len(idx), 500_000)])
-            if self._stages:
-                blocked |= self._stage_blocked(combos[idx])
-            kept = idx[~blocked]
+            unseen = np.concatenate([never_seen(combos[idx[i:i + 500_000]], win_train)
+                                     for i in range(0, len(idx), 500_000)])
+            kept = idx[~(unseen | self._stage_blocked(combos[idx]) if self._stages else unseen)]
             if len(kept) >= size or take == len(scores):
                 break
             take = min(len(scores), take * 2)
         pool_idx = kept[ExtremenessScorer.select_pool(scores[kept], size)]
         inside = np.zeros(len(scores), dtype=bool)
         inside[ExtremenessScorer.select_pool(scores, size)] = True
-        removed = int(np.count_nonzero(inside[idx[blocked]]))
+        removed = int(np.count_nonzero(inside[idx[unseen]]))
         self.logger.info(f"[극단풀] 역대 0회 모습 {removed:,}개를 후보에서 빼고 다음 순위로 채움")
         return pool_idx, removed
 
@@ -873,9 +870,12 @@ class ExtremenessPoolPredictor:
         if size < len(found):
             found = found[np.argpartition(crowd[found], size - 1)[:size]]
         generator = np.random.default_rng(seed)
-        if len(found) > 5000:  # 매번 다른 일부만 보면 빠르고, 여러 방문자가 같은 조합을 받는 일도 줄어든다.
+        few = len(found) <= 5000
+        if not few:  # 매번 다른 일부만 보면 빠르고, 여러 방문자가 같은 조합을 받는 일도 줄어든다.
             found = generator.choice(found, 5000, replace=False)
         quiet = np.argsort(np.argsort(crowd[found])) / len(found)
+        if few:  # 번호를 정해 넣어 조합이 적으면 무작위를 절반 섞어야 부를 때마다 다른 묶음이 나온다.
+            quiet = (quiet + generator.random(len(found))) / 2
         chosen = found[least_shared(pool[found], count, generator, quiet)]
         return [{'numbers': pool[i].tolist(), 'crowding': round(float(crowd[i]), 3),
                  'confidence': round(0.5 + 0.45 * float(typicality[i]), 4)} for i in chosen]

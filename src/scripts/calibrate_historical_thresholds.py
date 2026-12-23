@@ -37,6 +37,7 @@ def calibrate(snapshot, config_path, output_dir, train_until):
         "core/occurrence_patterns.py",
         "core/legacy_occurrence_patterns.py",
         "core/historical_filter_features.py",
+        "core/extremeness_scorer.py",
         "core/historical_match.py",
     ]
     sources = {name: hashlib.sha256((source_root / name).read_bytes()).hexdigest() for name in source_files}

@@ -6,10 +6,11 @@
 
 수천 단계를 함께 시험하면 우연히 좋아 보이는 단계가 늘 나온다. 2026-12-23 전수 시험에서 단계 3만 2천 개의
 앞 400회 성적과 뒤 350회 성적은 상관이 0 이었고, 앞 성적으로 고른 방법은 뒤에서 지금 방식보다 못했다
-(docs/STAGE_TESTS.md). 그래서 시험해 본 모든 단계 가운데 하나라도 우연히 통과할 가능성이 CHANCE 를 넘지 않게 문턱을 잡는다.
+(docs/STAGE_TESTS.md). 그래서 한 번 시험할 때 모든 단계 가운데 하나라도 우연히 통과할 가능성이 CHANCE 를 넘지 않게 문턱을 잡는다.
 통과한 단계는 다음 후보부터 자동으로 빠지고, 새 회차로 성적이 나빠지면 다음 주에 자동으로 되돌아온다.
 """
 
+import hashlib
 import json
 import logging
 from math import comb
@@ -223,8 +224,8 @@ def _rows(name, values, share, now):
                     "k": k,
                     "removed": round(last * TOTAL),
                     "caught": caught,
-                    "expected": round(expected, 1),
-                    "recent": [int(hit[-RECENT:].sum()), round(float(chance[-RECENT:].sum()), 1)],
+                    "expected": expected,
+                    "recent": [int(hit[-RECENT:].sum()), float(chance[-RECENT:].sum())],
                     # 회차마다 비율이 달라도 평균 비율의 이항 확률은 실제보다 작지 않아 안전한 쪽이다.
                     "luck": float(binom.cdf(caught, rounds, min(expected / rounds, 1.0))),
                 }
@@ -301,17 +302,29 @@ def load_counts(path=COUNTS_PATH):
     return counts
 
 
-def load(path=PATH, cutoff=None):
-    """저장된 시험 결과. 없거나 깨졌거나, 패턴 목록이 지금과 다르거나, cutoff 회 뒤의 당첨번호까지 본 결과면 None."""
+def load(path=PATH):
+    """저장된 시험 결과. 없거나 깨졌거나 패턴 목록이 지금과 다르면 None."""
     try:
         with open(path, encoding="utf-8") as f:
             result = json.load(f)
         known = set(result["labels"]) == {*STATIC, *SETS, *WINDOWS}
-        if known and type(result["round"]) is int and isinstance(result["rows"], list):
-            return result if cutoff is None or result["round"] <= cutoff else None
+        if (
+            known
+            and type(result["round"]) is int
+            and isinstance(result["rows"], list)
+            and isinstance(result["used"], dict)
+        ):
+            return result
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None
+
+
+def in_force(round_number, path=PATH):
+    """round_number 회까지의 기록으로 후보를 만들 때 적용할 단계. 그때까지 마지막으로 한 시험에서 통과한 것이다."""
+    used = (load(path) or {"used": {}})["used"]
+    tested = [int(r) for r in used if int(r) <= round_number]
+    return used[str(max(tested))] if tested else []
 
 
 def refresh(db_manager, path=PATH):
@@ -320,11 +333,12 @@ def refresh(db_manager, path=PATH):
     rounds = [int(r) for r, _ in records]
     if rounds != list(range(1, len(rounds) + 1)):
         raise ValueError("당첨 기록에 빠진 회차가 있어 단계 시험을 할 수 없습니다")
-    before = load(path)
-    if before and before["round"] == rounds[-1]:
-        return before
     numbers = np.array([n for _, n in records], np.int64)
-    result = evaluate(numbers[:, :6], numbers[:, 6])
+    history = hashlib.sha256(numbers.tobytes()).hexdigest()[:16]
+    before = load(path)
+    if before and before.get("history") == history:
+        return before
+    result = {"history": history, **evaluate(numbers[:, :6], numbers[:, 6])}
 
     def passed(rows):
         return {
@@ -335,6 +349,9 @@ def refresh(db_manager, path=PATH):
 
     old, new = passed(before["rows"]) if before else {}, passed(result["rows"])
     result["changes"] = {"in": [new[k] for k in new if k not in old], "out": [old[k] for k in old if k not in new]}
+    # 회차마다 적용한 단계를 남겨, 지난 회차의 후보도 그때와 똑같이 다시 만들 수 있게 한다.
+    used = [{"name": name, "side": side, "k": k} for name, side, k in new]
+    result["used"] = {**(before["used"] if before else {}), str(result["round"]): used}
     temporary = f"{path}.tmp"
     with open(temporary, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, separators=(",", ":"))

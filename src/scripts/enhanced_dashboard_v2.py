@@ -2075,7 +2075,7 @@ HTML_TEMPLATE_V2 = """
             <h1 class="site-intro">
                 역대 로또 기록을 뒤져 <b>거의 나온 적 없는 극단적인 번호 조합을 걸러내고</b>,
                 남은 조합에서 서로 겹치지 않게 뽑은 추천 번호입니다.
-                <b>묶음 고르기</b>를 누르면 같은 장수로 하나라도 맞을 확률이 가장 높게 겹침을 줄이고, 그중에서도 사람들이 덜 사는 것으로 추정되는 조합을 골라 줍니다.
+                <b>묶음 고르기</b>를 누르면 같은 장수로 하나라도 맞을 확률이 높아지게 서로 최대한 덜 겹치는 조합을, 그중에서도 사람들이 덜 사는 쪽으로 골라 줍니다.
                 실제로 산 사람들과 비교한 성적도 아래에 그대로 공개합니다.
                 <span class="si-disc">당첨을 보장하지 않습니다. 로또는 매 회차 독립 추첨입니다.</span>
                 <span class="si-watch" id="watchNote" aria-live="polite"></span>
@@ -2574,7 +2574,7 @@ HTML_TEMPLATE_V2 = """
                 '<button class="btn" aria-expanded="false" aria-controls="pickPanel" onclick="togglePanel(this)">번호로 찾기</button>' +
                 '<button class="btn" onclick="shuffleCards()">섞어 보기</button>' +
                 '<span class="pick-count" id="pickCount" aria-live="polite">' + order.length.toLocaleString() + '장</span></div>' +
-                '<div class="pick-panel" id="bundlePanel" hidden><p>살 장수를 누르면 하나라도 5등 이상일 확률이 가장 높도록 서로 가장 덜 겹치는 조합을 골라 줍니다. 겹침이 같으면 사람들이 덜 사는 쪽을 씁니다. 누를 때마다 새로 고르고, 번호로 찾기에서 누른 번호는 모두 넣습니다.</p>' +
+                '<div class="pick-panel" id="bundlePanel" hidden><p>살 장수를 누르면 하나라도 5등 이상일 확률이 높아지게 서로 최대한 덜 겹치는 조합을 골라 줍니다. 겹침이 같으면 사람들이 덜 사는 쪽을 씁니다. 누를 때마다 새로 고르고, 번호로 찾기에서 누른 번호는 모두 넣습니다.</p>' +
                 '<div class="pick-row">' + [5, 10, 20].map(n => '<button class="btn" onclick="pickBundle(' + n + ')">' + n + '장</button>').join('') + '</div>' +
                 '<div id="bundleNote" aria-live="polite"></div></div>' +
                 '<div class="pick-panel" id="pickPanel" hidden><p>번호를 누르면 그 번호가 모두 든 조합만 남습니다.</p>' +
@@ -3015,8 +3015,9 @@ HTML_TEMPLATE_V2 = """
                         count(r.total) + '</td><td>' + count(r.kept) + '</td><td>' +
                         (r.kept ? Math.min(99.9, 100 * (1 - r.kept / r.total)).toFixed(1) + '%' : '전부') + '</td></tr>').join('') +
                     '</tbody></table></div></details>').join('') + '</div>' +
-                '<details class="disc" id="amountTests" ontoggle="showStageTests()"><summary>얼마나 지우면 좋은가</summary><div class="disc-body"></div></details>' +
-                '<details class="disc" id="stageTests" ontoggle="showStageTests()"><summary>단계별 시험 (매주 자동)</summary><div class="disc-body"></div></details>';
+                '<details class="disc" id="amountTests" ontoggle="if (this.open) showStageTests()"><summary>얼마나 지우면 좋은가</summary><div class="disc-body"></div></details>' +
+                '<details class="disc" id="stageTests" ontoggle="if (this.open) showStageTests()"><summary>단계별 시험 (매주 자동)</summary><div class="disc-body"></div></details>';
+            __stageTests = null;  // 새 회차로 다시 그렸으면 시험 결과도 새로 받는다.
         }
 
         // 단계 = 값이 k 이상(이하)인 조합을 지우는 규칙. 회차마다 그 앞 회차만 보고 지웠을 때의 성적을 보여준다.
@@ -3024,26 +3025,25 @@ HTML_TEMPLATE_V2 = """
         async function showStageTests() {
             const amount = document.querySelector('#amountTests .disc-body');
             const stage = document.querySelector('#stageTests .disc-body');
-            if (!amount || !stage || (amount.innerHTML && stage.innerHTML)) return;
+            if (!amount || !stage || (__stageTests && stage.innerHTML)) return;
             if (!__stageTests) {
+                amount.innerHTML = stage.innerHTML = '<p class="policy-note">불러오는 중입니다.</p>';
                 const response = await fetchJson('/api/stage-rules');
                 if (!response.ok || !response.data) {
-                    amount.innerHTML = stage.innerHTML = '';
-                    document.querySelectorAll('#amountTests[open] .disc-body, #stageTests[open] .disc-body').forEach(box => {
-                        box.innerHTML = '<p class="policy-note">불러오지 못했습니다. 접었다가 다시 열어 주세요.</p>';
-                        setTimeout(() => { box.innerHTML = ''; }, 4000);
-                    });
+                    amount.innerHTML = stage.innerHTML = '<p class="policy-note">불러오지 못했습니다. 접었다가 다시 열어 주세요.</p>';
                     return;
                 }
                 __stageTests = response.data;
+                if (!stage.isConnected) return;  // 받는 사이 제외 내역이 다시 그려졌다. 다시 열면 받아 둔 자료로 그린다.
             }
             const data = __stageTests, result = data.result;
             const count = n => Number(n).toLocaleString();
             const share = n => (100 * n).toFixed(n < 0.01 ? 2 : 1) + '%';
             const ratio = (got, fair) => fair > 0 ? (got / fair).toFixed(2) + '배' : '—';
             amount.innerHTML = data.amounts.length ?
-                '<p class="policy-note">최근 ' + count(data.amount_rounds) + '회를, 회차마다 그 앞 기록만으로 지운 뒤 1등이 후보에 남았는지 셌습니다. ' +
-                '배율이 1보다 크면 같은 양을 고르게 지울 때보다 1등이 많이 남은 것입니다. 진한 줄이 지금 쓰는 양이고, 새 회차마다 다시 재서 정합니다.</p>' +
+                '<p class="policy-note">최근 ' + count(data.amount_rounds) + '회를 ' + count(data.amount_window) + '회씩 나눠, 그 앞 기록만으로 지운 뒤 1등이 후보에 남았는지 셌습니다. ' +
+                '배율이 1보다 크면 같은 양을 고르게 지울 때보다 1등이 많이 남은 것입니다. 0.1배 안팎의 차이는 우연으로도 생깁니다.</p>' +
+                '<p class="policy-note">진한 줄이 지금 쓰는 양입니다. 새 회차마다 다시 재고, 뚜렷이 나은 양이 나오면 자동으로 바꿉니다.</p>' +
                 '<div class="pat-grid stage-wide"><table class="data-table compact"><thead><tr><th>지우는 비율</th><th class="wide-only">남는 후보</th><th>남은 1등</th>' +
                 '<th>고르게 지우면</th><th>배율</th></tr></thead><tbody>' + data.amounts.map(r =>
                     '<tr' + (r.current ? ' class="now"' : '') + '><td>' + share(r.removed) + '</td><td class="wide-only">' + count(r.kept) + '</td><td>' + count(r.hits) +
@@ -3061,14 +3061,17 @@ HTML_TEMPLATE_V2 = """
                     '</td><td class="wide-only">' + r.recent[0] + ' / ' + r.recent[1].toFixed(1) + '</td></tr>').join('') +
                 '</tbody></table></div>';
             const passed = result.rows.filter(r => r.passed);
+            const moved = [['새로 통과', result.changes.in], ['빠짐', result.changes.out]].filter(([, list]) => list.length)
+                .map(([word, list]) => word + ': ' + list.map(escapeHtml).join(', ')).join(' · ');
             // 한 패턴에서는 가장 앞선 단계 하나만 보여준다.
             const best = [...result.rows].sort((a, b) => a.luck - b.luck).filter((r, i, all) => all.findIndex(o => o.name === r.name) === i).slice(0, 10);
             const names = Object.keys(result.labels).filter(n => result.rows.some(r => r.name === n))
-                .sort((a, b) => b.startsWith('match_') - a.startsWith('match_') || result.labels[a].localeCompare(result.labels[b], 'ko'));
+                .sort((a, b) => b.startsWith('match_') - a.startsWith('match_') || result.labels[a].localeCompare(result.labels[b], 'ko', {numeric: true}));
             stage.innerHTML = '<p class="policy-note">패턴 ' + count(names.length) + '개의 단계 ' + count(result.rows.length) + '개를 ' + count(result.round) +
                 '회까지의 기록으로 다시 쟀습니다. 이 단계로 지웠다면 1등이 몇 번 걸렸을지와, 같은 양을 고르게 지울 때의 횟수입니다. 적게 걸릴수록 좋은 단계입니다.</p>' +
                 '<p class="policy-note"><b>' + (passed.length ? '통과한 단계 ' + passed.length + '개를 후보에서 뺍니다.' : '아직 통과한 단계가 없습니다.') + '</b> ' +
                 '단계를 수만 개 견주면 우연히 좋아 보이는 것이 늘 나오므로, 우연으로 보기 어려울 때만 통과시키고 자동으로 제외 기준에 넣습니다.</p>' +
+                (moved ? '<p class="policy-note">' + count(result.round) + '회 추첨으로 바뀐 것 · ' + moved + '</p>' : '') +
                 (passed.length ? table(passed, '통과한 단계') : '') +
                 '<label class="stage-pick">패턴 고르기 <select id="stagePattern">' + names.map(n =>
                     '<option value="' + escapeHtml(n) + '">' + escapeHtml(result.labels[n]) + '</option>').join('') + '</select></label>' +
@@ -4200,20 +4203,17 @@ def get_stage_rules():
     from src.core import stage_rules
     from src.core.extremeness_threshold_selector import load_policy
 
-    result = stage_rules.load()
     policy = load_policy() or {}
-    current = policy.get('effective_target_K')
     amounts = [
         {
             'kept': row['target_K'], 'removed': 1 - row['pool_ratio'], 'hits': row['observed_hits'],
-            'expected': row['expected_random_hits'], 'current': row['target_K'] == current,
+            'expected': row['expected_random_hits'], 'current': row['target_K'] == policy['effective_target_K'],
         }
         for row in (policy.get('curve_snapshot') or {}).get('curve', [])
     ]
     return jsonify({
-        'available': result is not None, 'result': result, 'total': stage_rules.TOTAL, 'tested': stage_rules.TESTED,
-        'recent': stage_rules.RECENT, 'amounts': amounts, 'amount_round': policy.get('round'),
-        'amount_rounds': policy.get('holdout_n'),
+        'result': stage_rules.load(), 'total': stage_rules.TOTAL, 'recent': stage_rules.RECENT,
+        'amounts': amounts, 'amount_rounds': policy.get('holdout_n'), 'amount_window': policy.get('window'),
     })
 
 @app.route('/api/winning-statistics')
@@ -4255,7 +4255,7 @@ def get_bundle():
         return jsonify({'error': '묶음을 준비하고 있습니다. 1~3분 뒤 다시 눌러 주세요.', 'preparing': True}), 409
     try:
         with _bundle_lock:  # 회차마다 한 번 준비할 때만 줄을 세우고, 고르는 일은 동시에 한다.
-            if _bundle_predictor is None or _bundle_predictor._train_until < latest:
+            if _bundle_predictor is None or _bundle_predictor.outdated(latest):
                 predictor = get_pool_predictor(db)
                 predictor.build_pool()
                 predictor.bundle(count)

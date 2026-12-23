@@ -220,6 +220,7 @@ class HistoricalFilterPolicy:
             Path(__file__).with_name("historical_match.py"),
             Path(__file__).with_name("occurrence_exclusion_policy.py"),
             Path(__file__).with_name("legacy_occurrence_patterns.py"),
+            Path(__file__).with_name("extremeness_scorer.py"),
             Path(__file__).with_name("automatic_thresholds.py"),
             PROJECT_ROOT / "src/ml/causal_number_model.py",
             PROJECT_ROOT / "src/ml/__init__.py",

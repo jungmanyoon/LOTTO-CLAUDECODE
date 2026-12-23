@@ -3991,7 +3991,7 @@ def main():
                         from src.core.stage_rules import refresh as _refresh_stages
                         _refresh_stages(db_manager)
                     except Exception as _se:
-                        logging.error(f"[최종 예측] 단계 시험 실패 - 이번 후보에는 단계 기준을 쓰지 않습니다: {_se}")
+                        logging.error(f"[최종 예측] 단계 시험 실패 - 앞 회차까지 통과한 기준을 그대로 씁니다: {_se}")
 
                 # 새 회차의 등수별 당첨 게임 수로 '사람들이 많이 사는 조합' 추정을 다시 배운다(1분 안팎).
                 # 실패해도 지난번 모형으로 예측할 수 있으므로 멈추지 않는다.

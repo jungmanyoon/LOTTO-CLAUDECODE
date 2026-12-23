@@ -108,12 +108,23 @@ def test_refresh_runs_once_per_round_and_records_changes(tmp_path, monkeypatch):
     past, bonus = draws(701, seed=6, keep=lambda six: (six % 2).sum() <= 3)
     first = rules.refresh(_Db(past[:700], bonus[:700]), str(path))
     assert first["changes"]["in"] and not first["changes"]["out"]
+    assert rules.in_force(699, str(path)) == [] and {"name": "odd_count", "side": "이상", "k": 4} in rules.in_force(
+        700, str(path)
+    )
+    assert rules.in_force(702, str(path)) == rules.in_force(700, str(path))  # 새 회차를 시험하기 전에는 앞 결과를 이어 쓴다.
     assert json.loads(path.read_text(encoding="utf-8")) == json.loads(json.dumps(first))
     monkeypatch.setattr(rules, "evaluate", lambda *a, **k: pytest.fail("같은 회차를 다시 시험했다"))
     assert rules.refresh(_Db(past[:700], bonus[:700]), str(path))["round"] == 700
     monkeypatch.undo()
     assert rules.refresh(_Db(past, bonus), str(path))["round"] == 701
-    assert rules.load(str(path), cutoff=700) is None and rules.load(str(path), cutoff=701)["round"] == 701
+    # 같은 회차라도 당첨번호나 보너스가 고쳐지면 다시 시험한다.
+    fixed = bonus.copy()
+    fixed[-1] = next(n for n in range(1, 46) if n not in {*past[-1], bonus[-1]})
+    before = json.loads(path.read_text(encoding="utf-8"))["history"]
+    assert rules.refresh(_Db(past, fixed), str(path))["history"] != before
+    assert (
+        set(rules.load(str(path))["used"]) == {"700", "701"} and rules.in_force(700, str(path)) == first["used"]["700"]
+    )
     missing = _Db(past, bonus)
     del missing.rows[10]
     with pytest.raises(ValueError):
@@ -136,15 +147,20 @@ def test_only_passed_stages_leave_the_pool_and_it_stays_full(tickets, monkeypatc
     predictor._train_until = 150
     combos = np.unique(tickets, axis=0)[:5000].astype(np.int8)
     scores = np.random.default_rng(0).random(len(combos)).astype(np.float32)
-    plain, _ = predictor._select_seen_pool(scores, combos, past)
+    plain, unseen = predictor._select_seen_pool(scores, combos, past)
 
-    row = {"name": "odd_count", "side": "이상", "k": 4, "passed": True}
-    saved = {"round": 150, "rows": [row, {**row, "k": 3, "passed": False}]}
-    monkeypatch.setattr(rules, "load", lambda cutoff=None: saved)
-    assert predictor._passed_stages(149) == [] and predictor._passed_stages(151) == []
-    predictor._stages = predictor._passed_stages(150)
-    assert predictor._stages == [{"name": "odd_count", "side": "이상", "k": 4}]
-    pool, _ = predictor._select_seen_pool(scores, combos, past)
+    used = {"150": [{"name": "odd_count", "side": "이상", "k": 4}]}
+    monkeypatch.setattr(rules, "load", lambda path=None: {"used": used})
+    predictor._stages = rules.in_force(150)
+    pool, counted = predictor._select_seen_pool(scores, combos, past)
     odd = (combos % 2).sum(1)
+    assert counted == unseen  # 단계로 뺀 것은 '한 번도 안 나온 모습'의 수에 섞지 않는다.
     assert len(pool) == len(plain) == 500 and (odd[pool] < 4).all() and (odd[plain] >= 4).any()
     assert set(plain[odd[plain] < 4]) <= set(pool)
+
+    # 만들어 둔 후보는 새 회차가 오거나 통과한 단계가 바뀌면 다시 만든다. 단계를 쓰지 않는 방식은 회차만 본다.
+    assert not predictor.outdated(150) and predictor.outdated(151)
+    used["150"] = []
+    assert predictor.outdated(150)
+    predictor._stages = None
+    assert not predictor.outdated(150)
