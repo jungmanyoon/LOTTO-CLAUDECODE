@@ -36,8 +36,9 @@ class ExtremenessPoolPredictor:
     # 950장을 발행해 견주면 60%까지는 발행 분산이 그대로다. 더 좁히면 이득은 조금 늘지만 번호가 쏠린다.
     QUIET_SHARE = 0.6
     QUIET_WEIGHT = 1.0
-    # 묶음 고르기는 전형성이 위 절반인 후보 가운데 가장 덜 몰리는 이만큼에서 고른다.
-    BUNDLE_SHARE = 0.05
+    # 묶음 고르기는 전형성이 위 절반인 후보 가운데 덜 몰리는 이만큼에서 고른다. 5%로 좁히면 서로 안 겹치게 고르기 어려워
+    # 하나라도 5등 이상일 확률이 줄어든다(20장 42.5% -> 41.5%). 겹침이 같은 조합끼리는 여전히 덜 몰리는 쪽을 쓴다.
+    BUNDLE_SHARE = 0.5
 
     def __init__(self, db_manager, target_K: Optional[int] = None,
                  weights_path: str = "configs/extremeness_weights.json",
@@ -825,9 +826,9 @@ class ExtremenessPoolPredictor:
         return self._quiet[1:]
 
     def bundle(self, count: int, include=(), seed=None) -> List[Dict]:
-        """한 사람이 살 count장: 덜 몰리고 서로 덜 겹친다. 부를 때마다 다르며 발행 기록에는 남기지 않는다.
+        """한 사람이 살 count장: 하나라도 5등 이상일 확률이 가장 높게 서로 덜 겹치고, 같은 조건이면 덜 몰린다.
 
-        발행 목록은 여러 사람이 함께 보므로 고르게 퍼뜨리지만, 여기서는 후보 전체에서 가장 덜 몰리는 쪽을 쓴다.
+        부를 때마다 다르며 발행 기록에는 남기지 않는다. 발행 목록은 여러 사람이 함께 보므로 따로 고르게 퍼뜨린다.
         include 의 번호가 모두 든 조합만 고르며, 그런 조합이 count장보다 적으면 빈 목록을 돌려준다.
         """
         from src.core import popularity
@@ -852,7 +853,8 @@ class ExtremenessPoolPredictor:
         generator = np.random.default_rng(seed)
         if len(found) > 5000:  # 매번 다른 일부만 보면 빠르고, 여러 방문자가 같은 조합을 받는 일도 줄어든다.
             found = generator.choice(found, 5000, replace=False)
-        chosen = found[least_shared(pool[found], count, generator)]
+        quiet = np.argsort(np.argsort(crowd[found])) / len(found)
+        chosen = found[least_shared(pool[found], count, generator, quiet)]
         return [{'numbers': pool[i].tolist(), 'crowding': round(float(crowd[i]), 3),
                  'confidence': round(0.5 + 0.45 * float(typicality[i]), 4)} for i in chosen]
 

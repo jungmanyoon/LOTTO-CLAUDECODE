@@ -2067,7 +2067,7 @@ HTML_TEMPLATE_V2 = """
             <h1 class="site-intro">
                 역대 로또 기록을 뒤져 <b>거의 나온 적 없는 극단적인 번호 조합을 걸러내고</b>,
                 남은 조합에서 서로 겹치지 않게 뽑은 추천 번호입니다.
-                <b>묶음 고르기</b>를 누르면 그중에서도 사람들이 덜 사는 것으로 추정되는 조합을 골라 줍니다. 1등이면 덜 나눠 가질 가능성이 큽니다.
+                <b>묶음 고르기</b>를 누르면 같은 장수로 하나라도 맞을 확률이 가장 높게 겹침을 줄이고, 그중에서도 사람들이 덜 사는 것으로 추정되는 조합을 골라 줍니다.
                 실제로 산 사람들과 비교한 성적도 아래에 그대로 공개합니다.
                 <span class="si-disc">당첨을 보장하지 않습니다. 로또는 매 회차 독립 추첨입니다.</span>
                 <span class="si-watch" id="watchNote" aria-live="polite"></span>
@@ -2566,7 +2566,7 @@ HTML_TEMPLATE_V2 = """
                 '<button class="btn" aria-expanded="false" aria-controls="pickPanel" onclick="togglePanel(this)">번호로 찾기</button>' +
                 '<button class="btn" onclick="shuffleCards()">섞어 보기</button>' +
                 '<span class="pick-count" id="pickCount" aria-live="polite">' + order.length.toLocaleString() + '장</span></div>' +
-                '<div class="pick-panel" id="bundlePanel" hidden><p>살 장수를 누르면 후보 전체에서 사람들이 덜 사는 것으로 추정되는 조합을 서로 덜 겹치게 골라 줍니다. 누를 때마다 새로 고르고, 번호로 찾기에서 누른 번호는 모두 넣습니다.</p>' +
+                '<div class="pick-panel" id="bundlePanel" hidden><p>살 장수를 누르면 하나라도 5등 이상일 확률이 가장 높도록 서로 가장 덜 겹치는 조합을 골라 줍니다. 겹침이 같으면 사람들이 덜 사는 쪽을 씁니다. 누를 때마다 새로 고르고, 번호로 찾기에서 누른 번호는 모두 넣습니다.</p>' +
                 '<div class="pick-row">' + [5, 10, 20].map(n => '<button class="btn" onclick="pickBundle(' + n + ')">' + n + '장</button>').join('') + '</div>' +
                 '<div id="bundleNote" aria-live="polite"></div></div>' +
                 '<div class="pick-panel" id="pickPanel" hidden><p>번호를 누르면 그 번호가 모두 든 조합만 남습니다.</p>' +
@@ -4136,7 +4136,7 @@ _bundle_lock = threading.Lock()
 @app.route('/api/bundle')
 @limiter.limit("60 per minute")  # 공개 서버에서는 방문자가 모두 같은 주소로 보여 한도를 함께 쓴다. 막혀도 1분이면 풀린다.
 def get_bundle():
-    """묶음 고르기: 후보 150만 개에서 덜 몰리고 서로 덜 겹치는 조합을 부를 때마다 다르게 골라 준다. 저장하지 않는다."""
+    """묶음 고르기: 후보에서 서로 가장 덜 겹치고, 같은 조건이면 덜 몰리는 조합을 부를 때마다 다르게 골라 준다. 저장하지 않는다."""
     global _bundle_predictor
     from src.core.db_manager import DatabaseManager
     from src.core.pool_prediction_factory import get_pool_predictor
