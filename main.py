@@ -3977,13 +3977,21 @@ def main():
                         if _pol is None or _pol_round != _latest:
                             logging.info(
                                 f"[최종 예측] 새 데이터 감지(정책 round={_pol_round}, 최신={_latest}) "
-                                f"-> K 자동 재탐색 실행(약 100s, 새 회차당 1회)")
+                                f"-> K 자동 재탐색 실행(새 회차당 1회)")
                             _sel.refresh_policy(db_manager)
                         else:
                             logging.info(
                                 f"[최종 예측] 정책 최신(round={_pol_round}) - K 재탐색 생략(데이터 무변경, 비용 0)")
                     except Exception as _re:
                         logging.warning(f"[최종 예측] K 재탐색 스킵(기존 정책 사용): {_re}")
+
+                # 새 회차가 들어왔으면 제외 기준의 모든 단계를 다시 시험한다(4초 안팎). 통과한 단계는 아래 후보부터 빠진다.
+                if _pool_mode == 'score':
+                    try:
+                        from src.core.stage_rules import refresh as _refresh_stages
+                        _refresh_stages(db_manager)
+                    except Exception as _se:
+                        logging.error(f"[최종 예측] 단계 시험 실패 - 이번 후보에는 단계 기준을 쓰지 않습니다: {_se}")
 
                 # 새 회차의 등수별 당첨 게임 수로 '사람들이 많이 사는 조합' 추정을 다시 배운다(1분 안팎).
                 # 실패해도 지난번 모형으로 예측할 수 있으므로 멈추지 않는다.

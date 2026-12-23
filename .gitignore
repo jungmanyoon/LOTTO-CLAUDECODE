@@ -127,6 +127,7 @@ docs/ui_samples/
 !configs/extremeness_pool_policy.json
 !configs/extremeness_weights.json
 !configs/popularity_model.json
+!configs/stage_value_counts.json
 
 # Windows reserved names - CRITICAL: DO NOT CREATE FILES WITH THESE NAMES
 nul

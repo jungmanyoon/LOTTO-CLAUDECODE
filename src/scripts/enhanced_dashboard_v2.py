@@ -1829,6 +1829,14 @@ HTML_TEMPLATE_V2 = """
       .pat-grid td, .pat-grid th { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
       .pat-grid td:first-child, .pat-grid th:first-child { text-align: left; }
       .pat-grid tr.never td { color: var(--bad); }
+      .pat-grid tr.now td { font-weight: 700; background: var(--inset); }
+      .stage-wide { display: block; overflow-x: auto; margin: 10px 0 14px; }
+      .stage-wide .data-table.compact th { text-align: right; }
+      .stage-wide .data-table.compact th:first-child { text-align: left; }
+      .stage-wide .data-table.compact td:first-child { white-space: normal; }
+      @media (max-width: 720px) { .stage-wide .wide-only { display: none; } }
+      .stage-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+      .stage-pick select { max-width: 100%; min-height: 44px; }
 
       /* 칩/배지 */
       .chip { font: 700 12px/1 var(--font-sans); padding: 5px 9px; border-radius: var(--r-pill); }
@@ -3006,7 +3014,72 @@ HTML_TEMPLATE_V2 = """
                         '<tr' + (r.wins ? '' : ' class="never"') + '><td>' + escapeHtml(r.value) + '</td><td>' + count(r.wins) + '회</td><td>' +
                         count(r.total) + '</td><td>' + count(r.kept) + '</td><td>' +
                         (r.kept ? Math.min(99.9, 100 * (1 - r.kept / r.total)).toFixed(1) + '%' : '전부') + '</td></tr>').join('') +
-                    '</tbody></table></div></details>').join('') + '</div>';
+                    '</tbody></table></div></details>').join('') + '</div>' +
+                '<details class="disc" id="amountTests" ontoggle="showStageTests()"><summary>얼마나 지우면 좋은가</summary><div class="disc-body"></div></details>' +
+                '<details class="disc" id="stageTests" ontoggle="showStageTests()"><summary>단계별 시험 (매주 자동)</summary><div class="disc-body"></div></details>';
+        }
+
+        // 단계 = 값이 k 이상(이하)인 조합을 지우는 규칙. 회차마다 그 앞 회차만 보고 지웠을 때의 성적을 보여준다.
+        let __stageTests = null;
+        async function showStageTests() {
+            const amount = document.querySelector('#amountTests .disc-body');
+            const stage = document.querySelector('#stageTests .disc-body');
+            if (!amount || !stage || (amount.innerHTML && stage.innerHTML)) return;
+            if (!__stageTests) {
+                const response = await fetchJson('/api/stage-rules');
+                if (!response.ok || !response.data) {
+                    amount.innerHTML = stage.innerHTML = '';
+                    document.querySelectorAll('#amountTests[open] .disc-body, #stageTests[open] .disc-body').forEach(box => {
+                        box.innerHTML = '<p class="policy-note">불러오지 못했습니다. 접었다가 다시 열어 주세요.</p>';
+                        setTimeout(() => { box.innerHTML = ''; }, 4000);
+                    });
+                    return;
+                }
+                __stageTests = response.data;
+            }
+            const data = __stageTests, result = data.result;
+            const count = n => Number(n).toLocaleString();
+            const share = n => (100 * n).toFixed(n < 0.01 ? 2 : 1) + '%';
+            const ratio = (got, fair) => fair > 0 ? (got / fair).toFixed(2) + '배' : '—';
+            amount.innerHTML = data.amounts.length ?
+                '<p class="policy-note">최근 ' + count(data.amount_rounds) + '회를, 회차마다 그 앞 기록만으로 지운 뒤 1등이 후보에 남았는지 셌습니다. ' +
+                '배율이 1보다 크면 같은 양을 고르게 지울 때보다 1등이 많이 남은 것입니다. 진한 줄이 지금 쓰는 양이고, 새 회차마다 다시 재서 정합니다.</p>' +
+                '<div class="pat-grid stage-wide"><table class="data-table compact"><thead><tr><th>지우는 비율</th><th class="wide-only">남는 후보</th><th>남은 1등</th>' +
+                '<th>고르게 지우면</th><th>배율</th></tr></thead><tbody>' + data.amounts.map(r =>
+                    '<tr' + (r.current ? ' class="now"' : '') + '><td>' + share(r.removed) + '</td><td class="wide-only">' + count(r.kept) + '</td><td>' + count(r.hits) +
+                    '회</td><td>' + r.expected.toFixed(1) + '회</td><td>' + ratio(r.hits, r.expected) + '</td></tr>').join('') + '</tbody></table></div>' :
+                '<p class="policy-note">다음 주간 작업이 끝나면 표시됩니다.</p>';
+            if (!result) {
+                stage.innerHTML = '<p class="policy-note">다음 주간 작업이 끝나면 표시됩니다.</p>';
+                return;
+            }
+            const name = r => escapeHtml(result.labels[r.name] || r.name) + ' ' + r.k + ' ' + r.side;
+            const table = (rows, title) => '<div class="pat-grid stage-wide"><table class="data-table compact"><thead><tr><th>' + title +
+                '</th><th>지우는 조합</th><th>걸린 1등 / 고르게</th><th class="wide-only">배율</th><th class="wide-only">최근 ' + data.recent + '회</th></tr></thead><tbody>' +
+                rows.map(r => '<tr' + (r.passed ? ' class="now"' : '') + '><td>' + name(r) + '</td><td><span class="wide-only">' + count(r.removed) + '개 · </span>' +
+                    share(r.removed / data.total) + '</td><td>' + count(r.caught) + ' / ' + r.expected.toFixed(1) + '</td><td class="wide-only">' + ratio(r.caught, r.expected) +
+                    '</td><td class="wide-only">' + r.recent[0] + ' / ' + r.recent[1].toFixed(1) + '</td></tr>').join('') +
+                '</tbody></table></div>';
+            const passed = result.rows.filter(r => r.passed);
+            // 한 패턴에서는 가장 앞선 단계 하나만 보여준다.
+            const best = [...result.rows].sort((a, b) => a.luck - b.luck).filter((r, i, all) => all.findIndex(o => o.name === r.name) === i).slice(0, 10);
+            const names = Object.keys(result.labels).filter(n => result.rows.some(r => r.name === n))
+                .sort((a, b) => b.startsWith('match_') - a.startsWith('match_') || result.labels[a].localeCompare(result.labels[b], 'ko'));
+            stage.innerHTML = '<p class="policy-note">패턴 ' + count(names.length) + '개의 단계 ' + count(result.rows.length) + '개를 ' + count(result.round) +
+                '회까지의 기록으로 다시 쟀습니다. 이 단계로 지웠다면 1등이 몇 번 걸렸을지와, 같은 양을 고르게 지울 때의 횟수입니다. 적게 걸릴수록 좋은 단계입니다.</p>' +
+                '<p class="policy-note"><b>' + (passed.length ? '통과한 단계 ' + passed.length + '개를 후보에서 뺍니다.' : '아직 통과한 단계가 없습니다.') + '</b> ' +
+                '단계를 수만 개 견주면 우연히 좋아 보이는 것이 늘 나오므로, 우연으로 보기 어려울 때만 통과시키고 자동으로 제외 기준에 넣습니다.</p>' +
+                (passed.length ? table(passed, '통과한 단계') : '') +
+                '<label class="stage-pick">패턴 고르기 <select id="stagePattern">' + names.map(n =>
+                    '<option value="' + escapeHtml(n) + '">' + escapeHtml(result.labels[n]) + '</option>').join('') + '</select></label>' +
+                '<div id="stageRows"></div>' + table(best, '지금 가장 앞선 단계');
+            const pick = document.getElementById('stagePattern');
+            const show = () => {
+                document.getElementById('stageRows').innerHTML = table(result.rows.filter(r => r.name === pick.value).sort((a, b) =>
+                    a.side === b.side ? (a.side === '이상' ? b.k - a.k : a.k - b.k) : a.side < b.side ? -1 : 1), '단계');
+            };
+            pick.addEventListener('change', show);
+            show();
         }
 
         let __sysMetrics = null;
@@ -4120,6 +4193,28 @@ def get_extremeness_pool():
     except Exception as e:
         logging.error(f"[API] 극단성 풀 지표 조회 실패: {e}")
         return jsonify({'error': True, 'message': str(e)})
+
+@app.route('/api/stage-rules')
+def get_stage_rules():
+    """제외 기준의 단계별 시험 결과와 지우는 양별 성적. 주간 작업이 저장한 파일만 읽는다."""
+    from src.core import stage_rules
+    from src.core.extremeness_threshold_selector import load_policy
+
+    result = stage_rules.load()
+    policy = load_policy() or {}
+    current = policy.get('effective_target_K')
+    amounts = [
+        {
+            'kept': row['target_K'], 'removed': 1 - row['pool_ratio'], 'hits': row['observed_hits'],
+            'expected': row['expected_random_hits'], 'current': row['target_K'] == current,
+        }
+        for row in (policy.get('curve_snapshot') or {}).get('curve', [])
+    ]
+    return jsonify({
+        'available': result is not None, 'result': result, 'total': stage_rules.TOTAL, 'tested': stage_rules.TESTED,
+        'recent': stage_rules.RECENT, 'amounts': amounts, 'amount_round': policy.get('round'),
+        'amount_rounds': policy.get('holdout_n'),
+    })
 
 @app.route('/api/winning-statistics')
 @app.route('/api/winning-statistics/<int:round_num>')

@@ -81,6 +81,7 @@ class ExtremenessPoolPredictor:
         self._train_until = None
         self._quiet = None            # (풀, 덜 몰리는 후보, 선택 점수). 같은 풀이면 다시 계산하지 않는다
         self._bundle_pool = None      # (전형성이 위 절반인 후보, 몰림, 전형성 백분위)
+        self._stages = []             # 단계 시험을 통과해 자동으로 빠지는 기준
 
     # ------------------------------------------------------------------
     def _resolve_target_k(self, cutoff: Optional[int] = None) -> int:
@@ -182,7 +183,7 @@ class ExtremenessPoolPredictor:
     # ------------------------------------------------------------------
     def build_pool(self, train_until: Optional[int] = None, force: bool = False) -> int:
         """극단 제거 풀 형성 (캐시 활용). 반환: 풀 크기."""
-        from src.core import historical_filter_features, occurrence_patterns
+        from src.core import historical_filter_features, legacy_occurrence_patterns, occurrence_patterns, stage_rules
         from src.core.extremeness_scorer import ExtremenessScorer
 
         if train_until is None:
@@ -232,10 +233,12 @@ class ExtremenessPoolPredictor:
         self.weights_applied = bool(weight_json and 'best_params' in weight_json)
         # 수정 시각은 배포나 복사로 같아질 수 있으므로 후보를 정하는 코드의 내용도 키에 넣는다.
         sources = []
-        for path in (_pred_py, _scorer_py, occurrence_patterns.__file__, historical_filter_features.__file__):
+        for path in (_pred_py, _scorer_py, occurrence_patterns.__file__, historical_filter_features.__file__,
+                     stage_rules.__file__, legacy_occurrence_patterns.__file__):
             with open(path, 'rb') as source:
                 sources.append(hashlib.sha256(source.read()).hexdigest())
-        identity = json.dumps([history, weight_json, sources], sort_keys=True)
+        self._stages = self._passed_stages(train_until)
+        identity = json.dumps([history, weight_json, sources, self._stages], sort_keys=True)
         wver = f"{wver}_{hashlib.sha256(identity.encode()).hexdigest()[:20]}"
         cache_path = os.path.join(self._project_root(), self.cache_dir,
                                   f"extremeness_pool_{sel_method}_{train_until}_{self.target_K}_w{wver}.npz")
@@ -345,8 +348,25 @@ class ExtremenessPoolPredictor:
 
         return len(pool_idx)
 
+    def _passed_stages(self, train_until):
+        """단계 시험(stage_rules.py)을 통과해 자동으로 빠지는 기준. 바로 그 회차까지 보고 잰 결과만 쓴다."""
+        from src.core import stage_rules
+
+        result = stage_rules.load(cutoff=train_until)
+        if result is None or result['round'] != train_until:
+            return []
+        return [{key: row[key] for key in ('name', 'side', 'k')} for row in result['rows'] if row['passed']]
+
+    def _stage_blocked(self, tickets):
+        """통과한 단계에 걸리는 조합이면 True."""
+        from src.core import stage_rules
+
+        past = sorted(row for row in self.db.get_numbers_with_bonus() if int(row[0]) <= self._train_until)
+        numbers = np.array([row[1] for row in past], dtype=np.int64)
+        return stage_rules.blocked(tickets, self._stages, numbers[:, :6], numbers[:, 6])
+
     def _select_seen_pool(self, scores, combos, win_train):
-        """덜 극단적인 순서로 K개를 고르되 역대 한 번도 없던 모습의 조합은 건너뛴다.
+        """덜 극단적인 순서로 K개를 고르되 역대 한 번도 없던 모습의 조합과 단계 시험을 통과한 기준에 걸리는 조합은 건너뛴다.
 
         점수만으로 고르면 여러 특징이 평범한 조합 속에 0회 패턴이 조금 남는다(1255회 기준 약 1,400개).
         반환: (풀 인덱스, 점수로는 K 안에 들었지만 0회 패턴이라 뺀 개수)
@@ -360,6 +380,8 @@ class ExtremenessPoolPredictor:
             idx = ExtremenessScorer.select_pool(scores, take)
             blocked = np.concatenate([never_seen(combos[idx[i:i + 500_000]], win_train)
                                       for i in range(0, len(idx), 500_000)])
+            if self._stages:
+                blocked |= self._stage_blocked(combos[idx])
             kept = idx[~blocked]
             if len(kept) >= size or take == len(scores):
                 break
