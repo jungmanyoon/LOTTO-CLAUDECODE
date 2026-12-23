@@ -385,24 +385,14 @@ class FractalPatternAnalyzer:
         
         embedded = np.array(embedded)
         
-        # 거리 계산
+        # 두 시점의 거리를 쌍마다 한 번만 구하고, 반지름마다 그보다 가까운 쌍을 센다.
         r_values = np.logspace(-2, 0, 10)
-        correlations = []
-        
-        for r in r_values:
-            count = 0
-            total = 0
-            
-            for i in range(len(embedded)):
-                for j in range(i + 1, len(embedded)):
-                    distance = np.linalg.norm(embedded[i] - embedded[j])
-                    if distance < r:
-                        count += 1
-                    total += 1
-            
-            if total > 0:
-                correlations.append(count / total)
-        
+        close = np.zeros(len(r_values), dtype=np.int64)
+        for i in range(len(embedded) - 1):
+            distances = np.linalg.norm(embedded[i + 1:] - embedded[i], axis=1)
+            close += (distances[:, None] < r_values).sum(axis=0)
+        correlations = close / (len(embedded) * (len(embedded) - 1) // 2)
+
         # 로그-로그 회귀
         valid_indices = [i for i, c in enumerate(correlations) if c > 0]
         if len(valid_indices) < 2:
