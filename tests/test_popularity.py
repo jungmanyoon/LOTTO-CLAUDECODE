@@ -82,6 +82,7 @@ def test_training_finds_which_numbers_people_buy(made_up_rounds, monkeypatch):
     from src.core.extremeness_scorer import ExtremenessScorer
 
     monkeypatch.setattr(ExtremenessScorer, "all_combinations", classmethod(lambda cls: random_tickets(60_000, seed=3)))
+    monkeypatch.setattr(popularity.fast, "native", None)  # Rust 는 늘 814만 조합을 모두 센다. 같은 답인지는 test_fast.py 가 본다.
     learned = popularity.fit(*popularity.measure(made_up_rounds), made_up_rounds)
     assert (learned["trained_from"], learned["trained_until"], learned["rounds"]) == (262, 421, 160)
     weights = np.array(learned["coefficients"][:45])
@@ -147,6 +148,9 @@ def test_model_is_learned_again_only_after_a_round_with_complete_statistics(lott
     add_round(lotto_db, 265)
     assert popularity.update_model(str(lotto_db), str(path))["trained_until"] == 265
     assert learned[-1] == [262, 263, 265] and json.loads(path.read_text(encoding="utf-8"))["trained_until"] == 265
+    late = {**json.loads(path.read_text(encoding="utf-8")), "rounds": 2}  # 가운데 회차의 통계가 뒤늦게 채워졌다.
+    path.write_text(json.dumps(late), encoding="utf-8")
+    assert popularity.update_model(str(lotto_db), str(path))["rounds"] != 2 and learned[-1] == [262, 263, 265]
     # 통계가 사라져 회차가 줄면 배운 모형을 덮어쓰지 않는다.
     with sqlite3.connect(lotto_db) as conn:
         conn.execute("DELETE FROM lotto_statistics WHERE round < 265")
@@ -168,32 +172,30 @@ def predictor(monkeypatch):
     made._pool_combos = np.unique(random_tickets(2000, seed=5), axis=0)
     made._pool_quality = np.random.default_rng(6).random(len(made._pool_combos)).astype(np.float32)
     made._train_until = 1255
-    monkeypatch.setattr(ExtremenessPoolPredictor, "SPREAD_CANDIDATES", 100)
     return made
 
 
-def test_tickets_come_from_the_candidates_people_buy_less(predictor, monkeypatch):
+def test_a_long_list_leans_to_the_tickets_people_buy_less(predictor, monkeypatch):
     crowded = numbers_model(**{f"n{n}": 0.01 * n for n in range(1, 46)})
     asked = []
     monkeypatch.setattr(popularity, "load_model", lambda cutoff: asked.append(cutoff) or crowded)
-    everyone = popularity.crowding(predictor._pool_combos, crowded)
-    limit = np.quantile(everyone, predictor.QUIET_SHARE)
-    issued = []
-    for seed in range(4):
-        issued += [p["numbers"] for p in predictor.predict(num_sets=5, seed=seed, prior_tickets=issued)]
-    values = popularity.crowding(issued, crowded)
-    assert len({tuple(t) for t in issued}) == 20 and values.max() <= limit + 1e-6
     pool = {tuple(row) for row in predictor._pool_combos.tolist()}
-    assert all(tuple(t) in pool for t in issued)
-    assert asked == [1255]  # 같은 풀에서는 한 번만 계산한다.
-    # 남긴 후보 안에서도 덜 몰리는 조합의 선택 점수가 높아야 한다.
-    kept, score = predictor._quiet_pool()
-    assert np.corrcoef(score, popularity.crowding(kept, crowded))[0, 1] < -0.5
+    before = random_tickets(ExtremenessPoolPredictor.QUIET_FROM, seed=9).tolist()  # 이만큼 나간 뒤에는 몰림을 다 쳐준다.
+
+    def issue(power):
+        monkeypatch.setattr(ExtremenessPoolPredictor, "QUIET_POWER", power)
+        issued = []
+        for seed in range(6):
+            issued += [tuple(p["numbers"]) for p in predictor.predict(num_sets=5, seed=seed, prior_tickets=before + issued)]
+        assert len(set(issued)) == 30 and set(issued) <= pool
+        return popularity.crowding(issued, crowded).mean()
+
+    everyone = popularity.crowding(predictor._pool_combos, crowded).mean()
+    assert issue(ExtremenessPoolPredictor.QUIET_POWER) < issue(0) and issue(3) < 0.97 * everyone and set(asked) == {1255}
 
 
 def test_prediction_still_works_without_a_popularity_model(predictor, monkeypatch):
     monkeypatch.setattr(popularity, "load_model", lambda cutoff: None)
-    assert predictor._quiet_pool()[0] is predictor._pool_combos
     assert len(predictor.predict(num_sets=5, seed=1)) == 5
 
 
@@ -234,9 +236,20 @@ def test_a_bundle_uses_typical_candidates_that_people_buy_least(predictor, monke
     assert predictor.bundle(5, seed=1) == predictor.bundle(5, seed=1)
     assert all(3 in ticket["numbers"] for ticket in predictor.bundle(5, include=[3]))
     assert predictor.bundle(5, include=[1, 2, 3, 4, 5, 6]) == []
+    # 정한 번호가 든 조합이 전형성 아래 절반에만 있어도 찾아 준다.
+    low = np.flatnonzero(~typical & (predictor._pool_combos == 7).any(axis=1) & (predictor._pool_combos == 11).any(axis=1))[:6]
+    kept = np.r_[np.flatnonzero(~((predictor._pool_combos == 7).any(axis=1) & (predictor._pool_combos == 11).any(axis=1))), low]
+    whole = predictor._pool_combos, predictor._pool_quality
+    predictor._pool_combos, predictor._pool_quality = whole[0][kept], whole[1][kept]
+    asked = predictor.bundle(5, include=[7, 11])
+    assert len(low) == 6 and len(asked) == 5 and {tuple(t["numbers"]) for t in asked} <= set(map(tuple, whole[0][low].tolist()))
+    predictor._pool_combos, predictor._pool_quality = whole
     # 번호를 정해 넣어 조합이 적어도 누를 때마다 다른 묶음이 나온다.
     few = {frozenset(tuple(t["numbers"]) for t in predictor.bundle(5, include=[3, 17], seed=seed)) for seed in range(20)}
     assert len(few) > 8
+    # 후보를 다시 만들면 옛 후보에서 고르지 않는다.
+    predictor._pool_combos, predictor._pool_quality = predictor._pool_combos[:300], predictor._pool_quality[:300]
+    assert {tuple(t["numbers"]) for t in predictor.bundle(5)} <= set(map(tuple, predictor._pool_combos.tolist()))
     predictor._bundle_pool = None
     monkeypatch.setattr(popularity, "load_model", lambda cutoff: None)
     with pytest.raises(RuntimeError, match="몰림 모형이 없어"):

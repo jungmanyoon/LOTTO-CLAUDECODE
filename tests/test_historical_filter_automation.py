@@ -81,13 +81,26 @@ def test_scheduler_refreshes_newest_fingerprint_without_forcing(monkeypatch):
 
 def test_scheduler_keeps_legacy_k_refresh_only_for_score_mode(monkeypatch):
     monkeypatch.setenv("LOTTO_POOL_MODE", "score")
+    monkeypatch.setenv("LOTTO_SCORING_METHOD", "hybrid")
     refresh = Mock(return_value={"effective_target_K": 1234, "evidence": "weak", "round": 1000})
     # Patch the loaded package attribute as well as sys.modules, because the
     # production import uses `from src.core import extremeness_threshold_selector`.
-    module = install_module(monkeypatch, "src.core.extremeness_threshold_selector", refresh_policy=refresh)
+    module = install_module(monkeypatch, "src.core.extremeness_threshold_selector", refresh_policy=refresh, load_policy=lambda: None)
     import src.core
 
     monkeypatch.setattr(src.core, "extremeness_threshold_selector", module, raising=False)
+    scheduler = bare_scheduler()
+    assert scheduler._refresh_extremeness_k(1000) is refresh.return_value
+    refresh.assert_called_once_with(scheduler.db_manager)
+
+
+def test_scheduler_compares_the_rare_limits_by_default(monkeypatch):
+    from src.core import rare_patterns
+
+    monkeypatch.delenv("LOTTO_POOL_MODE", raising=False)
+    monkeypatch.delenv("LOTTO_SCORING_METHOD", raising=False)
+    refresh = Mock(return_value={"round": 1000})
+    monkeypatch.setattr(rare_patterns, "refresh", refresh)
     scheduler = bare_scheduler()
     assert scheduler._refresh_extremeness_k(1000) is refresh.return_value
     refresh.assert_called_once_with(scheduler.db_manager)

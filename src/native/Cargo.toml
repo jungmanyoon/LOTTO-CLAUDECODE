@@ -1,0 +1,21 @@
+[package]
+name = "lotto_fast"
+version = "1.2.0"
+edition = "2024"
+rust-version = "1.88"
+description = "로또 6/45 조합의 모습 재기와 몰림 계산. numpy 코드와 비트까지 같은 답을 낸다"
+publish = false
+
+[lib]
+name = "lotto_fast"
+crate-type = ["cdylib"]
+
+[dependencies]
+numpy = "0.30"
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
+rayon = "1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

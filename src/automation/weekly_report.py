@@ -49,7 +49,7 @@ def save_inclusion(data: Dict, path: Optional[str] = None) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     data["note"] = (
         "회차별로 그 회차 1등 조합이 당시 추천 후보 풀(그 회차 직전까지의 당첨번호로 만든 운영 풀)에 "
-        "들어 있었는지 기록한다. 풀 비율만큼은 무작위로도 들어간다(예: 150만/815만 = 18.4%)."
+        "들어 있었는지 기록한다. 풀 비율만큼은 무작위로도 들어간다(예: 798만/815만 = 98.0%)."
     )
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -57,8 +57,22 @@ def save_inclusion(data: Dict, path: Optional[str] = None) -> None:
     os.replace(tmp, path)
 
 
+def issued_method(round_num: int) -> Optional[str]:
+    """그 회차의 표를 가장 많이 낸 지우기 방식(rare 또는 hybrid). 표가 없거나 다른 방식이면 None."""
+    from src.core.prediction_tracker import PredictionTracker
+
+    count = {"rare": 0, "hybrid": 0, None: 0}
+    with sqlite3.connect(PredictionTracker().db_path) as conn:
+        for (source,) in conn.execute("SELECT source FROM predictions WHERE round = ?", (round_num,)):
+            source = source or ""
+            count[None if not source.startswith("ExtremePool") else "rare" if ", rare)" in source else "hybrid"] += 1
+    return max(count, key=count.get) if any(count.values()) else None
+
+
 def pool_inclusion(db_manager, round_num: int) -> Dict:
-    """round_num 1등 조합이 train_until=round_num-1 로 만든 운영 풀에 들어 있었는지."""
+    """round_num 1등 조합이 train_until=round_num-1 로 만든 운영 풀에 들어 있었는지.
+
+    회차 도중에 지우는 방식을 바꿔 올려도, 실제로 표를 낸 방식의 후보로 채점한다."""
     import numpy as np
 
     from src.core.pool_prediction_factory import get_pool_mode, get_pool_predictor
@@ -68,6 +82,9 @@ def pool_inclusion(db_manager, round_num: int) -> Dict:
         raise ValueError(f"{round_num}회 당첨번호가 DB에 없습니다")
     winner = sorted(int(x) for x in str(row[1]).split(",")[:6])
     predictor = get_pool_predictor(db_manager)  # 예측 발행과 같은 풀 방식을 쓴다
+    method = issued_method(round_num) if get_pool_mode() == "score" else None
+    if method and method != predictor.scoring_method:
+        predictor = get_pool_predictor(db_manager, scoring_method=method)
     size = int(predictor.build_pool(train_until=round_num - 1))
     pool = predictor._pool_combos
     hit = bool(np.any(np.all(pool == np.asarray(winner, dtype=pool.dtype), axis=1)))
@@ -86,8 +103,8 @@ def pool_inclusion(db_manager, round_num: int) -> Dict:
 
 
 def record_pool_inclusion(db_manager, round_num: int, path: Optional[str] = None) -> Dict:
-    data = load_inclusion(path)
     entry = pool_inclusion(db_manager, round_num)
+    data = load_inclusion(path)  # 후보를 만드는 동안 다른 실행이 적은 회차를 덮어쓰지 않게 쓰기 바로 앞에 읽는다.
     data["rounds"][str(round_num)] = entry
     save_inclusion(data, path)
     return entry
@@ -99,7 +116,16 @@ def inclusion_summary(data: Optional[Dict] = None) -> Dict:
     weeks = len(entries)
     hits = sum(1 for v in entries if v["in_pool"])
     expected = sum(float(v.get("pool_fraction", 0)) for v in entries)
+    # 지우는 방식이 바뀌면 후보의 크기가 몇 배씩 달라지므로 방식마다 따로 센다. 가장 최근에 쓴 방식이 앞이다.
+    by_method = {}
+    for v in sorted(entries, key=lambda v: v.get("round", 0)):
+        group = by_method.setdefault(v.get("scoring_method", "hybrid"), {"weeks": 0, "in_pool": 0, "expected_if_random": 0.0})
+        group["weeks"] += 1
+        group["in_pool"] += bool(v["in_pool"])
+        group["expected_if_random"] += float(v.get("pool_fraction", 0))
+        group.update(pool_size=v.get("pool_size"), last_round=v.get("round"))
     return {
+        "methods": sorted(({"method": name, **group} for name, group in by_method.items()), key=lambda group: -(group["last_round"] or 0)),
         "weeks": weeks,
         "in_pool": hits,
         "rate": hits / weeks if weeks else None,
@@ -189,12 +215,27 @@ class ResultCheckError(RuntimeError):
     """당첨번호가 있는데도 우리 발행분을 대조하지 못했다."""
 
 
+def _reopen_corrected(db_manager, path) -> List[int]:
+    """채점한 뒤에 당첨번호나 보너스가 고쳐진 회차는 옛 채점을 지우고 다시 채점하게 한다."""
+    now = {int(r): (sorted(map(int, numbers[:6])), int(numbers[6])) for r, numbers in db_manager.get_numbers_with_bonus()}
+    with sqlite3.connect(path) as conn:
+        scored = conn.execute("SELECT DISTINCT round, actual_numbers, bonus_number FROM prediction_results").fetchall()
+        changed = sorted({r for r, numbers, bonus in scored
+                          if r in now and (sorted(map(int, numbers.split(",")[:6])), bonus) != now[r]})
+        for round_num in changed:
+            conn.execute("DELETE FROM prediction_results WHERE round = ?", (round_num,))
+            conn.execute("UPDATE weekly_performance SET checked = 0 WHERE round = ?", (round_num,))
+    return changed
+
+
 def _check_results(db_manager):
     """대조 단계. (추적기, 당첨번호가 있던 미대조 회차, 그중 아직 못 끝낸 회차, 대조 오류 또는 None)을 돌려준다."""
     from src.core.prediction_tracker import PredictionTracker
     from src.core.result_checker import ResultChecker
 
     tracker = PredictionTracker()
+    for round_num in _reopen_corrected(db_manager, tracker.db_path):
+        logging.getLogger(__name__).warning("[이번 주 결과 보고] %s회 당첨번호가 고쳐져 다시 채점합니다", round_num)
     last_round = int(db_manager.get_last_round() or 0)
     due = sorted(int(r) for r in tracker.get_unchecked_rounds() if int(r) <= last_round)
     if not due:

@@ -107,12 +107,95 @@ def test_a_bundle_is_asked_from_the_server_and_explained():
     assert "평균의 84%로 추정" in out["note"] and "복사해 두세요" in out["note"] and out["note"].count("\n") == 4
     assert "11.9%" in out["chance"] and "11.4%" in out["chance"] and "평균 당첨 장수는 같습니다" in out["chance"]
     assert "2.4%" in out["same"] and "겹치기 때문에 낮아집니다" in out["same"] and "늘어납니다" not in out["same"]
-    assert out["closed"] == [12, "", "최근 발행 순", "bundleToggle"]
+    assert out["closed"] == [12, "", "서로 덜 겹치는 순", "bundleToggle"]
     assert out["late"] == [None, "", "섞은 순서"]  # 기다리는 사이 다른 단추를 누르면 늦게 온 묶음은 버린다.
     # 화면을 켜 둔 사이 서버가 다음 회차로 넘어가면 그 번호를 보이지 않고, 앞 묶음도 거둔다.
     assert out["next"][0] is None and "새 회차가 시작됐습니다" in out["next"][1] and out["next"][2] == 12
     assert out["failed"][0] is None and "번호를 하나 빼" in out["failed"][1] and out["moved"] is None
     assert out["gone"] == [None, "사라진 칸"]  # 회차를 바꾸거나 새 예측을 만드느라 칸이 사라졌으면 아무것도 하지 않는다.
+
+
+@needs_node
+def test_the_first_cards_share_few_numbers_and_shuffling_keeps_that():
+    """목록의 표는 그대로 두고 보이는 차례만 세운다. 앞의 몇 장만 집어도 서로 덜 겹친다."""
+    tickets = np.sort(np.random.default_rng(5).random((300, 45)).argsort(axis=1)[:, :6] + 1, axis=1).tolist()
+    tickets[1:3] = [tickets[0][:5] + [45 if tickets[0][4] < 45 and tickets[0][5] != 45 else 44]] * 2  # 처음 것과 거의 같은 표
+    out = run_page_script("function displayWeekPredictions(data)", "// 성과/공식통계 비교", LIST_PAGE, """
+const all = """ + json.dumps(tickets) + """.map(numbers => ({numbers, confidence: 0.9, source: 'ExtremePool'}));
+const order = () => cardView.order.map(p => p.numbers), seen = {}; displayWeekPredictions({all_predictions: all}); seen.first = order();
+shuffleCards(); seen.second = order(); shuffleCards(); seen.third = order();
+toggleNumber({setAttribute: () => {}}, 7); seen.found = matchingCards().map(p => p.numbers); seen.again = matchingCards().map(p => p.numbers);
+displayWeekPredictions({all_predictions: all.map((p, i) => ({...p, matches: i % 4})), winning_numbers: {numbers: [1, 2, 3, 4, 5, 6], bonus: 7}});
+seen.drawn = cardView.order.map(p => p.matches); displayWeekPredictions({all_predictions: [all[0]]}); seen.one = order();
+process.stdout.write(JSON.stringify(seen));""")
+    shared = lambda cards: sum(len(set(a) & set(b)) for i, a in enumerate(cards[:10]) for b in cards[:i])
+    same = lambda cards: sorted(cards) == sorted(tickets)
+    assert all(same(out[name]) for name in ("first", "second", "third")) and out["first"][0] == tickets[0] and out["one"] == [tickets[0]]
+    assert shared(out["first"]) < 0.75 * shared(tickets) and shared(out["second"]) < 0.75 * shared(tickets)
+    assert out["second"][:5] != out["third"][:5] and set(map(tuple, out["first"][1:10])).isdisjoint(map(tuple, tickets[1:3]))
+    having = [t for t in tickets if 7 in t]
+    assert sorted(out["found"]) == sorted(having) and out["found"] == out["again"] and shared(out["found"]) < shared(having)
+    assert out["drawn"] == sorted(out["drawn"], reverse=True)  # 추첨 뒤에는 잘 맞은 순이다.
+    assert f"SHARED_PRIZE_DRAWS = {SHARED_PRIZE_DRAWS.tolist()}" in PAGE  # 화면과 서버가 같은 값을 쓴다.
+
+
+@needs_node
+def test_the_first_screen_tells_how_many_real_winners_were_removed():
+    """남은 비율(96%)을 크게 적으면 맞힐 확률처럼 읽힌다. 되돌려 시험에서 지워진 실제 1등의 수를 앞세운다."""
+    out = run_page_script("async function displayKpis(data)", "// ===== 통계 영역", """
+const made = {}; const document = {getElementById: id => made[id] = made[id] || {}}; const escapeHtml = String;
+let currentRound = '1256', weekRequest = 1, pool = null; const loadSystemMetrics = async () => ({inclusion: null, pool});
+""", """
+(async () => {
+  const seen = [], show = async (found, data) => { pool = found; await displayKpis(data); seen.push(made.kpiGrid.innerHTML); };
+  const rare = {target_K: 7983361, pool_ratio: 0.98, limit: 10000, observed_hits: 721, tested_rounds: 750, expected_random_hits: 725.3, loss: 0.05, lift: 0.99, coverage: 0.961};
+  await show(rare, {all_predictions: [], total_predictions: 740}); await show(rare, {all_predictions: [], winning_numbers: {numbers: []}});
+  await show({target_K: 1500000, pool_ratio: 0.184, lift: 1.09, coverage: 0.201, lift_lcb: 0.9}, {all_predictions: []});
+  process.stdout.write(JSON.stringify(seen));
+})();""")
+    assert "29<small>번</small>" in out[0] and "지워진 실제 1등" in out[0] and "3.9%. 5%를 넘지 않게" in out[0] and "25번입니다" in out[0]
+    assert "96.1" not in out[0] and "798<small>만</small>" in out[0]
+    assert "지금 추천 후보 조합" in out[1] and "지금 추천 후보 조합" not in out[0]  # 지난 회차를 열어도 후보 수는 지금 것이다.
+    assert "20.1<small>%</small>" in out[2] and "지워진 실제 1등" not in out[2]
+
+
+@needs_node
+def test_inclusion_is_told_for_each_way_of_removing():
+    from src.automation.weekly_report import inclusion_summary
+
+    rounds = {str(r): {"round": r, "in_pool": r % 3 == 0, "pool_size": 1_500_000, "pool_fraction": 0.184} for r in range(1240, 1252)}
+    rounds.update({str(r): {"round": r, "in_pool": True, "pool_size": 7_983_361, "pool_fraction": 0.98, "scoring_method": "rare"} for r in (1252, 1253)})
+    summary = inclusion_summary({"rounds": rounds})
+    assert [(g["method"], g["weeks"], g["in_pool"]) for g in summary["methods"]] == [("rare", 2, 2), ("hybrid", 12, 4)]
+    assert (summary["weeks"], summary["in_pool"]) == (14, 6)
+    inc = {"available": True, "start_round": 1240, "rounds": [rounds["1253"]], "summary": summary}
+    text = run_page_script("function inclusionBlock(inc)", "// [성적표 통합 2026-08-06]", "const escapeHtml = String;",
+                           "process.stdout.write(JSON.stringify(inclusionBlock(" + json.dumps(inc) + ")));")
+    assert "798만 개): <b>2주 가운데 2주</b>, 같은 수를 아무렇게나 고르면 평균 2.0주" in text
+    assert "150만 개): <b>12주 가운데 4주</b>, 같은 수를 아무렇게나 고르면 평균 2.2주" in text and text.index("798만") < text.index("150만")
+
+
+@needs_node
+def test_the_whole_log_is_drawn_a_hundred_rows_at_a_time():
+    out = run_page_script("const LOG_PAGE", "// 성과/공식통계 비교", """
+const button = {}, body = {querySelector: () => button}; const document = {getElementById: () => body};
+const escapeHtml = String, ballHtml = String, prettySource = String, typicality = String, filterChip = () => '';
+""", """
+renderLogTable(Array.from({length: 250}, (_, i) => ({numbers: [1], round: i})), null);
+const seen = []; const look = () => seen.push([(body.innerHTML.match(/<tr><td/g) || []).length, body.innerHTML.includes('더 보기')]);
+look(); button.onclick(); look(); button.onclick(); look(); process.stdout.write(JSON.stringify(seen));""")
+    assert out == [[100, True], [200, True], [250, False]]
+
+
+def test_the_dashboard_finds_another_port_when_5001_is_taken():
+    import socket
+
+    import main
+
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        busy = taken.getsockname()[1]
+        assert main._open_port(busy) not in (busy, 0)
 
 
 @needs_node
@@ -155,15 +238,17 @@ process.stdout.write(JSON.stringify([prizeHtml({round: 1255, statistics: {first_
 
 @needs_node
 def test_removed_patterns_show_wins_totals_and_what_was_kept():
-    pool = {"round": 1255, "total": 8145060, "kept": 1500000, "never_seen_removed": 1397, "patterns": [
+    pool = {"round": 1255, "total": 8145060, "kept": 1500000, "never_seen_removed": 1397, "uneven": [], "patterns": [
         {"name": "odd_count", "label": "홀수 개수", "rows": [
             {"value": "0개", "wins": 17, "total": 74613, "kept": 23},
             {"value": "6개", "wins": 0, "total": 840, "kept": 0}]}]}
     out = run_page_script("function renderRemovedPatterns(", "let __sysMetrics", """
 const window = {matchMedia: () => ({matches: true})}, escapeHtml = String;
 """, "const a = {}, b = {}, c = {}; renderRemovedPatterns(" + json.dumps(pool) + """, a, b); renderRemovedPatterns(null, c, {});
-process.stdout.write(JSON.stringify([a.innerHTML, b.textContent, c.innerHTML]));""")
-    html, sub, waiting = out
+const seen = [a.innerHTML, b.textContent, c.innerHTML]; renderRemovedPatterns(""" + json.dumps({**pool, "uneven": [[45, 1.28], [9, 1.1]]}) + """, a, b);
+process.stdout.write(JSON.stringify([...seen, a.innerHTML]));""")
+    html, sub, waiting, ringing = out
+    assert "크게 다른 번호" not in html and "크게 다른 번호: 45번 1.28배 · 9번 1.10배" in ringing
     assert "6,645,060개(81.6%)" in html and "1,397개" in html and sub.startswith("1,255회")
     assert "<td>17회</td><td>74,613</td><td>23</td><td>99.9%</td>" in html  # 남은 것이 있으면 100%로 적지 않는다.
     assert '<tr class="never"><td>6개</td><td>0회</td><td>840</td><td>0</td><td>전부</td>' in html
@@ -196,18 +281,32 @@ let asked = 0; const fetchJson = async () => { asked++; return answer; };
   seen.push(boxes[amount].innerHTML, boxes[stage].innerHTML, asked);
   __stageTests = null; boxes[amount] = null; boxes[stage] = null; const late = showStageTests(), gone = boxes[stage];
   gone.isConnected = false; await late; seen.push(gone.innerHTML);  // 받는 사이 새로 그려졌으면 옛 칸에 그리지 않는다.
+  __stageTests = {...answer.data, loss: 0.05, amounts: [
+    {limit: 10000, never: true, kept: 7876000, removed: 0.033, hits: 721, expected: 725.3, current: true},
+    {limit: 10, never: false, kept: 1630000, removed: 0.8, hits: 161, expected: 150.1, current: false}]};
+  boxes[stage] = null; await showStageTests(); seen.push(boxes[amount].innerHTML);
   process.stdout.write(JSON.stringify(seen));
 })();""")
-    failed, amount, stage, match, odd, no_amount, no_stage, asked, late = out
+    failed, amount, stage, match, odd, no_amount, no_stage, asked, late, strengths = out
     assert "다시 열어 주세요" in failed and asked == 2 and "불러오는 중" in late
-    assert "최근 750회를 150회씩 나눠" in amount and '<tr class="now"><td>81.6%</td>' in amount and "<td>147회</td><td>138.1회</td><td>1.06배</td>" in amount and "<tr><td>97.5%</td>" in amount
+    assert "최근 750회에 되돌려 시험한 값" in amount and "150회씩 나눠" in amount and '<tr class="now"><td>81.6%</td>' in amount and "<tr><td>97.5%</td>" in amount
+    assert "<td>603번<br><small>80.4%</small></td><td>612번<br><small>81.6%</small></td>" in amount
+    assert "지워진 1등이 5.0%를 넘지 않는 세기" in strengths and "<td>1/10</td><td>80.0%</td>" in strengths
+    assert '<tr class="now"><td>안 나온 값만</td><td>3.3%</td><td class="wide-only">약 788만</td><td>29번<br><small>3.9%</small></td>' in strengths
+    assert "750회 동안의 평균" in strengths and "750회 동안의 평균" not in amount
     assert "통과한 단계 1개를 후보에서 뺍니다" in stage and "1,256회 추첨으로 바뀐 것 · 새로 통과: 홀수 개수 5 이상" in stage
     assert "과거 1등과 같은 번호 6 이상" in match and "0.02%" in match and "0 / 0.1" in match
     assert odd.index("홀수 개수 6 이상") < odd.index("홀수 개수 5 이상") and '<tr class="now"><td>홀수 개수 5 이상</td>' in odd
     assert "다음 주간 작업" in no_amount and "다음 주간 작업" in no_stage
 
 
-def test_stage_api_tells_what_is_saved(client, monkeypatch):
+@pytest.fixture
+def old_method(monkeypatch):
+    """평균에서 먼 정도로 지우던 예전 점수 방식"""
+    monkeypatch.setenv("LOTTO_SCORING_METHOD", "hybrid")
+
+
+def test_stage_api_tells_what_is_saved(client, monkeypatch, old_method):
     from src.core import extremeness_threshold_selector, stage_rules
 
     found = client.get("/api/stage-rules").get_json()
@@ -219,7 +318,7 @@ def test_stage_api_tells_what_is_saved(client, monkeypatch):
     assert empty.status_code == 200 and empty.get_json()["result"] is None and empty.get_json()["amounts"] == []
 
 
-def test_removed_patterns_come_from_the_newest_pool_file(client, monkeypatch, tmp_path):
+def test_removed_patterns_come_from_the_newest_pool_file(client, monkeypatch, tmp_path, old_method):
     monkeypatch.setitem(dash.app.config, "HISTORICAL_STATUS_ROOT", str(tmp_path))
     monkeypatch.delenv("LOTTO_POOL_MODE", raising=False)
 
@@ -236,12 +335,19 @@ def test_removed_patterns_come_from_the_newest_pool_file(client, monkeypatch, tm
     np.savez(newer, diagnostics=json.dumps(found))
     later = target.stat().st_mtime + 5
     os.utime(newer, (later, later))
-    assert ask() == {"round": 7, "total": 100, "kept": 10, "never_seen_removed": 3, "patterns": [{"label": "합"}]}
+    assert ask() == {"round": 7, "total": 100, "kept": 10, "never_seen_removed": 3, "patterns": [{"label": "합"}], "uneven": [],
+                     "limit": None, "lines": None, "never": False}
     # 나중에 다시 만든 지난 회차 풀이 이번 회차 집계를 가리지 않는다.
     rebuilt = tmp_path / "cache" / "extremeness_pool_mahalanobis_6_10_w22_abc.npz"
     np.savez(rebuilt, diagnostics=json.dumps({**found, "train_until": 6}))
     os.utime(rebuilt, (later + 5, later + 5))
     assert ask()["round"] == 7
+    # 다른 방식으로 만든 후보는 더 새것이어도 섞지 않는다.
+    np.savez(tmp_path / "cache" / "extremeness_pool_rare_8_10_w22.npz", diagnostics=json.dumps({**found, "train_until": 8}))
+    assert ask()["round"] == 7
+    monkeypatch.delenv("LOTTO_SCORING_METHOD")
+    assert ask()["round"] == 8
+    monkeypatch.setenv("LOTTO_SCORING_METHOD", "hybrid")
     newer.write_bytes(b"broken")
     assert ask() is None
 
@@ -509,7 +615,10 @@ def test_bundle_api_explains_why_it_cannot_answer(bundle_server, monkeypatch):
     assert waiting.status_code == 409 and waiting.get_json()["preparing"] and calls["built"] == 0
     monkeypatch.setattr(dash._pool_warmer, "ensure", lambda latest: True)
     calls["tickets"] = []
-    assert "번호를 하나 빼" in client.get("/api/bundle?count=5&include=1,2,3,4,5").get_json()["error"]
+    empty = [client.get("/api/bundle?count=5&include=1,2,3,4,5").get_json()["error"]]
+    monkeypatch.setattr(dash, "_read_pool_summary", lambda root: {"uneven": [[45, 1.28]]})
+    empty.append(client.get("/api/bundle?count=5&include=1,2,3,4,5").get_json()["error"])
+    assert all("번호를 하나 빼" in text for text in empty) and ["덜 나오는 번호" in text for text in empty] == [False, True]
     calls["tickets"] = RuntimeError("몰림 모형이 없어 묶음을 고를 수 없습니다")
     failed = client.get("/api/bundle?count=5")
     assert failed.status_code == 500 and "몰림 모형이 없어" in failed.get_json()["error"]

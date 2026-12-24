@@ -9,7 +9,7 @@ GitHub 서버에서 동행복권 접속이 10회 연속 시간 초과로 실패�
 규칙
   - DB 다음 회차(마지막 회차 + 1)일 때만 넣는다. 번호 6개는 1~45의 서로 다른 수, 보너스는 그 밖의 수.
   - 추첨일은 DB 마지막 회차 추첨일의 정확히 7일 뒤여야 한다. 틀린 날짜가 들어가면 판매 마감 판단이 어긋난다.
-  - 이미 있는 회차면 번호가 같은지만 확인한다(다르면 오류로 드러낸다. 덮어쓰지 않는다).
+  - 이미 있는 회차면 번호와 보너스가 같은지만 확인한다(다르면 오류로 드러낸다. 덮어쓰지 않는다). 빈 보너스는 채운다.
   - 입력이 비어 있으면(예약 실행) 아무것도 하지 않는다. 공식 통계는 이후 수집 단계가 채운다.
 
 사용: python src/scripts/apply_dispatched_result.py --round 1244 --numbers 1,2,3,4,5,6 --bonus 7 --draw-date 2026-10-03
@@ -68,6 +68,14 @@ def main(argv=None) -> int:
         saved = sorted(int(x) for x in str(row[1]).split(",")[:6]) if row else None
         if saved != numbers:
             print(f"[선반영] {round_num}회 DB 번호 {saved} 와 넘겨받은 번호 {numbers} 가 다릅니다 - 확인 필요")
+            return 1
+        known = {int(r): int(row[6]) for r, row in db.get_numbers_with_bonus()}.get(round_num)
+        if not known:
+            db.insert_lotto_numbers_with_bonus(round_num, numbers, bonus, row[2])
+            print(f"[선반영] {round_num}회에 비어 있던 보너스 {bonus} 를 채웠습니다")
+            return 0
+        if known != bonus:
+            print(f"[선반영] {round_num}회 DB 보너스 {known} 와 넘겨받은 보너스 {bonus} 가 다릅니다 - 확인 필요")
             return 1
         print(f"[선반영] {round_num}회는 이미 DB에 있고 번호가 같습니다 - 건너뜀")
         return 0

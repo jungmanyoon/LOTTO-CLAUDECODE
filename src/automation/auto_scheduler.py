@@ -762,7 +762,8 @@ class AutoScheduler:
     def _refresh_extremeness_k(self, round_num: int):
         """Refresh the active production policy, retaining the historical method name.
 
-        Score mode, the default, refreshes K. Explicit historical-filter mode
+        Score mode, the default, refreshes the rare-pattern limit (or K when an old
+        scoring method is chosen explicitly). Explicit historical-filter mode
         validates the newest source fingerprint; unchanged input reuses the policy.
         Errors propagate so callers cannot mark a failed refresh as completed.
         """
@@ -775,12 +776,10 @@ class AutoScheduler:
                     f"[AutoScheduler] 개별 이력 필터 정책 갱신 완료: "
                     f"학습 {policy.get('train_until')}회, 입력 {policy.get('fingerprint')}")
                 return policy
-            logging.info("[AutoScheduler] 5/5: 극단성 풀 K 자동 재탐색 시작...")
-            from src.core import extremeness_threshold_selector as sel
-            policy = sel.refresh_policy(self.db_manager)
-            logging.info(
-                f"[AutoScheduler] [O] K 재탐색 완료: effective_K={policy.get('effective_target_K'):,}, "
-                f"evidence={policy.get('evidence')} (round={policy.get('round')})")
+            logging.info("[AutoScheduler] 5/5: 얼마나 지울지 다시 정하기 시작...")
+            from src.core.pool_prediction_factory import refresh_amount
+            policy = refresh_amount(self.db_manager)
+            logging.info(f"[AutoScheduler] [O] 얼마나 지울지 다시 정함 (round={policy.get('round')})")
             return policy
         except Exception as e:
             logging.error(f"[AutoScheduler] 예측 필터 정책 갱신 실패: {e}")

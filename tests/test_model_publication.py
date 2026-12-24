@@ -50,6 +50,7 @@ def test_legacy_ensemble_can_still_load_before_first_snapshot(tmp_path, monkeypa
 def test_dashboard_scores_only_the_last_pool_study(tmp_path, monkeypatch):
     from src.scripts import enhanced_dashboard_v2 as dash
 
+    monkeypatch.setenv("LOTTO_SCORING_METHOD", "hybrid")  # 가중치 최적화는 예전 점수 방식에서만 돈다
     monkeypatch.setattr(dash, "__file__", str(tmp_path / "src/scripts/enhanced_dashboard_v2.py"))
     (tmp_path / "data").mkdir()
     with sqlite3.connect(tmp_path / "data/pool_optimization.db") as conn:

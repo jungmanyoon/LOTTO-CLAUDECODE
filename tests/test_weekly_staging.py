@@ -18,7 +18,7 @@ def test_weekly_staging_preserves_required_results(tmp_path, signal):
                "configs/extremeness_pool_policy.json configs/extremeness_weights.json 2>/dev/null || true",
                "git add -f data/lotto_numbers.db data/predictions/",
                "for path in data/ml_signal.json configs/extremeness_pool_policy.json configs/extremeness_weights.json "
-               "configs/popularity_model.json data/stage_rules.json; do",
+               "configs/popularity_model.json data/stage_rules.json data/rare_patterns.json; do",
                'if [ -f "$path" ]; then git add -f -- "$path"; fi', "done"}
     assert all(line.strip() in allowed for line in script.splitlines())
     git = shutil.which("git")
@@ -40,7 +40,7 @@ def test_weekly_staging_preserves_required_results(tmp_path, signal):
     predictions = "data/predictions/predictions.db"
     ml = "data/ml_signal.json"
     paths = [predictions, "configs/extremeness_pool_policy.json", "configs/extremeness_weights.json",
-             "configs/popularity_model.json", "data/stage_rules.json"]
+             "configs/popularity_model.json", "data/stage_rules.json", "data/rare_patterns.json"]
     if signal != "required_absent":
         paths.append(db)
     if signal in ("present", "required_absent"):

@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-최종 5세트(극단성 풀 + 다양성) 전용 blind 백테스트 - production-faithful 정식 도구
+최종 5세트(드문 모습을 지운 후보 + 고르기) 전용 blind 백테스트 - production-faithful 정식 도구
 
-배경(사용자 의도 2026-06-06): "8.14M에서 극단 제거 -> 1.5M 생존 풀 -> 이 풀로 백테스트/ML
+배경(사용자 의도 2026-06-06): "8.14M에서 극단 제거 -> 생존 풀 -> 이 풀로 백테스트/ML
 -> 가장 당첨확률 높은 5세트 출력". 기존 run_backtest()는 legacy ML 모델(8.14M 자유예측)을
-채점해 '실제 사용자에게 내는 1.5M 풀 5세트'를 검증하지 않는 괴리가 있었다. 본 도구는 그
+채점해 '실제 사용자에게 내는 후보의 5세트'를 검증하지 않는 괴리가 있었다. 본 도구는 그
 괴리를 메워, production 클래스 ExtremenessPoolPredictor 를 '그대로' 호출해 blind walk-forward
 로 최종 5세트를 검증한다.
 
@@ -65,11 +65,11 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
                                 K: Optional[int] = None, num_sets: int = 5,
                                 ml_predictions=None, seed: int = 42,
                                 logger=None) -> dict:
-    """1.5M 극단성 풀 -> 5세트 선택의 blind walk-forward 백테스트.
+    """후보 -> 5세트 선택의 blind walk-forward 백테스트. K 를 주면 예전 점수 방식으로 K개를 남겨 잰다.
 
     production 클래스 ExtremenessPoolPredictor 를 그대로 호출(재구현 아님)하여,
     후보에서 5장을 고르는 방식을 검증한다. fold 당 풀을 1회 형성(캐시 재사용)하고 window 회차로 평가.
-    ML 가중과 사람들이 덜 사는 쪽으로 좁히는 단계는 최신 회차까지 배운 값이라 과거 구간에서는 쓰지 않는다.
+    ML 가중과 사람들이 덜 사는 쪽을 쳐주는 값은 최신 회차까지 배운 것이라 과거 구간에서는 쓰지 않는다.
 
     반환 dict:
       {n, mean_bm, rank_hit_rate, p4, rand_pool_bm, rand_pool_hit, rand_all_bm, rand_all_hit,
@@ -78,7 +78,7 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
     실패/데이터부족 시 None.
     """
     log = logger or logging.getLogger(__name__)
-    rng = np.random.RandomState(seed)
+    rng = np.random.default_rng(seed)  # RandomState.choice 는 다섯 장을 뽑을 때마다 후보 전체를 섞어 150회에 4초가 걸렸다.
 
     if ml_predictions is not None:
         raise ValueError("Blind folds cannot use external ml_predictions without training provenance")
@@ -103,15 +103,17 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
         s += window
     if not fold_specs:
         return None
-    if K is None:
+    # K 를 주지 않으면 운영과 같은 방식으로 지운다.
+    options = {} if K is None else {'target_K': K}
+    if K is None and ExtremenessPoolPredictor.resolve_method() != 'rare':
         first_cutoff = rows[fold_specs[0][0] - 1][0]
-        K = ExtremenessPoolPredictor(db_manager, policy_cutoff=first_cutoff).target_K
-        log.info("[풀백테스트] 최초 학습 마감 %s회 기준 K=%s 고정", first_cutoff, K)
+        options['target_K'] = ExtremenessPoolPredictor(db_manager, policy_cutoff=first_cutoff).target_K
+        log.info("[풀백테스트] 최초 학습 마감 %s회 기준 K=%s 고정", first_cutoff, options['target_K'])
 
     prod_bm, prod_rank = [], []
     rp_bm, rp_rank = [], []
     ra_bm, ra_rank = [], []
-    weighted_folds = 0
+    weighted_folds, sizes = 0, []
 
     def random_all_sets():
         return [sorted(rng.choice(range(1, 46), 6, replace=False).tolist()) for _ in range(num_sets)]
@@ -120,11 +122,12 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
         train_until = rows[a - 1][0]
         holdout = rows[a:b]
         try:
-            epp = ExtremenessPoolPredictor(db_manager, target_K=K)
+            epp = ExtremenessPoolPredictor(db_manager, **options)
             epp.build_pool(train_until=train_until)
             sets = epp.predict(num_sets=num_sets, ml_predictions=ml_predictions, seed=seed)
             prod_sets = [s2['numbers'] for s2 in sets]
             pool = epp._pool_combos
+            sizes.append(len(pool))
             weighted_folds += bool(getattr(epp, 'weights_applied', False))
         except Exception as e:
             log.warning(f"[풀백테스트] fold(train<={train_until}) 실패: {e}")
@@ -152,7 +155,8 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
     ra_arr = np.array(ra_bm, dtype=float)
     win = hits(prod_rank); rpw = hits(rp_rank); raw = hits(ra_rank)
     return {
-        'n': n, 'K': K, 'folds': len(fold_specs), 'window': window, 'weighted_folds': weighted_folds,
+        'n': n, 'K': round(sum(sizes) / len(sizes)), 'folds': len(fold_specs), 'window': window,
+        'weighted_folds': weighted_folds,
         'mean_bm': float(prod_arr.mean()),
         'rank_hit_rate': float(win / n),
         'p4': float((prod_arr >= 4).mean()),
@@ -169,7 +173,7 @@ def run_pool_selection_backtest(db_manager, folds: int = 5, window: int = 30,
 def main():
     logging.basicConfig(level=logging.ERROR, format='%(message)s')
     from src.core.db_manager import DatabaseManager
-    K = int(os.environ.get('EXP_K', '1500000'))
+    K = int(os.environ['EXP_K']) if os.environ.get('EXP_K') else None  # 비우면 지금 발행하는 방식을 잰다.
     FOLDS = int(os.environ.get('EXP_FOLDS', '8'))
     WINDOW = int(os.environ.get('EXP_WINDOW', '40'))
     db = DatabaseManager()

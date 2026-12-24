@@ -2010,15 +2010,32 @@ def parse_args():
     
     return args
 
+def _open_port(wanted=5001):
+    """대시보드가 쓸 포트. 윈도우가 5001 을 다른 일에 예약해 두면(WSL, Hyper-V) 비어 있는 다른 포트를 고른다."""
+    import socket
+    for port in (wanted, 8501, 18501, 0):
+        with socket.socket() as probe:
+            try:
+                probe.bind(('127.0.0.1', port))
+                return probe.getsockname()[1]
+            except OSError:
+                continue
+    return wanted
+
+
+DASHBOARD_URL = 'http://127.0.0.1:5001'
+
+
 def start_web_dashboard(port=5001):
-    """향상된 웹 대시보드를 백그라운드 스레드로 시작 (항상 포트 5001 사용)"""
+    """향상된 웹 대시보드를 백그라운드 스레드로 시작한다. 5001 이 막혀 있으면 다른 포트를 쓰고 주소를 알린다."""
+    global DASHBOARD_URL
     try:
         # Flask가 설치되어 있는지 확인
         import flask
-        
-        # 포트를 항상 5001로 고정 (web_dashboard와 충돌 방지)
-        port = 5001
-        
+
+        port = _open_port(port)
+        DASHBOARD_URL = f'http://127.0.0.1:{port}'
+
         def run_dashboard():
             """대시보드 실행 함수"""
             try:
@@ -2028,7 +2045,7 @@ def start_web_dashboard(port=5001):
                     print("\n[대시보드] 향상된 웹 대시보드 v2를 시작합니다...")
                     print(f"[대시보드] 브라우저에서 http://127.0.0.1:{port} 접속하세요.")
                     print("[대시보드] 대시보드는 백그라운드에서 계속 실행됩니다.\n")
-                    run_enhanced_dashboard_v2(host='127.0.0.1', port=5001)
+                    run_enhanced_dashboard_v2(host='127.0.0.1', port=port)
                 except ImportError:
                     print("[대시보드] 웹 대시보드 v2 모듈을 찾을 수 없습니다.")
 
@@ -2213,8 +2230,7 @@ def report_pool_backtest(db_manager):
             f"  - 등수 든 회차 수 차이: 완전 무작위와 {result['lift_rounds_vs_all']:+d}회, "
             f"같은 풀 무작위와 {result['lift_rounds_vs_pool']:+d}회 (검증 {result['n']}회차)")
         logging.info(
-            f"  - 최적화 가중치를 쓴 구간: {result['weighted_folds']}/{result['folds']} "
-            "(가중치가 이후 회차까지 보고 만들어진 구간은 균등 가중으로 측정)")
+            f"  - 후보 평균 {result['K']:,}개. 구간마다 그 앞 회차까지의 기록만으로 지웠습니다")
         logging.info("="*60)
         globals()['_POOL_BACKTEST_SUMMARY'] = result
     except Exception as exc:
@@ -2306,6 +2322,8 @@ def main():
     # 명령줄 인수 파싱
     args = parse_args()
     _causal_pool_mode = _uses_causal_pool(args)
+    from src.core.pool_prediction_factory import removes_rare_patterns
+    _rare_mode = removes_rare_patterns()
 
     # ========================================
     # 최적화 체크포인트 시스템 처리 (DEPRECATED - 코드 제거됨)
@@ -2333,8 +2351,8 @@ def main():
 
     # 웹 대시보드 시작 (상주 모드는 자동 ON, 그 외 opt-in)
     if args.dashboard:
-        start_web_dashboard(port=5001)  # 항상 포트 5001 사용
-        logging.info("[대시보드] 백그라운드에서 실행 중입니다 (http://127.0.0.1:5001)")
+        start_web_dashboard(port=5001)
+        logging.info(f"[대시보드] 백그라운드에서 실행 중입니다 ({DASHBOARD_URL})")
         logging.info("[대시보드] '새 예측 생성' 버튼으로 언제든지 예측을 생성할 수 있습니다.")
     elif args.no_dashboard:
         # Deprecation warning for old flag
@@ -2616,6 +2634,8 @@ def main():
             try:
                 if _causal_pool_mode:
                     logging.info("[자동 최적화] 시간 순서로 임계값과 후보 선택 방식을 검증하는 공유 정책 사용")
+                elif _rare_mode:
+                    logging.info("[자동 최적화] 드문 모습만 지우는 방식에는 맞출 가중치가 없습니다. 모습마다의 선은 새 회차마다 다시 긋습니다.")
                 else:
                     unified_optimizer_global = UnifiedOptimizer(db_manager)
                     logging.info("[UnifiedOptimizer] 통합 최적화기 초기화 완료 (백그라운드 시작은 필터링 완료 후)")
@@ -2661,9 +2681,10 @@ def main():
                 elif _causal_pool_mode:
                     logging.info("[자동 개선] 공유 이력 정책이 임계값·선택 모델을 갱신합니다. 구 가중치 최적화는 실행하지 않습니다.")
                 else:
-                    logging.info("[CONTINUOUS IMPROVEMENT] 자동 스케줄러 비활성화 (UnifiedOptimizer 단일 진입점)")
+                    logging.info("[CONTINUOUS IMPROVEMENT] 자동 스케줄러 비활성화")
                     # [2026-06-14 honesty] 활성 최적화는 극단성 풀 가중치(pool 모드)다. threshold/criteria는 레거시.
-                    logging.info("  - 최종예측용 극단성 풀 가중치(extremeness_weights.json)를 UnifiedOptimizer(PoolOptimizer v6, TPE)가 최적화")
+                    if unified_optimizer_global is not None:
+                        logging.info("  - 최종예측용 극단성 풀 가중치(extremeness_weights.json)를 UnifiedOptimizer(PoolOptimizer v6, TPE)가 최적화")
                     logging.info("  - threshold/criteria(1.1%)는 레거시 컷오프로 최종 5세트 예측 미사용(최적화 안 함)")
                     logging.info("  - 객체는 상태 조회/종료 정리 용도로만 유지")
 
@@ -2674,7 +2695,7 @@ def main():
 
                 # 초기 백테스팅 실행 (옵션)
                 # NOTE: 활성 최적화는 PoolOptimizer(pool 모드, Optuna TPE). 구버전 Grid Search/CMA-ES threshold는 폐기.
-                if not args.skip_backtest and not _causal_pool_mode:
+                if not args.skip_backtest and unified_optimizer_global is not None:
                     logging.info("[CONTINUOUS IMPROVEMENT] 백그라운드 최적화 준비됨 (실제 시작은 UnifiedOptimizer가 담당)")
                     logging.info("   - [O] Optuna TPE 기반 Bayesian 최적화 (pool 모드: 극단성 풀 가중치 탐색)")
                     logging.info("   - [O] 누적 학습: 최적화 시도를 10번씩 쌓아가며 점점 똑똑해짐 (0->10->20->30...회)")
@@ -2766,6 +2787,8 @@ def main():
         logging.info("\n[자동 조정] 비활성(레거시): 옛 확률필터 컷오프 전용 -> 최종 5세트(극단성 풀) 예측과 무관")
         if _causal_pool_mode:
             logging.info("  - 현재 경로: 이력 정책의 자동 임계값 검증 -> 생존 후보 -> 과거 데이터 ML·베이지안 평가")
+        elif _rare_mode:
+            logging.info("  - 실제로 쓰는 기준: 모습 124가지마다 선을 따로 긋고, 역대 1등에서 안 나온 값을 지움. 새 회차마다 다시 긋는다")
         else:
             logging.info("  - 실제 활성 최적화: PoolOptimizer(극단성 풀 가중치) + target_K 정책")
         
@@ -3946,7 +3969,7 @@ def main():
 
         # ============================================================
         # 최신 당첨 이력으로 풀을 만들고 그 안에서 5장을 고른다.
-        # 기본 score: 극단성 점수로 815만 중 K개(150만)만 남긴다(극단 조합 약 81.6% 제거).
+        # 기본 score: 모습마다 선을 긋고 역대 1등에서 안 나온 값을 가진 조합을 지운다(815만 -> 약 798만).
         # LOTTO_POOL_MODE=historical_filters 를 명시하면 개별 이력 필터 통과 조합을 모두 유지한다.
         # 비활성화: 환경변수 LOTTO_USE_EXTREMENESS_POOL=0 -> 구 ML-우선 경로로 폴백.
         # ============================================================
@@ -3968,22 +3991,12 @@ def main():
                         f"[최종 예측] 개별 이력 필터 정책 확인: 학습 {_pol.get('train_until')}회, "
                         f"입력 {_pol.get('fingerprint')}")
                 elif os.environ.get('LOTTO_REFRESH_K_ON_PREDICT', '1') != '0':
-                    # 점수 방식(기본): 새 회차가 들어왔을 때만 운영 K를 다시 고른다.
+                    # 새 회차가 들어왔을 때만 얼마나 지울지를 다시 정한다.
                     try:
-                        from src.core import extremeness_threshold_selector as _sel
-                        _pol = _sel.load_policy()
-                        _latest = db_manager.get_latest_round()
-                        _pol_round = _pol.get('round') if _pol else None
-                        if _pol is None or _pol_round != _latest:
-                            logging.info(
-                                f"[최종 예측] 새 데이터 감지(정책 round={_pol_round}, 최신={_latest}) "
-                                f"-> K 자동 재탐색 실행(새 회차당 1회)")
-                            _sel.refresh_policy(db_manager)
-                        else:
-                            logging.info(
-                                f"[최종 예측] 정책 최신(round={_pol_round}) - K 재탐색 생략(데이터 무변경, 비용 0)")
+                        from src.core.pool_prediction_factory import refresh_amount
+                        refresh_amount(db_manager)
                     except Exception as _re:
-                        logging.warning(f"[최종 예측] K 재탐색 스킵(기존 정책 사용): {_re}")
+                        logging.warning(f"[최종 예측] 얼마나 지울지 다시 정하지 못함(지난번 기준 사용): {_re}")
 
                 # 새 회차가 들어왔으면 제외 기준의 모든 단계를 다시 시험한다(4초 안팎). 통과한 단계는 아래 후보부터 빠진다.
                 if _pool_mode == 'score':
@@ -4050,7 +4063,7 @@ def main():
                     if not SystemStateManager().update_state(_prediction_cutoff, components=_done):
                         logging.warning("[최종 예측] 작업 완료 기록 실패 - 다음 시작 때 '동기화 필요'로 표시됩니다")
             except Exception as _e:
-                # 풀을 만들지 못했는데 다른 방식의 번호를 내보내면 극단 조합 제거가 빠진 채 나간다. 실패로 끝낸다.
+                # 풀을 만들지 못했는데 다른 방식의 번호를 내보내면 드문 모습 지우기가 빠진 채 나간다. 실패로 끝낸다.
                 logging.error(f"[최종 예측] {_pool_mode} 풀 예측 실패: {_e}")
                 raise
 
@@ -4117,7 +4130,7 @@ def main():
             # 제외하고 측정한다(fold에 현재 ML 번들 주입=누설). 표시된 5세트는 ML 가중(beta=0.4)
             # 포함이므로 '방식'이 완전 동일하지 않음을 명시(계산은 옳고 라벨만 과대했던 갭 해소).
             logging.info(
-                f"[검증] 위 5세트의 기반 '극단풀+다양성 선택' 방식의 최근 {_pbt['n']}회 "
+                f"[검증] 위 5세트를 만든 방식(후보에서 지우기 + 겹치지 않게 고르기)의 최근 {_pbt['n']}회 "
                 f"blind 백테스트 성적 (과거 시점에 쓸 수 없는 ML 가중과 몰림 단계는 뺀 측정이며, 표시 5세트에는 들어 있음):")
             logging.info(
                 f"   - 등수적중률 {_pbt['rank_hit_rate']*100:.1f}% vs 무작위 {_pbt['rand_all_hit']*100:.1f}% "
@@ -4148,7 +4161,7 @@ def main():
         # ================================================================
         if args.dashboard:
             logging.info("\n[대시보드] 이미 백그라운드에서 실행 중입니다.")
-            logging.info("[대시보드] 주소: http://127.0.0.1:5001")
+            logging.info(f"[대시보드] 주소: {DASHBOARD_URL}")
 
         # [2026-06-06] 상주 모드: 사이클 완료 후 종료하지 않고 대시보드 + 백그라운드 최적화(OPTUNA)
         # + 새 회차 자동 감지를 계속 유지한다. 모든 백그라운드 작업은 daemon 스레드라 메인 스레드가
@@ -4157,9 +4170,10 @@ def main():
         if _resident_mode:
             logging.info("\n" + "="*60)
             logging.info("[상주] 사이클 완료 - 종료하지 않고 상주합니다 (단일 실행파일로 모두 실행).")
-            logging.info("[상주] 대시보드: http://127.0.0.1:5001  |  '새 예측 생성'으로 언제든 예측")
+            logging.info(f"[상주] 대시보드: {DASHBOARD_URL}  |  '새 예측 생성'으로 언제든 예측")
             logging.info("[상주] %s + 새 회차 자동 감지 유지 중",
-                         "새 이력에 따른 자동 임계값·선택 정책 갱신" if _causal_pool_mode else "백그라운드 최적화(OPTUNA)")
+                         "새 이력에 따른 자동 임계값·선택 정책 갱신" if _causal_pool_mode
+                         else "백그라운드 최적화(OPTUNA)" if unified_optimizer_global is not None else "대시보드")
             logging.info("[상주] 종료: Ctrl+C  (1회만 실행하려면: python main.py --once)")
             logging.info("="*60)
             # [2026-06-14 메모리경합 수정] 전경 사이클(8.14M 채점)이 끝난 지금 백그라운드 최적화를 시작한다.

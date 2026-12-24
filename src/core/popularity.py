@@ -19,6 +19,8 @@ from math import comb
 
 import numpy as np
 
+from src.core import fast
+
 logger = logging.getLogger(__name__)
 
 MODEL_PATH = os.path.join(
@@ -119,8 +121,12 @@ def tier_tickets(numbers, bonus):
 
 def crowding(combos, model):
     """조합마다 몰림 추정값. 1.0이 평균이고 낮을수록 당첨됐을 때 덜 나눠 갖는다."""
-    rows = np.sort(np.asarray(combos, dtype=np.int8).reshape(-1, 6), axis=1)
-    parts = np.split(np.asarray(model["coefficients"], dtype=np.float32), _STARTS[1:-1])
+    rows = np.asarray(combos, dtype=np.int8).reshape(-1, 6)
+    weights = np.asarray(model["coefficients"], dtype=np.float32)
+    if fast.native:
+        return fast.native.crowding(rows, model["constant"], weights, AUTO_FLOOR, fast.THREADS)
+    rows = np.sort(rows, axis=1)
+    parts = np.split(weights, _STARTS[1:-1])
     number = np.concatenate([[0], parts[0]]).astype(np.float32)
     out = np.empty(len(rows), np.float32)
     for start in range(0, len(rows), CHUNK):
@@ -162,10 +168,17 @@ def measure(rows):
 
     everything = ExtremenessScorer.all_combinations()
     blocks = [everything[at:at + CHUNK] for at in range(0, len(everything), CHUNK)]
-    with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
-        tiers = np.array(list(pool.map(lambda draw: [_means(t) for t in tier_tickets(*draw)],
-                                       zip(rows["numbers"], rows["bonus"]))))
-        overall = np.average(list(pool.map(_means, blocks)), axis=0, weights=[len(block) for block in blocks])
+    sizes = np.array([len(block) for block in blocks])
+    if fast.native:
+        tiers = fast.native.tier_counts(rows["numbers"].astype(np.int8), rows["bonus"].tolist(), fast.THREADS)
+        tiers = tiers / np.array([6, 228, comb(6, 4) * comb(39, 2), len(_FIFTH)])[:, None]
+        means = fast.native.block_counts(CHUNK, fast.THREADS) / sizes[:, None]
+    else:
+        with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
+            tiers = np.array(list(pool.map(lambda draw: [_means(t) for t in tier_tickets(*draw)],
+                                           zip(rows["numbers"], rows["bonus"]))))
+            means = np.array(list(pool.map(_means, blocks)))
+    overall = np.average(means, axis=0, weights=sizes)
     variance = overall * (1 - overall)  # 0 아니면 1인 특징
     variance[-3:] = [gap.var() for gap in _shapes(everything[::400])[1]]  # 쌍의 수는 2 이상일 수 있다.
     size = np.concatenate([np.full(end - at, np.sqrt(variance[at:end].sum())) for at, end in zip(_STARTS, _STARTS[1:])])
@@ -237,7 +250,7 @@ def update_model(lotto_db_path, path=None):
     path = path or MODEL_PATH
     rows = training_rows(lotto_db_path)
     saved = load_model(path=path) if os.path.exists(path) else None
-    if saved and saved["trained_until"] >= rows["round"][-1]:
+    if saved and saved["trained_until"] >= rows["round"][-1] and saved["rounds"] == len(rows["round"]):  # 뒤늦게 채워진 회차도 배운다.
         return saved
     if saved and saved["rounds"] > len(rows["round"]):
         raise ValueError(f"통계가 있는 회차가 {saved['rounds']}개에서 {len(rows['round'])}개로 줄어 몰림을 다시 배우지 않습니다")

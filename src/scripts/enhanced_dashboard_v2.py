@@ -12,6 +12,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
 
 import gzip
 import json
+import re
 import sqlite3
 import random
 import threading
@@ -1528,11 +1529,11 @@ HTML_TEMPLATE_V2 = """
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="csrf-token" content="{{ csrf_token() }}">
-    <title>로또 오라클 — 극단 조합 제외 번호 추천</title>
+    <title>로또 오라클 — 드문 모습 제외 번호 추천</title>
     <!-- [2026-08-06] 검색/공유 시 보이는 설명. 'AI가 당첨번호를 맞힌다'로 읽히지 않게 쓴다. -->
-    <meta name="description" content="역대 로또 기록에서 거의 나온 적 없는 극단 조합을 걸러내고, 남은 조합에서 겹치지 않게 뽑은 추천 번호. 실제 구매자 대비 성적을 그대로 공개합니다. 당첨을 보장하지 않습니다.">
-    <meta property="og:title" content="로또 오라클 — 극단 조합 제외 번호 추천">
-    <meta property="og:description" content="거의 나온 적 없는 조합을 걸러내고 남은 조합에서 추천. 실제 구매자 대비 성적 공개. 당첨을 보장하지 않습니다.">
+    <meta name="description" content="역대 1등에서 드물었던 모습의 조합을 걸러내고, 남은 조합에서 최대한 겹치지 않게 뽑은 추천 번호. 실제 구매자 대비 성적을 그대로 공개합니다. 당첨을 보장하지 않습니다.">
+    <meta property="og:title" content="로또 오라클 — 드문 모습 제외 번호 추천">
+    <meta property="og:description" content="역대 1등에서 드물었던 모습의 조합을 걸러내고 남은 조합에서 추천. 실제 구매자 대비 성적 공개. 당첨을 보장하지 않습니다.">
     <meta property="og:type" content="website">
     <!-- 파일 추가 없이 동작하도록 인라인 SVG 파비콘을 쓴다(외부 요청 0). -->
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f7cff'/%3E%3Ctext x='16' y='23' font-size='19' font-family='sans-serif' font-weight='700' fill='white' text-anchor='middle'%3EL%3C/text%3E%3C/svg%3E">
@@ -1814,6 +1815,13 @@ HTML_TEMPLATE_V2 = """
       .num-btn[aria-pressed="true"] { background: var(--accent-strong); border-color: var(--accent-strong); color: #fff; }
       .pick-row { display: flex; flex-wrap: wrap; gap: 8px; }
       .pick-row .btn { min-width: 72px; }
+      .why { margin-top: 14px; }
+      .why label { display: block; margin-bottom: 8px; font-size: 14px; font-weight: 600; }
+      .why input { flex: 1 1 220px; min-width: 0; min-height: 44px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--r-sm);
+          background: var(--elev); color: var(--text); font: 16px var(--font-mono); }
+      .why .pc-balls { margin-top: 14px; }
+      .why ul { margin: 0 0 0 18px; font-size: 13px; line-height: 1.9; color: var(--text-2); }
+      .why ul b { color: var(--text); }
       #bundleNote:not(:empty) { margin-top: 14px; }
       .data-table.prize-table td, .data-table.prize-table th { text-align: right; font-variant-numeric: tabular-nums; }
       .data-table.prize-table td:first-child, .data-table.prize-table th:first-child { text-align: left; }
@@ -1831,6 +1839,7 @@ HTML_TEMPLATE_V2 = """
       .pat-grid tr.never td { color: var(--bad); }
       .pat-grid tr.now td { font-weight: 700; background: var(--inset); }
       .stage-wide { display: block; overflow-x: auto; margin: 10px 0 14px; }
+      .pat-grid .data-table.compact th:not(:first-child) { text-align: right; }
       .stage-wide .data-table.compact th { text-align: right; }
       .stage-wide .data-table.compact th:first-child { text-align: left; }
       .stage-wide .data-table.compact td:first-child { white-space: normal; }
@@ -1868,6 +1877,7 @@ HTML_TEMPLATE_V2 = """
       .stat-cell .l { font-size: 12px; color: var(--muted); margin-top: 6px; font-weight: 600; }
 
       /* details (진행적 공개) */
+      #patternLines, #amountTests, #stageTests { margin-top: 12px; }
       details.disc { background: var(--elev); border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden; }
       details.disc > summary {
         list-style: none; cursor: pointer; padding: 15px 18px;
@@ -2051,7 +2061,7 @@ HTML_TEMPLATE_V2 = """
         <div class="brand">
             <div class="brand-mark">L</div>
             <span class="brand-name">로또 오라클</span>
-            <span class="brand-badge">극단 조합 제외</span>
+            <span class="brand-badge">드문 모습 제외</span>
         </div>
         <div class="nav-spacer"></div>
         <div class="nav-controls">
@@ -2073,8 +2083,8 @@ HTML_TEMPLATE_V2 = """
              일부러 그 바깥(bento 최상단)에 둔다. h1이 없던 문제도 여기서 함께 해결한다. -->
         <header class="span-12">
             <h1 class="site-intro">
-                역대 로또 기록을 뒤져 <b>거의 나온 적 없는 극단적인 번호 조합을 걸러내고</b>,
-                남은 조합에서 서로 겹치지 않게 뽑은 추천 번호입니다.
+                역대 1등 번호를 모습 124가지로 나눠 세고, <b>모습마다 1등에서 안 나온 값이 있는 조합을 걸러낸 뒤</b>
+                남은 조합에서 서로 최대한 겹치지 않게 뽑은 추천 번호입니다.
                 <b>묶음 고르기</b>를 누르면 같은 장수로 하나라도 맞을 확률이 높아지게 서로 최대한 덜 겹치는 조합을, 그중에서도 사람들이 덜 사는 쪽으로 골라 줍니다.
                 실제로 산 사람들과 비교한 성적도 아래에 그대로 공개합니다.
                 <span class="si-disc">당첨을 보장하지 않습니다. 로또는 매 회차 독립 추첨입니다.</span>
@@ -2279,7 +2289,7 @@ HTML_TEMPLATE_V2 = """
             const m = String(src).match(/K=(\\d+)K/);
             const pool = m ? (parseInt(m[1], 10) / 10).toFixed(0) + '만' : '';
             if (/ExtremePool/i.test(src)) {
-                return '극단 제외 ' + (pool ? pool + ' 조합' : '풀') + '에서 분산 선택';
+                return (/rare/.test(src) ? '드문 모습 제외 ' : '극단 제외 ') + (pool ? pool + ' 조합' : '풀') + '에서 분산 선택';
             }
             if (/monte/i.test(src)) return '시뮬레이션(몬테카를로)';
             if (/lstm/i.test(src)) return 'AI 시계열(LSTM)';
@@ -2554,13 +2564,13 @@ HTML_TEMPLATE_V2 = """
             //   주인공), 추첨 전엔 'AI 예측'(예측이 주인공). 아래 카드 정렬/성적요약과 맥락 일치.
             const _title = document.getElementById('predictionsTitle');
             if (_title) _title.textContent = win ? '이번 회차 예측 성적' : '이번 회차 추천 번호';
-            const sorted = win ? '잘 맞은 순' : '최근 발행 순';
+            const sorted = win ? '잘 맞은 순' : '서로 덜 겹치는 순';
             summary.textContent = sorted;
 
-            // 추첨이 끝난 회차는 그 회차 전체에서 잘 맞은 순, 추첨 전에는 서버가 준 순서(최근 발행 먼저)다.
+            // 추첨이 끝난 회차는 그 회차 전체에서 잘 맞은 순, 추첨 전에는 앞에서 몇 장을 집어도 서로 덜 겹치는 순이다.
             const order = win
                 ? preds.filter(p => p.performance_eligible !== false).sort((a, b) => (b.matches || 0) - (a.matches || 0))
-                : preds.slice();
+                : spreadCards(preds);
             cardView = { order: order, picked: new Set(), shown: CARD_PAGE, win: win, bundle: null, sorted: sorted };
             bundleAsked++;
             let numbers = '';
@@ -2583,7 +2593,7 @@ HTML_TEMPLATE_V2 = """
                 '<div class="card-more" id="cardMore">' + moreHtml(order.length) + '</div>' +
                 '<p class="type-note">' + (order.some(p => p.crowding)
                     ? '<b>몰림</b>은 그 번호가 1등일 때 함께 당첨되는 게임이 평균의 몇 %일지 지난 당첨 기록으로 추정한 값입니다. 낮을수록 당첨금을 덜 나눠 갖습니다. ' : '') +
-                '<b>전형성</b>은 역대 당첨번호 분포에 얼마나 가까운지를 0~100으로 나타낸 값이며 미제공은 계산하지 않았다는 뜻입니다. ' +
+                '<b>전형성</b>은 드문 모습에서 얼마나 먼지를 후보끼리 견줘 0~100으로 나타낸 값이며 미제공은 계산하지 않았다는 뜻입니다. ' +
                 '<b>당첨 확률을 나타내는 값이 아닙니다.</b></p>' + prizeHtml(data.previous_statistics);
 
             // 전체 로그 표는 수백 줄이라 펼칠 때 그린다.
@@ -2638,7 +2648,7 @@ HTML_TEMPLATE_V2 = """
                 const chip = filterChip(numbers, src);
                 if (!chip.includes('chip-ok')) head += chip;
                 return '<div class="pred-card"><div class="pc-top">' + head +
-                    '<span class="pc-meta" title="몰림은 1등일 때 함께 당첨되는 게임의 추정치, 전형성은 역대 당첨번호 분포에 가까운 정도이며 둘 다 당첨 확률이 아닙니다.">' +
+                    '<span class="pc-meta" title="몰림은 1등일 때 함께 당첨되는 게임의 추정치, 전형성은 드문 모습에서 먼 정도이며 둘 다 당첨 확률이 아닙니다.">' +
                     (pred.crowding ? '몰림 ' + Math.round(pred.crowding * 100) + '% · ' : '') + '전형성 ' + typicality(pred.confidence) + '</span></div>' +
                     '<div class="pc-balls">' + balls + '<button class="btn pc-copy" data-numbers="' + escapeHtml(numbers.join(', ')) + '" onclick="copyNumbers(this)" aria-label="' +
                     escapeHtml(numbers.join(', ')) + ' 복사">복사</button></div></div>';
@@ -2648,9 +2658,33 @@ HTML_TEMPLATE_V2 = """
             const left = total - cardView.shown;
             return left > 0 ? '<button class="btn" onclick="showMoreCards()">더 보기 (남은 ' + left.toLocaleString() + '장)</button>' : '';
         }
+        // 두 장이 번호 0~6개를 공유할 때 둘 다 3개 이상 맞는 추첨의 수. diversity_selector.py 의 SHARED_PRIZE_DRAWS 와 같다.
+        const SHARED_PRIZE_DRAWS = [400, 3700, 13900, 31470, 60486, 109770, 194130];
+        // 첫 장 뒤에, 이미 놓은 표들과 함께 맞는 추첨이 가장 적은 표를 하나씩 놓는다. 같으면 앞의 것이다.
+        // 앞 20장에 하나라도 5등 이상이 있을 확률이 아무렇게나 섞을 때 38.5%, 이렇게 세우면 42.4%다.
+        function spreadCards(cards) {
+            const has = cards.map(p => { const own = new Uint8Array(46); (p.numbers || []).forEach(n => { own[n] = 1; }); return own; });
+            const cost = new Float64Array(cards.length), placed = new Uint8Array(cards.length), out = [];
+            for (let at = cards.length ? 0 : -1; at >= 0;) {
+                placed[at] = 1;
+                out.push(cards[at]);
+                const numbers = cards[at].numbers || [];
+                let best = -1;
+                for (let i = 0; i < cards.length; i++) {
+                    if (placed[i]) continue;
+                    let shared = 0;
+                    for (const n of numbers) shared += has[i][n];
+                    cost[i] += SHARED_PRIZE_DRAWS[shared];
+                    if (best < 0 || cost[i] < cost[best]) best = i;
+                }
+                at = best;
+            }
+            return out;
+        }
         function matchingCards() {
             const picked = [...cardView.picked];
-            return cardView.order.filter(p => picked.every(n => (p.numbers || []).includes(n)));
+            const found = cardView.order.filter(p => picked.every(n => (p.numbers || []).includes(n)));
+            return picked.length && !cardView.win ? spreadCards(found) : found;  // 찾은 것끼리 다시 세워야 덜 겹친다.
         }
         function renderCards() {
             const picked = [...cardView.picked];
@@ -2763,6 +2797,7 @@ HTML_TEMPLATE_V2 = """
                 const j = Math.floor(Math.random() * (i + 1));
                 [a[i], a[j]] = [a[j], a[i]];
             }
+            if (!cardView.win) cardView.order = spreadCards(a);  // 첫 장만 무작위이고, 그 뒤는 서로 덜 겹친다.
             cardView.sorted = '섞은 순서';
             showAllCards();
         }
@@ -2779,10 +2814,11 @@ HTML_TEMPLATE_V2 = """
             toast(done ? '번호를 복사했습니다' : '복사하지 못했습니다', btn.dataset.label || text, done ? 'ok' : 'warn');
         }
 
-        function renderLogTable(preds, win) {
-            const body = document.getElementById('logBody');
+        const LOG_PAGE = 100;  // 950줄을 한꺼번에 그리면 휴대폰이 3초 넘게 멈춘다.
+        function renderLogTable(preds, win, shown) {
+            const body = document.getElementById('logBody'), upto = shown || LOG_PAGE, left = preds.length - upto;
             let rows = '';
-            preds.forEach(p => {
+            preds.slice(0, upto).forEach(p => {
                 let balls = '';
                 (p.numbers || []).forEach(n => {
                     const hit = win && win.numbers && win.numbers.includes(n);
@@ -2800,7 +2836,7 @@ HTML_TEMPLATE_V2 = """
                     '<tr><td data-label="날짜" style="white-space:nowrap;">' + escapeHtml(p.date || '') + '</td>' +
                     '<td data-label="회차" style="text-align:center;">' + escapeHtml(p.round) + '</td>' +
                     '<td data-label="예측 번호" class="c-nums"><div style="display:flex;gap:4px;flex-wrap:wrap;">' + balls + '</div></td>' +
-                    '<td data-label="전형성" style="font-family:var(--font-mono);" title="역대 당첨번호 분포의 근접도. 당첨확률이 아니며 계산하지 않은 값은 미제공으로 표시합니다.">' + conf + '</td>' +
+                    '<td data-label="전형성" style="font-family:var(--font-mono);" title="드문 모습에서 먼 정도. 당첨확률이 아니며 계산하지 않은 값은 미제공으로 표시합니다.">' + conf + '</td>' +
                     '<td data-label="방식" class="c-src" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + escapeHtml(p.source) + '"><span>' + escapeHtml(prettySource(p.source)) + '</span></td>' +
                     cMatch +
                     '<td data-label="필터">' + filterChip(p.numbers, p.source || '') + '</td></tr>';
@@ -2808,7 +2844,10 @@ HTML_TEMPLATE_V2 = """
             body.innerHTML =
                 '<div class="table-scroll"><table class="data-table rwd"><thead><tr>' +
                 '<th>날짜</th><th>회차</th><th>예측 번호</th><th>전형성</th><th>방식</th><th>일치</th><th>등수</th><th>필터</th>' +
-                '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+                '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
+                (left > 0 ? '<div class="card-more"><button class="btn">더 보기 (남은 ' + left.toLocaleString() + '장)</button></div>' : '');
+            const more = left > 0 && body.querySelector('.card-more button');
+            if (more) more.onclick = () => renderLogTable(preds, win, upto + LOG_PAGE);
         }
 
         // 성과/공식통계 비교 + hero mini
@@ -3002,11 +3041,16 @@ HTML_TEMPLATE_V2 = """
             const count = n => Number(n).toLocaleString();
             const removed = pool.total - pool.kept;
             const wide = !window.matchMedia('(max-width: 720px)').matches;
+            const rare = pool.lines;
             subtitle.textContent = count(pool.round) + '회까지의 1등 기록 기준';
             body.innerHTML = '<p class="policy-note">전체 ' + count(pool.total) + '개 조합에서 <b>' + count(removed) + '개(' +
                 (100 * removed / pool.total).toFixed(1) + '%)를 빼고</b> ' + count(pool.kept) + '개를 후보로 남겼습니다. ' +
-                '여러 특징을 합친 점수로 고른 뒤, 1등에서 한 번도 안 나온 모습과 이미 1등이었던 조합 ' +
-                count(pool.never_seen_removed) + '개를 더 뺐습니다. 붉은 줄은 1등에서 한 번도 안 나온 모습입니다.</p>' +
+                (rare ? '모습 124가지 가운데 1등에서 ' + (pool.never ? '한 번도' : '거의') + ' 안 나온 값이 있는 ' + rare + '가지에 저마다 다른 선을 긋고, 그 값이 하나라도 있는 조합을 지웁니다. ' +
+                    '이미 1등이었던 조합도 같은 번호가 다시 나온 적이 없어 뺍니다. 새 회차가 들어오면 모습마다 다시 셉니다. ' :
+                    '여러 특징을 합친 점수로 고른 뒤, 1등에서 한 번도 안 나온 모습과 이미 1등이었던 조합 ' + count(pool.never_seen_removed) + '개를 더 뺐습니다. ') +
+                '붉은 줄은 1등에서 한 번도 안 나온 모습입니다.</p>' +
+                (pool.uneven.length ? '<p class="policy-note"><b>요즘 당첨 기록이나 방송에서 센 공이 우연으로 보기 어려울 만큼 한쪽으로 치우쳐, 지우고 남은 후보를 많이 나오는 번호 위주로 더 좁혔습니다.</b> 크게 다른 번호: ' +
+                    pool.uneven.map(([number, ratio]) => number + '번 ' + ratio.toFixed(2) + '배').join(' · ') + '</p>' : '') +
                 '<div class="pat-grid">' + pool.patterns.map((p, i) =>
                     '<details class="disc"' + (wide || i === 0 ? ' open' : '') + '><summary>' + escapeHtml(p.label) + '</summary>' +
                     '<div class="disc-body"><table class="data-table compact"><thead><tr><th>값</th><th>역대 1등</th><th>전체 조합</th>' +
@@ -3015,9 +3059,76 @@ HTML_TEMPLATE_V2 = """
                         count(r.total) + '</td><td>' + count(r.kept) + '</td><td>' +
                         (r.kept ? Math.min(99.9, 100 * (1 - r.kept / r.total)).toFixed(1) + '%' : '전부') + '</td></tr>').join('') +
                     '</tbody></table></div></details>').join('') + '</div>' +
+                (rare ? '<form class="pick-panel why" onsubmit="checkWhy(event)"><label for="whyNumbers">내 번호는 후보에 있나</label>' +
+                    '<div class="pick-row"><input id="whyNumbers" autocomplete="off" placeholder="예: 3 11 19 28 36 44">' +
+                    '<button class="btn">확인</button></div><div id="whyResult" aria-live="polite"></div></form>' +
+                    '<details class="disc" id="patternLines" ontoggle="if (this.open) showPatternLines()"><summary>모습마다 지우는 선</summary><div class="disc-body"></div></details>' : '') +
                 '<details class="disc" id="amountTests" ontoggle="if (this.open) showStageTests()"><summary>얼마나 지우면 좋은가</summary><div class="disc-body"></div></details>' +
                 '<details class="disc" id="stageTests" ontoggle="if (this.open) showStageTests()"><summary>단계별 시험 (매주 자동)</summary><div class="disc-body"></div></details>';
             __stageTests = null;  // 새 회차로 다시 그렸으면 시험 결과도 새로 받는다.
+        }
+
+        // 모습마다 지우는 선. 고른 모습은 값마다 1등이 몇 번이었는지까지 보여준다.
+        async function showPatternLines() {
+            const body = document.querySelector('#patternLines .disc-body');
+            if (!body || body.dataset.ready) return;
+            body.innerHTML = '<p class="policy-note">불러오는 중입니다.</p>';
+            const response = await fetchJson('/api/pattern-lines');
+            if (!response.ok) {
+                body.innerHTML = '<p class="policy-note">' + escapeHtml(response.error) + '</p>';
+                return;
+            }
+            const { round, limit, never, lines } = response.data;
+            const count = n => Number(n).toLocaleString();
+            const share = (n, all) => (100 * n / all).toFixed(n && n < all / 100 ? 2 : 1) + '%';
+            const cuts = texts => escapeHtml(texts.join(', ') || '없음');
+            const moved = lines.filter(line => line.before);
+            const first = line => line.name.startsWith('match_') ? 0 : 1;
+            const names = [...lines].sort((a, b) => first(a) - first(b) || a.label.localeCompare(b.label, 'ko', { numeric: true }));
+            const table = (heads, rows) => '<div class="pat-grid stage-wide"><table class="data-table compact"><thead><tr>' +
+                heads.map(head => '<th' + (head.includes('wide-only') ? ' class="wide-only"' : '') + '>' + head + '</th>').join('') +
+                '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>';
+            body.innerHTML = '<p class="policy-note">선은 모습마다 다릅니다. ' + (never ?
+                    '그 모습에서 1등이 한 번이라도 나온 값은 모두 남기고, 한 번도 나오지 않은 바깥쪽 값만 지웁니다. 선 밖에서 1등이 나오면 다음 회차부터 선이 물러납니다.' :
+                    '그 모습에서 가장 흔한 값의 ' + 2 * limit + '분의 1도 안 나온 값은 늘 지우고, ' + limit +
+                    '분의 1보다 흔한 값은 남깁니다. 그 사이는 그 모습의 지난 기록이 정합니다. 거기까지 지웠을 때 놓친 1등이 같은 양을 고르게 지웠을 때보다 많으면 선을 물립니다.') + '</p>' +
+                '<p class="policy-note"><b>' + count(round) + '회 추첨으로 바뀐 선' + (moved.length ? ' ' + moved.length + '가지</b> · ' + moved.map(line =>
+                    escapeHtml(line.label) + ' ' + cuts(line.before) + ' → ' + cuts(line.cuts.map(cut => cut.text))).join(' · ') : ' 없음</b>') + '</p>' +
+                '<label class="stage-pick">모습 고르기 <select id="linePattern">' + names.map(line =>
+                    '<option value="' + escapeHtml(line.name) + '">' + escapeHtml(line.label) + '</option>').join('') + '</select></label><div id="lineRows"></div>' +
+                '<details class="disc"><summary>모든 선 (' + count(lines.reduce((all, line) => all + line.cuts.length, 0)) + '개)</summary><div class="disc-body">' +
+                table(['모습', '지우는 값', '<span class="wide-only">놓친 1등 / 고르게</span>', '지운 조합'], lines.flatMap(line => line.cuts.map(cut =>
+                    '<tr' + (cut.wins ? '' : ' class="never"') + '><td>' + escapeHtml(line.label) + '</td><td>' + escapeHtml(cut.text) + '</td><td class="wide-only">' +
+                    count(cut.wins) + ' / ' + cut.fair.toFixed(1) + '</td><td>' + count(cut.total) + '</td></tr>'))) +
+                '<p class="policy-note">고르게는 같은 양을 고르게 지웠다면 놓쳤을 1등의 수입니다. 한 조합이 여러 선에 걸리기도 하므로 모두 더하면 지운 수보다 많습니다.</p></div></details>';
+            const pick = document.getElementById('linePattern');
+            const show = () => {
+                const line = lines.find(found => found.name === pick.value);
+                document.getElementById('lineRows').innerHTML = table(['값', '역대 1등', '비율', '그런 조합', '판정'], line.rows.map(row =>
+                    '<tr' + (row.wins ? '' : ' class="never"') + '><td>' + escapeHtml(row.value) + '</td><td>' + count(row.wins) + '회</td><td>' + share(row.wins, line.rounds) +
+                    '</td><td>' + count(row.total) + '</td><td>' + (row.gone ? '<b>지움</b>' : '남김') + '</td></tr>')) +
+                    '<p class="policy-note">1등 ' + count(line.rounds) + '번을 센 것입니다.</p>';
+            };
+            pick.addEventListener('change', show);
+            show();
+            body.dataset.ready = '1';
+        }
+
+        // 조합 하나가 후보에 남았는지, 빠졌다면 어떤 모습이 드물어서인지 보여준다.
+        async function checkWhy(event) {
+            event.preventDefault();
+            const out = document.getElementById('whyResult');
+            const response = await fetchJson('/api/why?numbers=' + encodeURIComponent(document.getElementById('whyNumbers').value));
+            if (!response.ok) {
+                out.innerHTML = '<p class="policy-note">' + escapeHtml(response.error) + '</p>';
+                return;
+            }
+            const data = response.data, rare = data.reasons.filter(r => r.gone), count = n => Number(n).toLocaleString();
+            const line = r => '<li>' + escapeHtml(r.label) + ' <b>' + escapeHtml(r.value) + '</b> · 1등 ' + count(r.rounds) + '번 가운데 ' + count(r.wins) + '번</li>';
+            out.innerHTML = '<div class="pc-balls">' + data.numbers.map(n => ballHtml(n, { sm: true })).join('') + '</div><p class="policy-note"><b>' +
+                (data.kept ? '후보에 남아 있습니다.' : '후보에서 빠졌습니다.') + '</b> ' + escapeHtml(data.note) + '</p>' +
+                '<p class="policy-note">' + (rare.length ? '드문 모습 ' + rare.length + '가지' : '이 번호에서 가장 드문 모습') + '</p><ul>' +
+                (rare.length ? rare : data.reasons.slice(0, 3)).map(line).join('') + '</ul>';
         }
 
         // 단계 = 값이 k 이상(이하)인 조합을 지우는 규칙. 회차마다 그 앞 회차만 보고 지웠을 때의 성적을 보여준다.
@@ -3040,14 +3151,19 @@ HTML_TEMPLATE_V2 = """
             const count = n => Number(n).toLocaleString();
             const share = n => (100 * n).toFixed(n < 0.01 ? 2 : 1) + '%';
             const ratio = (got, fair) => fair > 0 ? (got / fair).toFixed(2) + '배' : '—';
+            const all = data.amount_rounds, lost = n => count(Math.round(all - n)) + '번<br><small>' + share((all - n) / all) + '</small>';
             amount.innerHTML = data.amounts.length ?
-                '<p class="policy-note">최근 ' + count(data.amount_rounds) + '회를 ' + count(data.amount_window) + '회씩 나눠, 그 앞 기록만으로 지운 뒤 1등이 후보에 남았는지 셌습니다. ' +
-                '배율이 1보다 크면 같은 양을 고르게 지울 때보다 1등이 많이 남은 것입니다. 0.1배 안팎의 차이는 우연으로도 생깁니다.</p>' +
-                '<p class="policy-note">진한 줄이 지금 쓰는 양입니다. 새 회차마다 다시 재고, 뚜렷이 나은 양이 나오면 자동으로 바꿉니다.</p>' +
-                '<div class="pat-grid stage-wide"><table class="data-table compact"><thead><tr><th>지우는 비율</th><th class="wide-only">남는 후보</th><th>남은 1등</th>' +
-                '<th>고르게 지우면</th><th>배율</th></tr></thead><tbody>' + data.amounts.map(r =>
-                    '<tr' + (r.current ? ' class="now"' : '') + '><td>' + share(r.removed) + '</td><td class="wide-only">' + count(r.kept) + '</td><td>' + count(r.hits) +
-                    '회</td><td>' + r.expected.toFixed(1) + '회</td><td>' + ratio(r.hits, r.expected) + '</td></tr>').join('') + '</tbody></table></div>' :
+                '<p class="policy-note">최근 ' + count(all) + '회에 되돌려 시험한 값입니다. ' + count(data.amount_window) + '회씩 나눠 그 앞 기록만으로 지운 뒤, 그 회차의 실제 1등이 지워졌는지 셌습니다. ' +
+                '고르게는 아무 조합이나 같은 양을 지웠을 때입니다.</p>' +
+                '<p class="policy-note">' + (data.amounts[0].limit ? '모습마다 다른 선을 한꺼번에 조이거나 풀어 본 것입니다. 1/10은 그 모습에서 가장 흔한 값의 10분의 1까지를 드문 값으로 본다는 뜻입니다. ' +
+                    '지워진 1등이 ' + share(data.loss) + '를 넘지 않는 세기 가운데 가장 많이 지우는 것을 새 회차마다 다시 고릅니다. 지우는 비율은 ' + count(all) + '회 동안의 평균이고, 기록이 쌓일수록 안 나온 값이 줄어 지금은 이보다 적게 지웁니다. ' :
+                    '새 회차마다 다시 재고, 뚜렷이 나은 양이 나오면 자동으로 바꿉니다. ') + '진한 줄이 지금 쓰는 것입니다.</p>' +
+                '<div class="pat-grid stage-wide"><table class="data-table compact"><thead><tr>' + (data.amounts[0].limit ? '<th>선의 세기</th>' : '') +
+                '<th>지우는 비율</th><th class="wide-only">남는 후보</th><th>지워진 1등</th>' +
+                '<th>고르게</th></tr></thead><tbody>' + data.amounts.map(r =>
+                    '<tr' + (r.current ? ' class="now"' : '') + '>' + (r.limit ? '<td>' + (r.never ? '안 나온 값만' : '1/' + r.limit) + '</td>' : '') + '<td>' + share(r.removed) +
+                    '</td><td class="wide-only">' + (r.limit ? '약 ' + Math.round(r.kept / 10000) + '만' : count(r.kept)) + '</td><td>' + lost(r.hits) +
+                    '</td><td>' + lost(r.expected) + '</td></tr>').join('') + '</tbody></table></div>' :
                 '<p class="policy-note">다음 주간 작업이 끝나면 표시됩니다.</p>';
             if (!result) {
                 stage.innerHTML = '<p class="policy-note">다음 주간 작업이 끝나면 표시됩니다.</p>';
@@ -3130,17 +3246,16 @@ HTML_TEMPLATE_V2 = """
                 '<div class="trk"><i style="width:' + (inclPct || 0) + '%"></i></div>' +
                 '<div style="font-size:12px;color:var(--muted);margin-top:6px;">' + inclSub + '</div></div>';
 
-            // 2) 극단성 풀 크기: 815만 중 극단패턴 제거 후 실제 예측에 쓰는 풀
+            // 2) 후보 수: 815만 가운데 드문 모습을 지우고 실제 예측에 쓰는 조합
             const pool = m.pool;
             const K = pool ? pool.target_K : null;
             const ratio = pool && pool.pool_ratio != null ? (pool.pool_ratio * 100).toFixed(1) : null;
-            // 사용자 언어로: '극단성 풀 크기 1.5M' -> '추천 후보 150만 조합'
             const Kman = K != null ? Math.round(K / 10000) : null;
             const c2 = '<div class="kpi accent"><div class="v">' + (Kman != null ? Kman + '<small>만</small>' : '—') + '</div>' +
-                '<div class="l">추천 후보 조합</div>' +
+                '<div class="l">' + (win ? '지금 추천 후보 조합' : '추천 후보 조합') + '</div>' +
                 '<div class="trk"><i style="width:' + (ratio || 0) + '%"></i></div>' +
                 '<div style="font-size:12px;color:var(--muted);margin-top:6px;">전체 815만 중 ' +
-                (ratio != null ? ratio + '%만 남김' : '—') + '</div></div>';
+                (ratio != null ? ratio + '%' : '—') + '</div></div>';
 
             // 3) 무작위 대비 적합도(lift): 이 풀이 무작위보다 당첨번호를 얼마나 더 담는가
             const lift = pool && pool.lift != null ? pool.lift.toFixed(2) : null;
@@ -3154,7 +3269,15 @@ HTML_TEMPLATE_V2 = """
             // 그래서 주 수치를 '들어있던 비율'로 바꾸고, 유의하지 않으면 초록을 쓰지 않는다.
             const lcb = pool && pool.lift_lcb != null ? pool.lift_lcb : null;
             const liftSolid = (lcb != null && lcb > 1);
-            const c3 = '<div class="kpi"><div class="v" style="color:' + (liftSolid ? 'var(--good)' : 'var(--text)') + ';">' +
+            // [2026-12-24] 드문 모습 방식은 '되돌려 시험에서 실제 1등이 몇 번 지워졌나'를 앞세운다. 사용자가 정한 기준이고,
+            // 남은 비율(96%)을 크게 적으면 맞힐 확률처럼 읽힌다.
+            const lost = pool && pool.tested_rounds && pool.limit ? pool.tested_rounds - pool.observed_hits : null;
+            const c3 = lost != null ? '<div class="kpi"><div class="v">' + lost + '<small>번</small></div>' +
+                '<div class="l">되돌려 시험에서 지워진 실제 1등</div>' +
+                '<div style="font-size:12px;color:var(--muted);margin-top:9px;line-height:1.5;">최근 ' + pool.tested_rounds + '회 가운데 ' +
+                (100 * lost / pool.tested_rounds).toFixed(1) + '%. ' + Math.round(100 * pool.loss) + '%를 넘지 않게 고릅니다. 아무 조합이나 같은 양을 지우면 ' +
+                Math.round(pool.tested_rounds - pool.expected_random_hits) + '번입니다.</div></div>' :
+                '<div class="kpi"><div class="v" style="color:' + (liftSolid ? 'var(--good)' : 'var(--text)') + ';">' +
                 (cov != null ? cov + '<small>%</small>' : '—') + '</div>' +
                 '<div class="l">역대 당첨번호가 후보에 들어있던 비율</div>' +
                 '<div style="font-size:12px;color:var(--muted);margin-top:9px;line-height:1.5;">' +
@@ -3215,14 +3338,15 @@ HTML_TEMPLATE_V2 = """
             if (!inc || !inc.available || !inc.rounds || !inc.rounds.length) return '';
             const latest = inc.rounds[0];
             const sm = inc.summary || {};
-            // 풀 방식이 바뀌면 회차마다 크기가 다르므로, 바로 옆에 적는 최신 풀 크기와 같은 회차의 비율을 쓴다.
-            const frac = latest.pool_fraction || sm.pool_fraction || 0;
-            const poolText = latest.pool_size ? (Math.round(latest.pool_size / 10000) + '만 개') : '';
-            const expected = (sm.expected_if_random || 0).toFixed(1);
+            // 지우는 방식이 바뀌면 후보의 크기가 몇 배씩 다르므로 방식마다 한 줄로 적는다.
+            const names = { rare: '1등이 안 나온 모습만 지움', hybrid: '평균에서 먼 조합을 지움' };
+            const methods = (sm.methods || []).map(g => '<div style="margin-top:6px;">' + escapeHtml(names[g.method] || g.method) +
+                ' (후보 약 ' + Math.round((g.pool_size || 0) / 10000) + '만 개): <b>' + g.weeks + '주 가운데 ' + g.in_pool + '주</b>, 같은 수를 아무렇게나 고르면 평균 ' +
+                g.expected_if_random.toFixed(1) + '주</div>').join('');
             return '' +
             '<div style="border:1px solid var(--border); border-radius:12px; padding:14px 16px;">' +
               '<div style="font-size:12px; color:var(--muted); margin-bottom:10px;">1등 조합이 우리 추천 풀에 들었나 ' +
-                '<span style="opacity:.8;">이 시스템이 노리는 목표</span></div>' +
+                '<span>· 이 시스템이 노리는 목표</span></div>' +
               '<div style="display:flex; align-items:baseline; justify-content:space-between; margin-bottom:6px;">' +
                 '<span style="font-size:13.5px;">최근 추첨 (' + latest.round + '회)</span>' +
                 '<b style="font-size:15px; color:' + (latest.in_pool ? 'var(--good)' : 'var(--text)') + ';">' +
@@ -3235,9 +3359,7 @@ HTML_TEMPLATE_V2 = """
               '</div>' +
               '<div style="margin-top:10px; padding-top:10px; border-top:1px dashed var(--border); ' +
                 'font-size:12.5px; color:var(--text-2); line-height:1.7;">' +
-                '추천 풀은 800만 조합 중 ' + poolText + '(' + (100 * frac).toFixed(1) + '%)입니다. ' +
-                '아무렇게나 고른 같은 크기의 풀이라도 평균 ' + expected + '주는 들어갑니다. ' +
-                '이보다 꾸준히 많아야 거의 안 나온 조합을 뺀 효과가 있다는 뜻입니다.' +
+                '아무렇게나 고를 때보다 꾸준히 많아야 지운 효과가 있다는 뜻입니다.' + methods +
               '</div>' +
             '</div>';
         }
@@ -3281,7 +3403,7 @@ HTML_TEMPLATE_V2 = """
                 return '' +
                 '<div style="border:1px solid var(--border); border-radius:12px; padding:14px 16px;">' +
                   '<div style="font-size:12px; color:var(--muted); margin-bottom:10px;">' + title +
-                    (note ? ' <span style="opacity:.8;">' + note + '</span>' : '') + '</div>' +
+                    (note ? ' <span>· ' + note + '</span>' : '') + '</div>' +
                   '<div style="display:flex; align-items:baseline; justify-content:space-between; margin-bottom:6px;">' +
                     '<span style="font-size:13.5px;">실제로 산 사람들</span>' +
                     '<span><b style="font-family:var(--font-mono); font-size:19px;">' + realV + '</b>' +
@@ -3306,7 +3428,7 @@ HTML_TEMPLATE_V2 = """
                 return '' +
                 '<div style="border:1px dashed var(--border); border-radius:12px; padding:14px 16px;">' +
                   '<div style="font-size:12px; color:var(--muted); margin-bottom:10px;">최근 추첨 (' + r.round + '회) ' +
-                    '<span style="opacity:.8;">우리 ' + r.our_tickets.toLocaleString() + '장</span></div>' +
+                    '<span>· 우리 ' + r.our_tickets.toLocaleString() + '장</span></div>' +
                   '<div style="display:flex; align-items:baseline; justify-content:space-between; margin-bottom:6px;">' +
                     '<span style="font-size:13.5px;">우리 예측</span>' +
                     '<span><b style="font-family:var(--font-mono); font-size:19px;">' + r.our_per100 + '</b>' +
@@ -3378,7 +3500,7 @@ HTML_TEMPLATE_V2 = """
                 '"아무 번호나 사는 것보다 나은가"를 뜻합니다.<br><br>' +
                 '집계는 <b>1232회(2026-07-04) 서버 자동 발행 시작</b> 이후만 합니다. ' +
                 '그 이전 기록은 지금과 다른 방식으로 만들어져 제외했습니다.<br>' +
-                '이 시스템은 역사적으로 거의 나오지 않은 극단 패턴을 제외한 풀에서 조합을 고릅니다. ' +
+                '이 시스템은 역대 1등에서 드물었던 모습을 뺀 후보에서 조합을 고릅니다. ' +
                 '위 숫자는 실제 기록이며, 앞으로의 당첨을 보장하거나 예측하지 않습니다.' +
                 '</div></details>';
 
@@ -3588,8 +3710,8 @@ HTML_TEMPLATE_V2 = """
         // 이 버튼 경로에서는 ML/몬테카를로 단계도 실행되지 않는다.
         const GEN_STEPS = [
             '전체 조합 8,145,060개 확인',
-            '역사적으로 거의 없던 극단 패턴 제외',
-            '남은 약 150만 조합으로 후보 구성',
+            '역대 1등에서 드물었던 모습 제외',
+            '남은 조합으로 후보 구성',
             '이미 발행한 번호와 겹치지 않게 선별',
             '최종 세트 정리 중'
         ];
@@ -3897,16 +4019,20 @@ _pool_summary = (None, None)  # (풀 캐시 파일과 수정 시각, 집계)
 def _read_pool_summary(root):
     """가장 최근 회차의 후보 풀이 무엇을 걸러냈는지. 풀을 만들 때 캐시에 적어 둔 집계만 읽는다(풀 재계산 없음)."""
     global _pool_summary
-    import re
     import zipfile
     import numpy as np
+    from src.core import rare_patterns
+    from src.core.pool_prediction_factory import removes_rare_patterns
 
     def newest(path):
         # 추첨 직후에는 지난 회차 풀도 다시 만들므로 수정 시각보다 학습 회차를 먼저 본다.
-        found = re.search(r'_(\d+)_\d+_w', path.name)
-        return int(found.group(1)) if found else -1, path.stat().st_mtime
+        # 같은 회차를 다른 세기로 만든 것이 남아 있으면 지금 쓰는 세기의 것을 고른다.
+        found = re.search(r'_(\d+)_(\d+)_w', path.name)
+        round_number, limit = map(int, found.groups()) if found else (-1, -1)
+        return round_number, rare and limit == rare_patterns.limit_at(round_number), path.stat().st_mtime
     try:
-        path = max((root / 'cache').glob('extremeness_pool_*.npz'), key=newest)
+        rare = removes_rare_patterns()  # 되돌린 방식으로 돌 때 드문 모습 방식의 후보가 더 새것이어도 섞지 않는다.
+        path = max((p for p in (root / 'cache').glob('extremeness_pool_*.npz') if ('_rare_' in p.name) == rare), key=newest)
         key = (str(path), path.stat().st_mtime_ns)
         if _pool_summary[0] != key:
             with np.load(path) as data:
@@ -3914,6 +4040,7 @@ def _read_pool_summary(root):
             _pool_summary = (key, {
                 'round': found['train_until'], 'total': found['total'], 'kept': found['keep'],
                 'never_seen_removed': found['never_seen_removed'], 'patterns': found['patterns'],
+                'uneven': found.get('uneven') or [], 'limit': found.get('limit'), 'lines': found.get('lines'),
             })
         return _pool_summary[1]
     except (OSError, ValueError, KeyError, zipfile.BadZipFile):
@@ -3923,13 +4050,16 @@ def _read_pool_summary(root):
 def _read_historical_filter_status():
     """Read published policy/counts and the local latest round; never learn or write."""
     from collections import Counter
+    from src.core import rare_patterns
     from src.core.pool_prediction_factory import get_pool_mode
     from src.core.historical_filter_policy import HistoricalFilterPolicy
 
     root = Path(app.config.get('HISTORICAL_STATUS_ROOT', Path(__file__).resolve().parents[2]))
     status = {'available': False, 'mode': get_pool_mode(), 'latest_round': None, 'stale': None}
     if status['mode'] == 'score':
-        status['removed'] = _read_pool_summary(root)
+        pool = _read_pool_summary(root)  # 모습마다의 선은 표를 열 때 따로 준다. 여기서는 선이 있는 모습의 수만 알린다.
+        status['removed'] = pool and {**pool, 'lines': pool['lines'] and sum(bool(line['cuts']) for line in pool['lines']),
+                                      'never': pool['limit'] == rare_patterns.NEVER}
     configured = None
     try:
         configured = HistoricalFilterPolicy(
@@ -4135,7 +4265,7 @@ def get_extremeness_pool():
     정책 JSON + curve 파일에서 읽어 반환한다. 파일만 읽으므로 가볍다(풀 재구성 없음).
     데이터가 없으면 가짜값 대신 error=True 반환(데이터 무결성 정책).
     """
-    from src.core.pool_prediction_factory import get_pool_mode
+    from src.core.pool_prediction_factory import get_pool_mode, removes_rare_patterns
     if get_pool_mode() == 'historical_filters':
         status = _read_historical_filter_status()
         pool = status.get('pool')
@@ -4152,6 +4282,8 @@ def get_extremeness_pool():
     root = fresh_dashboard.project_root
     TOTAL = 8145060  # C(45,6) 전체 조합 수(수학적 상수)
     policy_path = os.path.join(root, 'configs', 'extremeness_pool_policy.json')
+    if removes_rare_patterns():
+        return jsonify(_rare_pool_metrics(Path(root), TOTAL))
 
     try:
         if not os.path.exists(policy_path):
@@ -4192,17 +4324,94 @@ def get_extremeness_pool():
                 if entry.get('pool_ratio') is not None:
                     resp['pool_ratio'] = entry.get('pool_ratio')
                 break
+        # 추첨기 버릇 감시가 울려 후보를 더 좁혔으면 실제로 남긴 수를 알린다. 위의 성적은 좁히기 전의 양을 잰 것이라 뺀다.
+        pool = _read_pool_summary(Path(root))
+        if pool and pool['uneven']:
+            resp = {'error': False, 'target_K': pool['kept'], 'total_combinations': TOTAL,
+                    'pool_ratio': pool['kept'] / TOTAL, 'round': pool['round'], 'evidence': resp['evidence']}
         return jsonify(resp)
     except Exception as e:
         logging.error(f"[API] 극단성 풀 지표 조회 실패: {e}")
         return jsonify({'error': True, 'message': str(e)})
 
+def _rare_pool_metrics(root, total):
+    """드문 모습만 지우는 방식의 후보 수와 최근 성적. 만들어 둔 후보와 주간 작업이 저장한 파일만 읽는다."""
+    from src.core import rare_patterns
+    from src.core.extremeness_threshold_selector import wilson_lower
+
+    pool, tested = _read_pool_summary(root), rare_patterns.load()
+    limit = pool['limit'] if pool and pool['limit'] else rare_patterns.limit_at(tested['round'] if tested else 0)
+    row = next((r for r in tested['rows'] if r['limit'] == limit), None) if tested else None
+    if not pool and not row:
+        return {'error': True, 'message': '이번 회차 후보를 준비하는 중입니다'}
+    kept = pool['kept'] if pool else round(row['ratio'] * total)
+    metrics = {'error': False, 'target_K': kept, 'total_combinations': total, 'pool_ratio': kept / total,
+               'round': pool['round'] if pool else tested['round'], 'limit': limit}
+    if row and not (pool and pool['uneven']):  # 버릇 감시가 울려 더 좁혔으면 아래 성적은 지금 후보의 것이 아니다.
+        rounds = tested['rounds']
+        metrics.update({
+            'coverage': row['hits'] / rounds, 'lift': row['hits'] / row['expected'], 'observed_hits': row['hits'],
+            'tested_rounds': rounds, 'loss': rare_patterns.LOSS,
+            'lift_lcb': wilson_lower(row['hits'], rounds) / row['ratio'], 'expected_random_hits': row['expected'],
+        })
+    return metrics
+
+
+@app.route('/api/why')
+@limiter.limit("60 per minute")
+def get_why():
+    """조합 하나가 후보에 남았는지, 빠졌다면 어떤 모습이 드물어서인지."""
+    from src.core import rare_patterns, stage_rules
+    from src.core.db_manager import DatabaseManager
+
+    typed = re.findall(r'[0-9]+', request.args.get('numbers', '')[:200])
+    if len(typed) == 1 and len(typed[0]) == 12:  # 두 자리씩 붙여 쓴 것
+        typed = [typed[0][i:i + 2] for i in range(0, 12, 2)]
+    numbers = sorted({int(n) for n in typed if len(n) < 3}) if len(typed) == 6 else []
+    if len(numbers) != 6 or numbers[0] < 1 or numbers[-1] > 45:
+        return jsonify({'error': '1부터 45까지에서 서로 다른 번호 6개를 넣어 주세요.'}), 400
+    rounds, history, bonus = zip(*stage_rules.records(DatabaseManager()))
+    latest = rounds[-1]
+    rules = stage_rules.in_force(latest)
+    rows = rare_patterns.reasons(numbers, rare_patterns.Lines(history, bonus, rare_patterns.limit_at(latest)))
+    won = next((r for r, drawn in zip(rounds, history) if drawn == numbers), None)
+    staged = bool(rules) and bool(stage_rules.blocked([numbers], rules, history, bonus)[0])
+    pool = _read_pool_summary(Path(__file__).resolve().parents[2])
+    note = (f'{won}회 1등 번호입니다.' if won else '단계 시험을 통과한 기준에 걸립니다.' if staged
+            else f"역대 1등에서 {'거의' if rows[0]['wins'] else '한 번도'} 안 나온 모습이 있습니다." if rows[0]['gone']
+            else '다만 요즘 덜 나오는 번호가 들어 있으면 더 좁힌 후보에서는 빠질 수 있습니다.' if pool and pool['uneven']
+            else '이 번호의 모습은 모두 역대 1등에서 나온 적이 있습니다.' if min(row['wins'] for row in rows) else '')
+    return jsonify({'numbers': numbers, 'round': latest, 'reasons': rows, 'note': note,
+                    'kept': not (won or staged or rows[0]['gone'])})
+
+
+@app.route('/api/pattern-lines')
+def get_pattern_lines():
+    """모습마다 그은 선과, 값마다 1등이 몇 번이었는지. 후보를 만들 때 적어 둔 것만 읽는다."""
+    from src.core.rare_patterns import NEVER
+
+    pool = _read_pool_summary(Path(app.config.get('HISTORICAL_STATUS_ROOT', Path(__file__).resolve().parents[2])))
+    if not pool or not pool['lines']:
+        return jsonify({'error': '이번 회차 후보를 준비하는 중입니다. 잠시 뒤 접었다가 다시 열어 주세요.'}), 503
+    return jsonify({'round': pool['round'], 'limit': pool['limit'], 'never': pool['limit'] == NEVER, 'lines': pool['lines']})
+
+
 @app.route('/api/stage-rules')
 def get_stage_rules():
     """제외 기준의 단계별 시험 결과와 지우는 양별 성적. 주간 작업이 저장한 파일만 읽는다."""
-    from src.core import stage_rules
+    from src.core import rare_patterns, stage_rules
     from src.core.extremeness_threshold_selector import load_policy
+    from src.core.pool_prediction_factory import removes_rare_patterns
 
+    if removes_rare_patterns():
+        tested = rare_patterns.load() or {'rows': [], 'round': 0}
+        now = rare_patterns.limit_at(tested['round'])
+        amounts = [{'limit': r['limit'], 'kept': round(r['ratio'] * stage_rules.TOTAL), 'removed': 1 - r['ratio'], 'hits': r['hits'],
+                    'expected': r['expected'], 'current': r['limit'] == now, 'never': r['limit'] == rare_patterns.NEVER} for r in tested['rows']]
+        return jsonify({
+            'result': stage_rules.load(), 'total': stage_rules.TOTAL, 'recent': stage_rules.RECENT, 'amounts': amounts,
+            'amount_rounds': tested.get('rounds'), 'amount_window': tested.get('window'), 'loss': rare_patterns.LOSS,
+        })
     policy = load_policy() or {}
     amounts = [
         {
@@ -4266,7 +4475,9 @@ def get_bundle():
         logging.exception("[API] 묶음 고르기 실패")
         return jsonify({'error': f'묶음을 고르지 못했습니다: {exc}'}), 500
     if not tickets:
-        return jsonify({'error': f'고른 번호가 모두 든 후보가 {count}장보다 적습니다. 번호를 하나 빼 보세요.'}), 404
+        pool = _read_pool_summary(Path(__file__).resolve().parents[2])
+        rare = ' 요즘 덜 나오는 번호는 후보에서 많이 빠져 있습니다.' if pool and pool['uneven'] else ''
+        return jsonify({'error': f'고른 번호가 모두 든 후보가 {count}장보다 적습니다.{rare} 번호를 하나 빼 보세요.'}), 404
     # 준비하는 사이 새 회차가 들어올 수 있으므로, 후보를 만든 회차를 기준으로 알린다.
     return jsonify({'round': predictor._train_until + 1, 'tickets': tickets})
 
@@ -4374,7 +4585,7 @@ def generate_new_predictions():
                 final_predictions.extend(_epp_preds)
                 logging.info(f"[API] {_pool_mode} 풀에서 {len(final_predictions)}개 예측 생성 ({_epp.target_K:,}조합)")
             except Exception as e:
-                # 풀 계산이 실패했을 때 다른 방식의 번호로 채우면 극단 조합 제거가 빠진 번호가 나간다.
+                # 풀 계산이 실패했을 때 다른 방식의 번호로 채우면 드문 모습 지우기가 빠진 번호가 나간다.
                 logging.error(f"[API] {_pool_mode} 풀 예측 실패: {e}")
                 raise RuntimeError(f"예측 풀 갱신/적용 실패: {e}") from e
         else:
@@ -4485,6 +4696,10 @@ def _latest_pool_study(cursor):
 @limiter.limit("300 per hour")  # [2026-06-01] read-only 상태 폴링: 기본 limit 초과 방지(로컬 전용)
 def get_optimizer_status():
     """백그라운드 최적화 상태 API"""
+    from src.core.pool_prediction_factory import removes_rare_patterns
+
+    if removes_rare_patterns():  # 맞출 가중치가 없는 방식이라 최적화를 돌리지 않는다. 화면은 이 칸을 숨긴다.
+        return jsonify({'running': False, 'total_trials': 0, 'total_runs': 0})
     try:
         status_file = os.path.join(
             os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -4569,6 +4784,10 @@ def get_optimizer_history():
     PoolOptimizer(Optuna study=pool_optimization_v6 @ data/pool_optimization.db)이므로 그 실제
     trial 누적/점수를 조회하도록 교정한다(최종예측 가중치 최적화의 실제 진행을 표시).
     """
+    from src.core.pool_prediction_factory import removes_rare_patterns
+
+    if removes_rare_patterns():
+        return jsonify([])
     try:
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         db_path = os.path.join(root, "data/pool_optimization.db")

@@ -1,0 +1,3 @@
+# 비트 세기(POPCNT)를 쓴다. 2009년 뒤의 x86-64 CPU 에는 모두 있다. src/core/fast.py 는 x86-64 인지만 확인한다.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v2"]

@@ -284,7 +284,8 @@ def test_retry_does_not_repeat_a_reanalysis_that_already_succeeded():
 
 
 def test_failed_reanalysis_call_is_retried_until_it_goes_through(tmp_path, monkeypatch):
-    answers = [{"status": "failed", "http": 502}, {"status": "dispatched"}]
+    answers = [{"status": "failed", "http": 502}, {"status": "dispatched"}, {"status": "already_running"},
+               {"status": "dispatched"}, {"status": "already_done"}]
     calls = []
 
     def fake(draw, draw_time, **kwargs):
@@ -301,9 +302,28 @@ def test_failed_reanalysis_call_is_retried_until_it_goes_through(tmp_path, monke
         clock.now += timedelta(minutes=5)
         watcher.step()
         assert watcher.status()["dispatch_pending"] == expected
-    clock.now += timedelta(minutes=30)
+    # 부르기에 성공한 뒤에도 20분마다 묻는다. 돌고 있으면 기다리고, 실패로 끝났으면 다시 부르고, 성공했으면 그만둔다.
+    for minutes, asked in ((19, 2), (1, 3), (20, 4), (20, 5), (60, 5)):
+        clock.now += timedelta(minutes=minutes)
+        watcher.step()
+        assert len(calls) == asked and watcher.status()["dispatch_pending"] is None
+    assert calls == [(1244, DRAW_TIME, {"skip_if_done": True})] * 5
+
+
+@pytest.mark.parametrize("hours, bonus, asked", [(1, 7, True), (7, 7, False), (1, None, False)])
+def test_a_restarted_server_asks_whether_the_weekly_job_succeeded(tmp_path, monkeypatch, hours, bonus, asked):
+    calls = []
+    monkeypatch.setattr("src.automation.draw_watcher.dispatch_reanalysis",
+                        lambda draw, draw_time, **kwargs: calls.append((draw, kwargs)) or {"status": "already_done"})
+    clock = _Clock(datetime(2026, 10, 3, 20, 35, tzinfo=KST) + timedelta(hours=hours))
+    watcher, _ = _watcher(tmp_path, clock, lambda r: None)
+    with sqlite3.connect(watcher.db_path) as conn:
+        conn.execute("INSERT INTO lotto_numbers (round, numbers, draw_date, bonus_number) VALUES (1244, '1,2,3,4,5,6', '2026-10-03', ?)",
+                     (bonus,))
     watcher.step()
-    assert calls == [(1244, DRAW_TIME, {"skip_if_done": True})] * 2
+    watcher.step()
+    saved = {"round": 1244, "numbers": [1, 2, 3, 4, 5, 6], "bonus": 7, "draw_date": "2026-10-03"}
+    assert calls == ([(saved, {"skip_if_done": True})] if asked else [])
 
 
 def test_reanalysis_retry_gives_up_after_the_window_and_says_so(tmp_path, monkeypatch, caplog):
@@ -329,12 +349,16 @@ class _FakeDB:
         self.rows = rows if rows is not None else {last: "9,18,24,38,43,44"}
         self.dates = {}
         self.inserted = []
+        self.bonus = {}
 
     def get_last_round(self):
         return self.last
 
     def get_numbers_by_round(self, r):
         return (r, self.rows[r], self.dates.get(r, "2026-09-26")) if r in self.rows else None
+
+    def get_numbers_with_bonus(self):
+        return [(r, (*map(int, self.rows[r].split(",")), b)) for r, b in self.bonus.items()]
 
     def insert_lotto_numbers_with_bonus(self, r, numbers, bonus, date):
         self.inserted.append((r, numbers, bonus, date))
@@ -363,11 +387,13 @@ ARGS_1244 = ["--round", "1244", "--numbers", "1,2,3,4,5,6", "--bonus", "7"]
 
 
 def test_apply_checks_existing_round_without_overwriting(monkeypatch, apply_mod):
-    same = _FakeDB(1244, {1244: "1,2,3,4,5,6"})
-    assert _run_apply(monkeypatch, apply_mod, same, ARGS_1244) == 0
-    different = _FakeDB(1244, {1244: "1,2,3,4,5,9"})
-    assert _run_apply(monkeypatch, apply_mod, different, ARGS_1244) == 1
-    assert same.inserted == [] and different.inserted == []
+    for numbers, bonus, code in (("1,2,3,4,5,6", 7, 0), ("1,2,3,4,5,6", 8, 1), ("1,2,3,4,5,9", 7, 1)):
+        saved = _FakeDB(1244, {1244: numbers})
+        saved.bonus = {1244: bonus}
+        assert _run_apply(monkeypatch, apply_mod, saved, ARGS_1244) == code and saved.inserted == []
+    empty = _FakeDB(1244, {1244: "1,2,3,4,5,6"})  # 보너스만 비어 있으면 채운다.
+    assert _run_apply(monkeypatch, apply_mod, empty, ARGS_1244) == 0
+    assert empty.inserted == [(1244, [1, 2, 3, 4, 5, 6], 7, "2026-09-26")]
 
 
 def test_apply_ignores_gaps_and_empty_input(monkeypatch, apply_mod):
@@ -415,6 +441,7 @@ def test_weekly_report_raises_only_when_the_check_itself_failed(monkeypatch, tmp
     monkeypatch.setattr("src.core.result_checker.ResultChecker",
                         lambda *a: SimpleNamespace(check_new_results=lambda: status))
     summarized = []
+    monkeypatch.setattr(report, "_reopen_corrected", lambda *_: [])
     monkeypatch.setattr(report, "round_summary", lambda p, d, r: summarized.append(r) or {"tickets": 0})
     db = SimpleNamespace(get_last_round=lambda: 1244, lotto_db=SimpleNamespace(db_path="unused.db"))
     if raises:
@@ -448,6 +475,7 @@ def test_any_failure_while_checking_is_a_check_error(monkeypatch, tmp_path, stag
                         Mock(side_effect=locked if stage == "tracker" else None, return_value=tracker))
     monkeypatch.setattr("src.core.result_checker.ResultChecker",
                         Mock(side_effect=locked if stage == "checker" else None))
+    monkeypatch.setattr(report, "_reopen_corrected", lambda *_: [])
     db = SimpleNamespace(get_last_round=Mock(side_effect=locked if stage == "last_round" else None, return_value=1244),
                          lotto_db=SimpleNamespace(db_path="unused.db"))
     with pytest.raises(report.ResultCheckError, match="locked"):
@@ -464,7 +492,7 @@ def test_weekly_report_does_not_hide_unreadable_predictions(monkeypatch, tmp_pat
         with sqlite3.connect(tracker.db_path) as conn:
             conn.execute("DROP TABLE weekly_performance")
     monkeypatch.setattr("src.core.prediction_tracker.PredictionTracker", lambda: tracker)
-    db = SimpleNamespace(get_last_round=lambda: 1244, lotto_db=SimpleNamespace(db_path="unused.db"))
+    db = SimpleNamespace(get_last_round=lambda: 1244, get_numbers_with_bonus=lambda: [], lotto_db=SimpleNamespace(db_path="unused.db"))
     with pytest.raises(report.ResultCheckError):
         report.run_weekly_report(db, check_pool=False)
 
@@ -479,6 +507,7 @@ def test_report_failure_never_masks_a_check_error(monkeypatch, tmp_path, broken,
     monkeypatch.setattr("src.core.prediction_tracker.PredictionTracker", lambda: tracker)
     monkeypatch.setattr("src.core.result_checker.ResultChecker", lambda *a: SimpleNamespace(
         check_new_results=lambda: {"status": "error", "message": "locked"} if check_failed else {"status": "checked"}))
+    monkeypatch.setattr(report, "_reopen_corrected", lambda *_: [])
     monkeypatch.setattr(report, "round_summary", lambda *a: {"tickets": 5})
     monkeypatch.setattr(report, "load_inclusion", lambda path: {})
     monkeypatch.setattr(report, "inclusion_summary", lambda records: {})
@@ -488,6 +517,60 @@ def test_report_failure_never_masks_a_check_error(monkeypatch, tmp_path, broken,
     with pytest.raises(report.ResultCheckError if check_failed else TypeError,
                        match="locked" if check_failed else "보고 실패"):
         report.run_weekly_report(db, check_pool=False)
+
+
+def test_a_round_whose_numbers_were_corrected_is_scored_again(tmp_path):
+    from src.automation.weekly_report import _reopen_corrected
+
+    path = tmp_path / "p.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE prediction_results (round, prediction_id, actual_numbers, bonus_number)")
+        conn.execute("CREATE TABLE weekly_performance (round, checked)")
+        conn.executemany("INSERT INTO prediction_results VALUES (?, ?, '6,5,4,3,2,1', 7)", [(r, i) for r in (1243, 1244, 1245) for i in (1, 2)])
+        conn.executemany("INSERT INTO weekly_performance VALUES (?, 1)", [(1243,), (1244,), (1245,)])
+    db = SimpleNamespace(get_numbers_with_bonus=lambda: [(1243, (1, 2, 3, 4, 5, 6, 7)), (1244, (1, 2, 3, 4, 5, 9, 7)), (1245, (1, 2, 3, 4, 5, 6, 8))])
+    assert _reopen_corrected(db, path) == [1244, 1245]
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT DISTINCT round FROM prediction_results").fetchall() == [(1243,)]
+        assert conn.execute("SELECT checked FROM weekly_performance ORDER BY round").fetchall() == [(1,), (0,), (0,)]
+
+
+@pytest.mark.parametrize("sources, method", [
+    (["ExtremePool-Diversity(K=1500K, cover=30/45)"] * 3 + ["ExtremePool-Diversity(K=1630K, cover=30/45, rare)"], "hybrid"),
+    (["ExtremePool-Diversity(K=1630K, cover=30/45, rare)"] * 2 + ["HistoricalFilter-Calibrated-bayesian"], "rare"),
+    (["HistoricalFilter-Calibrated-bayesian"], None), ([], None)])
+def test_a_round_is_judged_with_the_method_that_issued_its_tickets(monkeypatch, tmp_path, sources, method):
+    from src.automation import weekly_report
+
+    path = tmp_path / "p.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE predictions (round, source)")
+        conn.executemany("INSERT INTO predictions VALUES (1243, ?)", [(source,) for source in sources])
+    monkeypatch.setattr("src.core.prediction_tracker.PredictionTracker", lambda: SimpleNamespace(db_path=path))
+    monkeypatch.delenv("LOTTO_POOL_MODE", raising=False)
+    assert weekly_report.issued_method(1243) == method
+    asked = []
+
+    def pool(db, scoring_method="rare"):
+        asked.append(scoring_method)
+        return SimpleNamespace(target_K=1, scoring_method=scoring_method, _pool_combos=np.array([[1, 2, 3, 4, 5, 6]]), build_pool=lambda train_until: 1)
+
+    monkeypatch.setattr("src.core.pool_prediction_factory.get_pool_predictor", pool)
+    assert weekly_report.pool_inclusion(_FakeDB(1243, {1243: "1,2,3,4,5,6"}), 1243)["scoring_method"] == (method or "rare") == asked[-1]
+
+
+def test_recording_one_round_keeps_what_another_run_wrote_meanwhile(monkeypatch, tmp_path):
+    from src.automation import weekly_report
+
+    path = str(tmp_path / "pool_inclusion.json")
+
+    def slow(db, round_num):
+        save_inclusion({"rounds": {"1243": {"in_pool": True}}}, path)  # 후보를 만드는 사이에 다른 실행이 적었다.
+        return {"in_pool": False}
+
+    monkeypatch.setattr(weekly_report, "pool_inclusion", slow)
+    weekly_report.record_pool_inclusion(None, 1244, path)
+    assert load_inclusion(path)["rounds"] == {"1243": {"in_pool": True}, "1244": {"in_pool": False}}
 
 
 def test_inclusion_roundtrip_and_summary(tmp_path):

@@ -31,6 +31,8 @@ CODE_FILES = (
     "src/core/extremeness_pool_predictor.py",
     "src/core/extremeness_scorer.py",
     "src/core/stage_rules.py",
+    "src/core/rare_patterns.py",
+    "src/core/fast.py",
     "src/core/tail_probability_scorer.py",
     "src/core/diversity_selector.py",
     "src/core/prize_probability.py",

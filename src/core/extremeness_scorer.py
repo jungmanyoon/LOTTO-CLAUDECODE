@@ -53,8 +53,8 @@ _ONES = np.unpackbits(np.arange(1 << 16, dtype=np.uint16)[:, None].view(np.uint8
 
 
 def _count_bits_by_table(words: np.ndarray) -> np.ndarray:
-    """정수마다 켜진 비트의 개수 (uint8)."""
-    return sum(_ONES[quarter] for quarter in words[:, None].view(np.uint16).T)
+    """정수마다 켜진 비트의 개수 (uint8). 몇 차원이든 된다."""
+    return _ONES[np.ascontiguousarray(words)[..., None].view(np.uint16)].sum(axis=-1, dtype=np.uint8)
 
 
 count_bits = getattr(np, 'bitwise_count', _count_bits_by_table)  # numpy 2.0 부터 있다

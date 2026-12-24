@@ -3,14 +3,17 @@
 
 신 아키텍처(2026-05-31, Codex+Gemini+Claude 합의)를 main.py 본류에 연결하는 단일 진입점.
 흐름:
-  1. ExtremenessScorer로 8.14M 채점 -> 목표 풀 크기 K(기본 1.5M) 컷오프로 극단 제거
+  1. 모습 124가지마다 선을 따로 긋고, 역대 1등에서 안 나온 값을 하나라도 가진 조합을 지운다(rare_patterns.py).
+     814만 -> 약 798만. 선은 새 회차마다 다시 긋는다.
+     [2026-12-24 사용자 결정] 전에는 평균에서 먼 정도를 합친 극단성 점수로 150만 개를 남겼다. 그 방식은 드문 모습이 없는
+     조합까지 지워 뜻과 달랐고, 되돌려 시험하면 실제 1등을 열에 여덟 번 지웠다. LOTTO_SCORING_METHOD=hybrid 로 되돌릴 수 있다.
   2. FrequencyAnalyzer로 번호 가중치 (빈도/최근성 + ML 신호 결합)
-  3. 후보 가운데 사람들이 덜 사는 쪽으로 좁힘(1등일 때 덜 나눠 갖는다. popularity.py)
-  4. DiversitySelector로 5장 후보를 고르고, 겹침 없는 대안이 실제 3개 이상 적중 확률을 높이면 교체
+  3. 이미 낸 표가 덮지 못한 추첨을 많이 새로 덮는 표를 한 장씩 고른다(diversity_selector.widest).
+     사람들이 덜 사는 쪽(popularity.py), 흔한 모습, 번호 가중치가 높은 쪽을 먼저 고른다.
 
 성능:
-  - 8.14M 채점 ~16-20s. production 반복 실행 대비 풀 인덱스를 디스크 캐시
-    (cache/extremeness_pool_<train_until>_<K>.npz, 학습회차+K 동일 시 재사용).
+  - 814만 조합을 재는 데 1.8초(Rust). 같은 회차에 다시 만들지 않게 후보를 디스크에 저장해 둔다
+    (cache/extremeness_pool_<방식>_<학습 회차>_<후보 수 또는 선의 세기>_w<판>.npz).
 
 핵심 전략(사용자 확정): 극단 최대 제거 + 남은 풀 다양성 예측. 통과율 강제 제약 없음.
 ML은 "당첨 예측"이 아니라 "풀 내 번호 다양성 가중치"로만 사용(CLAUDE.md 핵심전략 정합).
@@ -24,18 +27,22 @@ from typing import Dict, List, Optional
 import numpy as np
 
 TOTAL_COMBINATIONS = 8_145_060  # C(45, 6)
+METHODS = ('rare', 'hybrid', 'mahalanobis', 'tail_group_max')
 
 
 class ExtremenessPoolPredictor:
     """극단 제거 풀 + 5장 다양성 예측 (main.py 통합용 어댑터)."""
 
-    # 매번 후보의 이만큼만 무작위로 뽑고, 그중 이미 나간 표와 덜 겹치는 6천 개를 선택기가 견준다.
-    DRAW_SHARE = 0.2
-    SPREAD_CANDIDATES = 6_000
-    # 후보 가운데 사람들이 덜 사는 쪽 이만큼에서만 발행하고, 선택 점수에 '덜 몰림'을 이 무게로 섞는다(전형성은 1).
-    # 950장을 발행해 견주면 60%까지는 발행 분산이 그대로다. 더 좁히면 이득은 조금 늘지만 번호가 쏠린다.
-    QUIET_SHARE = 0.6
-    QUIET_WEIGHT = 1.0
+    # 발행할 표는 매번 후보의 이만큼을 무작위로 뽑아 그 안에서 고른다. 기록이 따로인 두 서버가 같은 조합을 내는 일을 막는다.
+    DRAW_SHARE, DRAW_LEAST, DRAW_MOST = 0.1, 20_000, 160_000
+    # '새로 덮는 추첨의 수 / 몰림의 QUIET_POWER 제곱'이 큰 KEEP장 가운데 번호 무게(빈도, 기계 학습 신호)와 전형성이 가장 높은 표를 고른다.
+    # 전형성에는 COMMON 배의 무게를 둔다. 후보에서 지우지는 않되, 드문 모습에 가까운 조합은 뒤로 미룬다.
+    # 몰림은 QUIET_FROM 장이 나갈 때까지 서서히 쳐준다. 표가 적을 때는 겹치지 않는 것이 먼저이고, 새로 덮는 수가 같으면 덜 몰리는 쪽이다.
+    # 한 회차에 950장을 쌓았을 때 목록 안에 4등 이상이 하나라도 있을 비율(814만 추첨 전수)은 798만 후보에서 81.4%다.
+    # 163만 후보에서 덜 몰리는 60%로 먼저 좁힌 뒤 덜 겹치는 200장을 견주던 때는 78.5%였다. 몰림(0.94)은 그때와 같다.
+    # KEEP 10 에 COMMON 1 이면 81.7%지만, 전형성이 아래 20%인 표가 1%에서 6%로 는다.
+    KEEP, COMMON = 30, 3
+    QUIET_POWER, QUIET_START, QUIET_FROM = 0.6, 10, 400
     # 묶음 고르기는 전형성이 위 절반인 후보 가운데 덜 몰리는 이만큼에서 고른다. 5%로 좁히면 서로 안 겹치게 고르기 어려워
     # 하나라도 5등 이상일 확률이 줄어든다(20장 42.5% -> 41.5%). 겹침이 같은 조합끼리는 여전히 덜 몰리는 쪽을 쓴다.
     BUNDLE_SHARE = 0.5
@@ -50,40 +57,50 @@ class ExtremenessPoolPredictor:
         self.cache_dir = cache_dir
         self.spread = spread
         self.logger = logging.getLogger(__name__)
-        # 점수 방식 (2026-06-13 사용자 채택, Claude+Codex gpt-5.5+Gemini 3.1-pro 합의): 기본 'hybrid'.
+        # 지우는 방식: 기본 'rare'(드문 모습만 지움). 남길 개수 target_K 를 직접 정하면 점수 방식인 'hybrid'.
+        #  - 'rare'          : 모습마다 그은 선을 하나라도 넘는 조합을 지운다. 개수는 정하지 않는다.
+        # 아래는 2026-12-24 까지 쓰던 점수 방식이다(2026-06-13 사용자 채택, Claude+Codex gpt-5.5+Gemini 3.1-pro 합의).
         #  - 'hybrid'        : 풀 '선택'은 마할라노비스(정확도 - blind 6fold 당첨보존율 21.2%로 최상),
-        #    '제거 사유 설명'은 비모수 꼬리확률(tail)로 화이트박스 표시. 정확도+투명성 양립(권장 기본).
+        #    '제거 사유 설명'은 비모수 꼬리확률(tail)로 화이트박스 표시. 정확도+투명성 양립.
         #  - 'mahalanobis'   : 선택=마할라, 설명도 마할라(거리 숫자 1개, blackbox). env로 선택 가능.
         #  - 'tail_group_max': 선택·설명 모두 tail 꼬리확률. 보존율 점추정 18.8%로 약간 열위(비유의)
         #    라 기본에서 내림. 투명성만 원하면 env LOTTO_SCORING_METHOD=tail_group_max.
         #  근거: 보존율(=당첨번호 보존) 점추정 마할라 21.2% > tail 18.8%(McNemar 비유의 p>0.24).
         #  KPI=등수적중률이면 점추정 우위인 마할라로 '선택'하고, '설명'만 tail로 얻는 게 최선.
-        _sm = scoring_method or os.environ.get('LOTTO_SCORING_METHOD', 'hybrid')
-        # [코드리뷰 2026-07-04 P1] 화이트리스트 검증: 미지원 값(예: 'tail_sum'/'copula' 등
-        # TailProbabilityScorer의 mode명이라 넣을 법한 값)이 오면, 캐시 키는 tail 계열로 새면서
-        # 실제 계산은 weights.json 기반 마할라노비스로 silent 진행되고 캐시 버전(wver)에
-        # weights.json mtime이 빠져 가중치 갱신 시 무효화가 누락되던 결함 -> 경고 후 hybrid 폴백.
-        if _sm not in ('hybrid', 'mahalanobis', 'tail_group_max'):
-            self.logger.warning(
-                f"[극단풀] 미지원 scoring_method '{_sm}' - 'hybrid'로 대체 "
-                f"(지원: hybrid/mahalanobis/tail_group_max)")
-            _sm = 'hybrid'
+        _sm = self.resolve_method(scoring_method, target_K)
         self.scoring_method = _sm
         # target_K 결정 (하위호환): 명시 인자가 오면 그 값을 그대로 쓴다(기존 호출처 불변).
         # 명시 인자가 없으면(None) 정책 json(SSOT) -> 환경변수 -> 기본 1.5M 순으로 해석한다.
         self._explicit_target_k = target_K is not None
-        if self._explicit_target_k:
+        if _sm == 'rare':
+            self.target_K = None  # 드문 모습으로 지우고 남은 수. 후보를 만들어야 정해진다.
+        elif self._explicit_target_k:
             self.target_K = int(target_K)
         else:
             self.target_K = self._resolve_target_k(policy_cutoff)
         self._pool_combos = None      # (K, 6) int8
-        self._pool_quality = None     # (K,) float32  (=-극단성)
+        self._pool_quality = None     # (K,) float32. 클수록 흔한 조합: 가장 드문 모습이 얼마나 흔한가(점수 방식은 -극단성)
+        self._limit = None            # 모습마다 긋는 선의 세기. 점수 방식이면 None
         self._train_until = None
-        self._quiet = None            # (풀, 덜 몰리는 후보, 선택 점수). 같은 풀이면 다시 계산하지 않는다
-        self._bundle_pool = None      # (전형성이 위 절반인 후보, 몰림, 전형성 백분위)
+        self._bundle_pool = None      # (몰림, 전형성 백분위, 그것을 만든 풀)
+        self._made_from = None        # 후보를 만들 때 쓴 재료의 지문. outdated 가 견준다
         self._stages = None           # 단계 시험을 통과해 자동으로 빠지는 기준. 단계를 쓰지 않는 방식이면 None
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def resolve_method(requested: Optional[str] = None, target_K: Optional[int] = None) -> str:
+        """지우는 방식의 이름. 정하지 않으면 환경변수를, 그것도 없으면 기본을 쓴다.
+
+        [코드리뷰 2026-07-04 P1] 모르는 이름이 오면 엉뚱한 방식으로 조용히 계산하지 않게 경고하고 기본으로 바꾼다.
+        """
+        default = 'rare' if target_K is None else 'hybrid'
+        method = (requested or os.environ.get('LOTTO_SCORING_METHOD') or default).strip().lower() or default
+        if method not in METHODS:
+            logging.getLogger(__name__).warning(
+                f"[극단풀] 미지원 scoring_method '{method}' - '{default}'로 대체 (지원: {'/'.join(METHODS)})")
+            return default
+        return method
+
     def _resolve_target_k(self, cutoff: Optional[int] = None) -> int:
         """운영 target_K 해석 (우선순위: 정책 json -> 환경변수 -> 기본 1.5M).
 
@@ -183,13 +200,16 @@ class ExtremenessPoolPredictor:
     # ------------------------------------------------------------------
     def build_pool(self, train_until: Optional[int] = None, force: bool = False) -> int:
         """극단 제거 풀 형성 (캐시 활용). 반환: 풀 크기."""
-        from src.core import (extremeness_scorer, historical_filter_features, legacy_occurrence_patterns,
-                              occurrence_patterns, stage_rules)
+        from src.core import (ball_bias, broadcast_watch, extremeness_scorer, fast, historical_filter_features,
+                              legacy_occurrence_patterns, occurrence_patterns, rare_patterns, stage_rules)
         from src.core.extremeness_scorer import ExtremenessScorer
 
         if train_until is None:
             train_until = self._resolve_round()
-        if not self._explicit_target_k:
+        rare = self.scoring_method == 'rare'
+        if rare:
+            self._limit = rare_patterns.limit_at(train_until)
+        elif not self._explicit_target_k:
             self.target_K = self._resolve_target_k(train_until)
         self._train_until = train_until
 
@@ -220,7 +240,8 @@ class ExtremenessPoolPredictor:
             _smt = int(os.path.getmtime(_scorer_py)) if os.path.exists(_scorer_py) else 0
             wver = max(_wmt, _smt, _pmt)
         else:
-            _scorer_py = os.path.join(self._project_root(), 'src', 'core', 'tail_probability_scorer.py')
+            _scorer_py = os.path.join(self._project_root(), 'src', 'core',
+                                      'rare_patterns.py' if rare else 'tail_probability_scorer.py')
             _tmt = int(os.path.getmtime(_scorer_py)) if os.path.exists(_scorer_py) else 0
             wver = max(_tmt, _pmt)
         # 역대 0회 모습의 정의가 바뀌어도 옛 풀을 다시 쓰지 않는다.
@@ -230,25 +251,44 @@ class ExtremenessPoolPredictor:
         # the score-mode pool even when file mtimes have not changed.
         import hashlib
         history = sorted((int(r), s) for r, s, _ in self.db.get_all_numbers() if int(r) <= train_until)
+        # 기록이 모자란 채 만들면 이름만 train_until 회차인 옛 후보가 조용히 나온다(1236회까지로 만든 '1255회 후보'는 23% 가 다르다).
+        if [r for r, _ in history] != list(range(1, train_until + 1)):
+            raise ValueError(f"{train_until}회까지의 당첨 기록 가운데 {train_until - len(history)}회가 없어 후보를 만들 수 없습니다")
         weight_json = self._load_weight_params() if sel_method == 'mahalanobis' else None
         self.weights_applied = bool(weight_json and 'best_params' in weight_json)
         # 수정 시각은 배포나 복사로 같아질 수 있으므로 후보를 정하는 코드의 내용도 키에 넣는다.
         sources = []
         for path in (_pred_py, _scorer_py, extremeness_scorer.__file__, occurrence_patterns.__file__,
-                     historical_filter_features.__file__, stage_rules.__file__, legacy_occurrence_patterns.__file__):
+                     historical_filter_features.__file__, stage_rules.__file__, legacy_occurrence_patterns.__file__,
+                     ball_bias.__file__, fast.__file__):
             with open(path, 'rb') as source:
                 sources.append(hashlib.sha256(source.read()).hexdigest())
         self._stages = stage_rules.in_force(train_until)
-        identity = json.dumps([history, weight_json, sources, self._stages], sort_keys=True)
+        self._made_from = self._inputs()
+        found = {int(r): int(numbers[6]) for r, numbers in self.db.get_numbers_with_bonus()}
+        bonus = [found.get(r, 0) for r, _ in history]
+        bias = ball_bias.measure([[*map(int, s.split(',')), extra] for (r, s), extra in zip(history, bonus)
+                                  if r >= ball_bias.FIRST])
+        filmed = broadcast_watch.measure(until=train_until)  # 방송에서 센 공의 색. 쌓인 회차가 없으면 조용하다.
+        ringing = [found['weights'] for found in (bias, filmed) if found['on']]
+        lean = sum(ringing) if ringing else None  # 번호마다의 무게(로그)
+        uneven = self._uneven_numbers(bias, filmed, lean)
+        identity = json.dumps([history, bonus, weight_json, sources, self._stages,
+                               None if lean is None else np.round(lean, 6).tolist()], sort_keys=True)
         wver = f"{wver}_{hashlib.sha256(identity.encode()).hexdigest()[:20]}"
-        cache_path = os.path.join(self._project_root(), self.cache_dir,
-                                  f"extremeness_pool_{sel_method}_{train_until}_{self.target_K}_w{wver}.npz")
+        # 드문 모습 방식은 개수 대신 선의 세기를 적는다.
+        _prefix = f"extremeness_pool_{sel_method}_{train_until}_{self._limit if rare else self.target_K}_w"
+        cache_path = os.path.join(self._project_root(), self.cache_dir, f"{_prefix}{wver}.npz")
         if not force and os.path.exists(cache_path):
             try:
                 data = np.load(cache_path)
                 self._pool_combos = data['combos']
                 self._pool_quality = data['quality']
                 self.logger.info(f"[극단풀] 캐시 로드: {cache_path} ({len(self._pool_combos):,}개)")
+                if rare:
+                    self.target_K = len(self._pool_combos)
+                    self._log_rare_diagnostics(json.loads(str(data['diagnostics'])))
+                    return self.target_K
                 _logfn = self._log_tail_diagnostics if sel_method == 'tail_group_max' \
                     else self._log_pool_diagnostics
                 # 하위호환: 구캐시(diagnostics 키 없음)는 기본 제거율만 출력.
@@ -274,15 +314,39 @@ class ExtremenessPoolPredictor:
 
         win_train = np.array(
             [sorted(int(x) for x in s.split(',')) for _, s in history], dtype=np.int16)
-        combos = ExtremenessScorer.all_combinations()
+        combos = None if rare else ExtremenessScorer.all_combinations()
 
-        if sel_method == 'tail_group_max':
+        if rare:
+            lines = rare_patterns.Lines(win_train, bonus, self._limit)
+            pool, share = rare_patterns.common(lines)
+            pool_idx = np.arange(len(pool))
+            if self._stages:
+                pool_idx = pool_idx[~self._stage_blocked(pool)]
+            kept = len(pool_idx)
+            if lean is not None:
+                pool_idx = ball_bias.narrow(pool_idx, -share, pool, lean)
+                self.logger.info(f"[추첨기 버릇] 후보를 {len(pool_idx):,}개로 좁힘")
+            self._pool_combos, self._pool_quality = (pool, share) if len(pool_idx) == len(pool) else (pool[pool_idx], share[pool_idx])
+            self.target_K = len(pool_idx)
+            before = rare_patterns.Lines(win_train[:-1], bonus[:-1], rare_patterns.limit_at(train_until - 1))
+            table = rare_patterns.describe(lines, before)
+            diag = {
+                'method': 'rare', 'limit': self._limit, 'total': TOTAL_COMBINATIONS, 'keep': len(pool_idx), 'before_narrowing': kept,
+                'train_until': int(train_until), 'lines': table,
+                'never_seen_removed': sum(row['total'] for line in table for row in line['rows'] if row['gone'] and not row['wins']),
+                'patterns': self._pattern_table(self._pool_combos, None, None, win_train),
+            }
+            self._log_rare_diagnostics(diag)
+        elif sel_method == 'tail_group_max':
             # [2026-06-07 사용자 채택] 비모수 꼬리확률(화이트박스). 각 특징 역사 꼬리확률 기반.
             from src.core.tail_probability_scorer import TailProbabilityScorer
             scorer = TailProbabilityScorer(self.db, mode='group_max')
             scorer.fit(win_train)
             scores = scorer.score(combos).astype(np.float32)
             pool_idx, blocked = self._select_seen_pool(scores, combos, win_train)
+            if lean is not None:
+                pool_idx = ball_bias.narrow(pool_idx, scores, combos, lean)
+                self.logger.info(f"[추첨기 버릇] 후보를 {len(pool_idx):,}개로 좁힘")
             self._pool_combos = combos[pool_idx]
             self._pool_quality = (-scores[pool_idx]).astype(np.float32)
             diag = self._build_tail_diagnostics(scorer, scores, pool_idx, train_until)
@@ -300,6 +364,9 @@ class ExtremenessPoolPredictor:
             comp = scorer.score_components(combos)
             scores = comp['total']
             pool_idx, blocked = self._select_seen_pool(scores, combos, win_train)
+            if lean is not None:
+                pool_idx = ball_bias.narrow(pool_idx, scores, combos, lean)
+                self.logger.info(f"[추첨기 버릇] 후보를 {len(pool_idx):,}개로 좁힘")
             self._pool_combos = combos[pool_idx]
             self._pool_quality = (-scores[pool_idx]).astype(np.float32)
             # 진단 요약 생성(원본 scores 절대 수정 금지, 전체정렬 금지). 로그 + 캐시 저장.
@@ -318,6 +385,7 @@ class ExtremenessPoolPredictor:
                 except Exception as _he:
                     self.logger.debug(f"[극단풀-하이브리드] tail 설명 생략({_he})")
 
+        diag['uneven'] = uneven
         os.makedirs(os.path.dirname(cache_path), exist_ok=True)
         try:
             # 원자적 쓰기 (extremeness-pool-1): 임시파일에 쓴 뒤 os.replace로 교체.
@@ -327,14 +395,13 @@ class ExtremenessPoolPredictor:
             diag_str = json.dumps(diag, ensure_ascii=True)
             tmp_cache = cache_path + '.tmp'
             with open(tmp_cache, 'wb') as f:
-                # 압축하지 않는다. 9MB 가 15MB 로 늘지만 쓰기가 1초쯤, 다음 실행의 읽기가 0.1초쯤 빨라진다.
+                # 압축하지 않는다. 후보 798만 개에 80MB 쯤이고, 압축하면 쓰기와 다음 실행의 읽기가 느려진다.
                 np.savez(f, combos=self._pool_combos, quality=self._pool_quality, diagnostics=np.array(diag_str))
             os.replace(tmp_cache, cache_path)
             # [코드리뷰 2026-06-27 P2] 같은 (선택방식, 학습회차, K)의 옛 wver npz 정리.
             # 캐시키가 결정적이라 옛 wver는 절대 재로드되지 않지만 디스크에 영구 누적되므로
             # (실측 다수 누적), 새 캐시 저장 직후 동일 prefix의 구버전 파일을 제거한다.
             try:
-                _prefix = f"extremeness_pool_{sel_method}_{train_until}_{self.target_K}_w"
                 _cdir = os.path.dirname(cache_path)
                 for _old in glob.glob(os.path.join(_cdir, _prefix + "*.npz")):
                     if os.path.abspath(_old) != os.path.abspath(cache_path):
@@ -349,20 +416,60 @@ class ExtremenessPoolPredictor:
 
         return len(pool_idx)
 
-    def outdated(self, latest: int) -> bool:
-        """새 회차가 들어왔거나, 후보를 만든 뒤 단계 시험을 통과한 기준이 바뀌었으면 True."""
-        from src.core import stage_rules
+    def _log_rare_diagnostics(self, diag):
+        """드문 모습으로 지운 결과를 기록에 남긴다."""
+        kept, total, lines = diag['before_narrowing'], diag['total'], diag['lines']
+        drawn = [line for line in lines if line['cuts']]
+        self.logger.info(f"[드문 모습] {total:,}개 가운데 {total - kept:,}개({1 - kept / total:.1%})를 지우고 {kept:,}개를 남김 "
+                         f"({diag['train_until']}회까지의 기록으로 모습 {len(lines)}가지 가운데 {len(drawn)}가지에 저마다의 선을 그음)")
 
-        return self._train_until < latest or (
-            self._stages is not None and self._stages != stage_rules.in_force(self._train_until))
+        def text(line, cuts):
+            return f"{line['label']} {', '.join(cuts) or '선 없음'}"
+
+        self.logger.info("  - 많이 지운 선: " + " / ".join(
+            text(line, [f"{cut['text']}({cut['wins']}번, {cut['total']:,}개)" for cut in line['cuts']]) for line in drawn[:6]))
+        moved = [f"{text(line, line['before'])} -> {', '.join(cut['text'] for cut in line['cuts']) or '선 없음'}"
+                 for line in lines if line['before'] is not None]
+        self.logger.info(f"  - {diag['train_until']}회 추첨으로 바뀐 선 {len(moved)}가지" + "".join(f": {' / '.join(moved)}" for _ in moved[:1]))
+
+    def _uneven_numbers(self, bias, filmed, lean):
+        """번호 기록과 방송 영상의 감시값을 로그에 남기고, 울렸으면 나오는 정도가 가장 다른 번호 열 개를 [번호, 배율] 로 돌려준다."""
+        from src.core import broadcast_watch
+
+        self.logger.info(f"[추첨기 버릇] 감시값 {bias['value']:.1f}, 문턱 {bias['limit']:.1f} - {'울림' if bias['on'] else '조용함'}")
+        if filmed['value'] is not None:
+            self.logger.info(broadcast_watch.describe(filmed))
+        if lean is None:
+            return []
+        uneven = [[int(i) + 1, round(float(np.exp(lean[i])), 2)] for i in np.sort(np.argsort(-np.abs(lean), kind='stable')[:10])]
+        self.logger.warning("[추첨기 버릇] 울림. 지우고 남은 후보를 많이 나오는 번호 위주로 좁힙니다. 크게 다른 번호: " +
+                            ", ".join(f"{number}번 {ratio}배" for number, ratio in uneven))
+        return uneven
+
+    def _inputs(self):
+        """후보와 묶음을 정하는 재료의 지문: 당첨 기록, 몰림 모형, 방송 기록."""
+        from src.core import broadcast_watch, popularity
+
+        files = [os.stat(path).st_mtime_ns if os.path.exists(path) else 0 for path in (popularity.MODEL_PATH, broadcast_watch.PATH)]
+        return [row[:2] for row in self.db.get_all_numbers()], self.db.get_numbers_with_bonus(), files
+
+    def outdated(self, latest: int) -> bool:
+        """새 회차가 들어왔거나, 후보를 만든 뒤 당첨 기록, 몰림 모형, 방송 기록, 선의 세기, 통과한 단계가 바뀌었으면 True."""
+        from src.core import rare_patterns, stage_rules
+
+        return (
+            self._train_until < latest
+            or (self._made_from is not None and self._made_from != self._inputs())
+            or (self._limit is not None and self._limit != rare_patterns.limit_at(self._train_until))
+            or (self._stages is not None and self._stages != stage_rules.in_force(self._train_until))
+        )
 
     def _stage_blocked(self, tickets):
         """통과한 단계에 걸리는 조합이면 True."""
         from src.core import stage_rules
 
-        past = sorted(row for row in self.db.get_numbers_with_bonus() if int(row[0]) <= self._train_until)
-        numbers = np.array([row[1] for row in past], dtype=np.int64)
-        return stage_rules.blocked(tickets, self._stages, numbers[:, :6], numbers[:, 6])
+        _, draws, bonus = zip(*stage_rules.records(self.db, self._train_until))
+        return stage_rules.blocked(tickets, self._stages, draws, bonus)
 
     def _select_seen_pool(self, scores, combos, win_train):
         """덜 극단적인 순서로 K개를 고르되 역대 한 번도 없던 모습의 조합과 단계 시험을 통과한 기준에 걸리는 조합은 건너뛴다.
@@ -392,12 +499,19 @@ class ExtremenessPoolPredictor:
 
     @staticmethod
     def _pattern_table(combos, features, pool_idx, win_train):
-        """패턴 값마다 [역대 1등 횟수, 전체 조합 수, 후보에 남긴 수]. 화면 표시용이며 선택에는 쓰지 않는다."""
+        """패턴 값마다 [역대 1등 횟수, 전체 조합 수, 후보에 남긴 수]. 화면 표시용이며 선택에는 쓰지 않는다.
+
+        features 를 주지 않으면 combos 는 남긴 후보이고, 전체 조합 수는 고정 표(stage_value_counts.json)에서 읽는다.
+        """
         from src.core.occurrence_patterns import static_values
+        from src.core.stage_rules import load_counts
 
         shown = (('odd_count', '홀수 개수', '개'), ('max_consecutive', '이어진 번호 길이', '개'),
                  ('max_same_last_digit', '끝자리가 같은 번호', '개'), ('max_section_occupancy', '같은 색 공', '개'))
         past = static_values(win_train, [name for name, _, _ in shown])
+        everyone = None if features is not None else load_counts()
+        if everyone:
+            features = static_values(combos, [name for name, _, _ in shown])
         # 길이 1은 이어지거나 겹친 번호가 없다는 뜻이다.
         measured = [(name, label, np.asarray(features[name]), past[name],
                      ['없음' if v == 1 and name != 'odd_count' else f'{v}{unit}' for v in range(7)])
@@ -412,7 +526,11 @@ class ExtremenessPoolPredictor:
         table = []
         for name, label, values, wins, texts in measured:
             total, kept, won = ([int(np.count_nonzero(v == i)) for i in range(len(texts))]
-                                for v in (values, values[pool_idx], wins))
+                                for v in (values, values if everyone else values[pool_idx], wins))
+            if everyone:
+                total = [0] * len(texts)
+                for value, count in everyone[name].items():
+                    total[section[int(value)] if name == 'sum' else int(value)] += count
             table.append({'name': name, 'label': label, 'rows': [
                 {'value': texts[i], 'wins': won[i], 'total': total[i], 'kept': kept[i]}
                 for i in range(len(texts)) if total[i]]})
@@ -778,14 +896,21 @@ class ExtremenessPoolPredictor:
         pc = self._pool_combos
         if not hasattr(tickets, "__len__"):
             tickets = list(tickets)
-        q_sorted = np.sort(q)
-        n = len(q_sorted)
+        n = len(q)
+        # 몇 장이면 줄을 세우지 않고 센다. 후보 800만 개를 줄 세우면 부를 때마다 0.7초가 든다.
+        q_sorted = np.sort(q) if len(tickets) > 7 else None
 
         def scan(arr):
-            match = np.where((pc == arr).all(axis=1))[0]
-            if len(match):
-                return float(np.searchsorted(q_sorted, q[match[0]]) / max(n, 1))
-            return 0.5
+            if arr.shape == (6,):  # 첫 번호가 같은 줄만 남기고 다음 번호를 본다. 여섯 칸을 한꺼번에 견주면 여덟 배 걸린다.
+                match = np.flatnonzero(pc[:, 0] == arr[0])
+                for column in range(1, 6):
+                    match = match[pc[match, column] == arr[column]]
+            else:
+                match = np.where((pc == arr).all(axis=1))[0]
+            if not len(match):
+                return 0.5
+            below = np.count_nonzero(q < q[match[0]]) if q_sorted is None else np.searchsorted(q_sorted, q[match[0]])
+            return float(below / max(n, 1))
 
         pool_ranks = self._lexicographic_ticket_ranks(pc) if len(tickets) > 7 else None
         if pool_ranks is None:
@@ -818,32 +943,6 @@ class ExtremenessPoolPredictor:
             out[np.asarray(ticket_indices)[found]] = np.searchsorted(q_sorted, np.asarray(q)[pool_indices]) / max(n, 1)
         return out.tolist()
 
-    def _quiet_pool(self):
-        """사람들이 덜 사는 후보와 그 선택 점수.
-
-        당첨 확률은 어느 후보나 같고, 덜 사는 조합은 1등일 때 당첨금을 덜 나눠 갖는다. 후보를 좁히기만 하면
-        선택기가 그 안에서 다시 가장 평범한(사람들도 많이 사는) 조합을 골라 이득이 줄어들므로 점수에도 섞는다.
-        """
-        from src.core import popularity
-
-        pool, quality = self._pool_combos, self._pool_quality
-        size = max(int(len(pool) * self.QUIET_SHARE), self.SPREAD_CANDIDATES)
-        if len(pool) <= size:
-            return pool, quality
-        if self._quiet is None or self._quiet[0] is not pool:
-            model = popularity.load_model(cutoff=self._train_until)
-            if model is None:
-                return pool, quality
-            crowd = popularity.crowding(pool, model)
-            keep = np.sort(np.argpartition(crowd, size - 1)[:size])
-
-            def standard(values):
-                return (values - values.mean()) / (values.std() or 1)
-
-            self._quiet = pool, pool[keep], standard(quality[keep]) - self.QUIET_WEIGHT * standard(crowd[keep])
-            self.logger.info(f"[극단풀] 덜 몰리는 후보 {size:,}개에서 고름 (몰림 평균 {crowd.mean():.3f} -> {crowd[keep].mean():.3f})")
-        return self._quiet[1:]
-
     def bundle(self, count: int, include=(), seed=None) -> List[Dict]:
         """한 사람이 살 count장: 하나라도 5등 이상일 확률이 가장 높게 서로 덜 겹치고, 같은 조건이면 덜 몰린다.
 
@@ -853,22 +952,30 @@ class ExtremenessPoolPredictor:
         from src.core import popularity
         from src.core.diversity_selector import least_shared
 
-        if self._bundle_pool is None:
+        if self._bundle_pool is None or self._bundle_pool[2] is not self._pool_combos:
             model = popularity.load_model(cutoff=self._train_until)
             if model is None:
                 raise RuntimeError("몰림 모형이 없어 묶음을 고를 수 없습니다")
-            order = np.argsort(self._pool_quality, kind='stable')
-            typical = order[len(order) // 2:]
-            pool = self._pool_combos[typical]
-            self._bundle_pool = pool, popularity.crowding(pool, model), np.arange(len(order) // 2, len(order)) / len(order)
-        pool, crowd, typicality = self._bundle_pool
-        found = np.flatnonzero(np.all([(pool == number).any(axis=1) for number in include], axis=0)) \
-            if include else np.arange(len(pool))
-        if len(found) < count:
-            return []
-        size = max(int(len(found) * self.BUNDLE_SHARE), 40 * count)
-        if size < len(found):
-            found = found[np.argpartition(crowd[found], size - 1)[:size]]
+            ranked = np.sort(self._pool_quality)
+            self._bundle_pool = (popularity.crowding(self._pool_combos, model),
+                                 np.searchsorted(ranked, self._pool_quality) / len(ranked), self._pool_combos, {})
+        crowd, typicality, pool, ready = self._bundle_pool
+        found = None if include else ready.get(count)  # 번호를 정하지 않으면 늘 같으므로 한 번만 추린다.
+        if found is None:
+            # 정한 번호부터 찾는다. 전형성으로 반을 먼저 버리면 후보가 있는데도 모자란다고 답하게 된다.
+            found = np.arange(len(pool))
+            for number in include:
+                found = found[(pool[found] == number).any(axis=1)]
+            if len(found) < count:
+                return []
+            least = 40 * count
+            drop = max(min(len(found) // 2, len(found) - least), 0)
+            found = found[typicality[found] >= np.partition(typicality[found], drop)[drop]]  # 값이 같은 조합은 함께 넣는다
+            size = max(int(len(found) * self.BUNDLE_SHARE), least)
+            if size < len(found):
+                found = found[np.argpartition(crowd[found], size - 1)[:size]]
+            if not include:
+                ready[count] = found
         generator = np.random.default_rng(seed)
         few = len(found) <= 5000
         if not few:  # 매번 다른 일부만 보면 빠르고, 여러 방문자가 같은 조합을 받는 일도 줄어든다.
@@ -885,22 +992,17 @@ class ExtremenessPoolPredictor:
                 prior_tickets=None) -> List[Dict]:
         """최종 num_sets개 예측 생성. 반환: [{'numbers','confidence','source'}, ...]
 
-        7장 이하에서는 현재 배치의 정확한 3개+/4개+ 적중 확률을 portfolio_probability에
-        포함한다. 이는 균등 추첨 가정에서의 배치 사건 확률이며, confidence(전형성)와 구분한다.
-        원래 후보가 겹치면 같은 예산의 비중첩 대안과 비교하되 실제 3개+ 적중 확률이 높을 때만 교체한다.
+        이미 나간 표들이 덮지 못한 추첨을 가장 많이 새로 덮는 표를 고른다(diversity_selector.widest). 한 번에 고른 표끼리는
+        번호가 겹치지 않는다. 7장 이하에서는 이 표들의 정확한 3개+/4개+ 적중 확률을 portfolio_probability 에 넣는다.
+        균등 추첨을 가정한 값이며 confidence(전형성)와 다르다.
 
         Args:
-            prior_tickets: 이 회차에 '이미 발행한' 조합들(list of 6-number sequences).
-                해당 조합을 재발행하지 않고 그 조합들이 덮은 3-번호 묶음을 피해 선택한다(전역 커버).
-                None이면 기존 동작과 완전히 동일(배치 5장 내부 최적화만).
-
-        NOTE (2026-08-06): 30분마다 별도 프로세스로 5장씩 뽑는 운영에서, 각 호출이 백지
-        상태로 시작해 같은 영역을 반복 발행했다(498장 누적 트리플 커버 47.8%로 풀 무작위
-        67.5%보다도 나빴다). 과거 실험의 트리플 커버 개선은 당첨확률 개선을 의미하지 않는다.
-        환경변수 LOTTO_GLOBAL_COVER=0 은 트리플 신규성만 끄며, 기발행 조합 재선택은 항상 막는다.
+            prior_tickets: 이 회차에 이미 발행한 조합들. 다시 내지 않고, 그 조합들이 덮은 추첨을 피한다.
+                LOTTO_GLOBAL_COVER=0 이면 다시 내지 않기만 한다.
         """
-        from src.core.diversity_selector import (
-            FrequencyAnalyzer, DiversitySelector, combo_triples, shared_win_cost)
+        from src.core import popularity
+        from src.core.diversity_selector import DiversitySelector, FrequencyAnalyzer, widest
+        from src.core.prize_probability import portfolio_probability
 
         if isinstance(num_sets, bool) or not isinstance(num_sets, (int, np.integer)) or num_sets < 0:
             raise ValueError("num_sets must be a nonnegative integer")
@@ -918,47 +1020,43 @@ class ExtremenessPoolPredictor:
         weights = fa.compute_weights(until_round=self._train_until, spread=self.spread,
                                      ml_signal=ml_sig, ml_beta=ml_beta if ml_sig is not None else 0.0)
 
-        # 중복 배제는 트리플 커버가 포화되거나 비활성화되어도 필요하다.
-        issued = set()
-        invalid_prior = 0
+        issued, broken = set(), 0
         for ticket in (() if prior_tickets is None else prior_tickets):
             try:
                 issued.add(DiversitySelector._canonical_ticket(ticket))
             except (TypeError, ValueError, OverflowError):
-                invalid_prior += 1
-        if invalid_prior:
-            self.logger.warning(f"[극단풀] 손상된 기발행 조합 {invalid_prior}건 제외")
+                broken += 1
+        if broken:
+            self.logger.warning(f"[극단풀] 손상된 기발행 조합 {broken}건 제외")
 
-        # 전역 커버(이미 발행한 조합이 덮은 트리플을 피하기). 킬 스위치: LOTTO_GLOBAL_COVER=0
-        prior_triples = reserve = None
-        if issued and os.environ.get('LOTTO_GLOBAL_COVER', '1') != '0':
-            prior_triples = set()
-            for ticket in issued:
-                prior_triples.update(combo_triples(ticket))
-            self.logger.info(f"[극단풀] 전역 커버 적용: 기발행 {len(issued)}장이 덮은 "
-                             f"3번호묶음 {len(prior_triples):,}개(전체 14,190) 회피")
+        def standard(values):
+            return (values - values.mean()) / (values.std() or 1)
 
-        pool, quality = self._quiet_pool()
-        size = self.SPREAD_CANDIDATES
-        if len(pool) > size:
-            # 후보 전체에서 덜 겹치는 것을 고르면 발행이 쌓인 뒤에는 seed 와 상관없이 같은 5장이 나온다(실제 455장 뒤 10번 모두 같았다).
-            # 화면 서버와 매시 작업은 기록이 따로라 서로 같은 번호를 내게 되므로, 매번 다른 일부에서 고른다.
-            generator = np.random.default_rng(seed)
-            some = np.sort(generator.choice(len(pool), max(size, int(len(pool) * self.DRAW_SHARE)), replace=False))
-            pool, quality, cost = pool[some], quality[some], generator.random(len(some))
-            if prior_triples is not None:
-                cost += shared_win_cost(pool, sorted(issued))
-            nearest = np.sort(np.argpartition(cost, size - 1)[:size])
-            # 덜 겹치는 후보는 적게 나간 번호 몇 개에 쏠려(실제 455장 뒤 93%) 서로 안 겹치는 5장이 그 안에 없을 수 있다.
-            # 그때 모자란 장을 채울 수 있게 뽑은 후보를 모두 넘긴다.
-            reserve = pool, quality, cost
-            pool, quality = pool[nearest], quality[nearest]
+        def codes(combos):
+            return np.bitwise_or.reduce(np.int64(1) << np.asarray(combos, np.int64).reshape(-1, 6), axis=1)
 
-        selector = DiversitySelector(number_weights=weights)
-        tickets, portfolio_summary = selector.select_prize_portfolio(
-            pool, num_tickets=num_sets, reserve=reserve, quality=quality,
-            candidate_sample=self.SPREAD_CANDIDATES, seed=seed, prior_triples=prior_triples, excluded_tickets=issued,
-        )
+        pool, quality = self._pool_combos, self._pool_quality
+        size = min(max(int(len(pool) * self.DRAW_SHARE), self.DRAW_LEAST), self.DRAW_MOST)
+        # 뽑은 차례 그대로 둔다. 새로 덮는 수가 같으면 앞의 것을 고르므로, 번호 순으로 세우면 첫 표가 늘 1, 2, 3 으로 시작한다.
+        some = np.random.default_rng(seed).permutation(len(pool)) if len(pool) <= size \
+            else np.random.default_rng(seed).choice(len(pool), size, replace=False)
+        pool, quality = pool[some], quality[some]
+        fresh = ~np.isin(codes(pool), codes(sorted(issued)))
+        pool, quality = pool[fresh], quality[fresh]
+        model = popularity.load_model(cutoff=self._train_until)
+        power = self.QUIET_POWER * min((len(issued) + self.QUIET_START) / self.QUIET_FROM, 1)
+        cost = popularity.crowding(pool, model).astype(float) ** power if model and len(pool) else np.ones(len(pool))
+        rank = np.searchsorted(np.sort(quality), quality)
+        like = standard(weights[pool.astype(np.int64) - 1].mean(axis=1)) + self.COMMON * standard(rank) if len(pool) else rank
+        avoid = sorted(issued) if os.environ.get('LOTTO_GLOBAL_COVER', '1') != '0' else []
+        tickets = [tuple(sorted(map(int, pool[i]))) for i in widest(pool, cost, like, avoid, num_sets, self.KEEP)]
+        portfolio_summary = None
+        if tickets and num_sets <= 7:
+            portfolio_summary = {
+                **portfolio_probability(tickets), 'scope': 'current_batch',
+                'objective': 'at_least_one_ticket_with_three_or_more_matches', 'selection': 'widest_new_coverage',
+                'four_plus': portfolio_probability(tickets, min_matches=4),
+            }
         rep = DiversitySelector.coverage_report(tickets)
 
         # [2026-06-05] 정직한 per-set 점수: 모든 세트를 0.5(50%)로 고정하던 것을 '전형성 점수'로 교체.
@@ -970,7 +1068,9 @@ class ExtremenessPoolPredictor:
         #   (대시보드 툴팁 / main.py 백테스트 요약)에서 부착된다.
         typ = self._ticket_typicality(tickets)
 
-        src = f"ExtremePool-Diversity(K={self.target_K//1000}K, cover={rep['unique_numbers']}/45)"
+        # 앞 이름은 지난 기록과 화면이 함께 쓰므로 그대로 두고, 지우는 방식만 뒤에 적는다.
+        way = ', rare' if self.scoring_method == 'rare' else ''
+        src = f"ExtremePool-Diversity(K={len(self._pool_combos)//1000}K, cover={rep['unique_numbers']}/45{way})"
         out = []
         for t, ty in zip(tickets, typ):
             prediction = {

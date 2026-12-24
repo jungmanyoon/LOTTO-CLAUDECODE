@@ -1,14 +1,16 @@
-"""역대 0회 모습 제거와, 발행분끼리 같은 추첨에 몰리지 않게 고르는 순위의 시험."""
+"""역대 0회 모습 제거와, 이미 낸 표가 덮지 못한 추첨을 새로 덮는 표 고르기의 시험."""
 import os
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from src.core.diversity_selector import DiversitySelector, fill_disjoint, shared_win_cost
+from src.core import diversity_selector
+from src.core.diversity_selector import widest
 from src.core.extremeness_pool_predictor import ExtremenessPoolPredictor
 from src.core.extremeness_scorer import ExtremenessScorer
 from src.core.occurrence_patterns import never_seen
+from src.core.stage_rules import neighbours
 
 
 def random_tickets(count, seed):
@@ -25,21 +27,71 @@ def test_never_seen_covers_new_counts_new_extremes_and_repeated_winners():
         never_seen(checked, [])
 
 
-def test_shared_win_cost_counts_draws_where_both_tickets_match_four():
+def fresh_draws(ticket, issued):
+    """ticket 이 4개 이상 맞는 추첨 가운데 issued 의 어느 표도 4개 이상 맞지 않는 것의 수. 814만 추첨을 모두 본다."""
     draws = ExtremenessScorer.all_combinations()
-    base = [1, 2, 3, 4, 5, 6]
-    others = [[1, 7, 8, 9, 10, 11], [1, 2, 7, 8, 9, 10], [1, 2, 3, 7, 8, 9], [1, 2, 3, 4, 7, 8],
-              [1, 2, 3, 4, 5, 7]]
-    member = np.zeros(46, dtype=np.int8)
-    member[base] = 1
-    base_wins = member[draws].sum(axis=1) >= 4
-    for other in others:
-        member = np.zeros(46, dtype=np.int8)
-        member[other] = 1
-        assert shared_win_cost(np.array([other]), [base])[0] == (base_wins & (member[draws].sum(axis=1) >= 4)).sum()
-    assert shared_win_cost(np.array(others), [base, base]).tolist() == [
-        2 * v for v in shared_win_cost(np.array(others), [base]).tolist()]
-    assert shared_win_cost(np.array(others), []).tolist() == [0] * 5
+    wins = lambda numbers: np.isin(np.arange(46), numbers).astype(np.int8)[draws].sum(axis=1) >= 4
+    open_draws = wins(ticket)
+    for other in issued:
+        open_draws &= ~wins(other)
+    return int(open_draws.sum())
+
+
+@pytest.fixture(params=["native", "numpy"])
+def engine(request, monkeypatch):
+    if request.param == "numpy":
+        monkeypatch.setattr(diversity_selector.fast, "native", None)
+    elif diversity_selector.fast.native is None:
+        pytest.skip("이 컴퓨터에 맞는 빠른 파일이 없다")
+
+
+def test_the_ticket_that_covers_the_most_new_draws_is_chosen(engine):
+    issued = [[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6], [1, 2, 3, 7, 8, 9], [10, 20, 30, 40, 41, 45]]
+    rows = [[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 7], [1, 2, 3, 4, 7, 8], [1, 2, 3, 10, 20, 30], [1, 2, 10, 20, 30, 40], [1, 7, 13, 20, 30, 40]]
+    fresh = [fresh_draws(row, issued) for row in rows]
+    assert fresh[0] == 0 and max(fresh) < 11_350  # 한 장은 번호가 4개 이상 같은 추첨 11,350개를 덮는다.
+    flat, free, cost = np.zeros(6), [[11, 12, 13, 14, 15, 16]], np.ones(6)
+    for left in range(6, 1, -1):  # 고른 것을 아주 비싸게 매겨 빼 가면 새로 덮는 수가 많은 차례로 나온다.
+        found = widest(rows, cost, flat, issued, 1, 1)[0]
+        assert cost[found] == 1 and fresh[found] == sorted(fresh)[left - 1]
+        cost[found] = 1e9
+    # 몰림으로 나눈 값이 큰 것을 고른다.
+    cost = np.array(fresh) / 1000 + 0.001
+    cost[2] *= 0.9
+    assert widest(rows, cost, flat, issued, 1, 1) == [2]
+    assert widest(free + rows, np.ones(7), np.zeros(7), [], 1, 1) == [0]
+
+
+def test_among_the_widest_tickets_the_preferred_one_wins(engine):
+    rows, like = random_tickets(3000, 11), np.random.default_rng(12).random(3000)
+    issued = random_tickets(300, 13)
+    first = widest(rows, np.ones(3000), np.zeros(3000), issued, 1, 1)
+    assert widest(rows, np.ones(3000), like, issued, 1, 3000) == [int(like.argmax())]
+    best = widest(rows, np.ones(3000), like, issued, 1, 25)[0]
+    values = [fresh_draws(rows[i], []) for i in (best, first[0])]
+    assert values == [11_350, 11_350] and like[best] > np.median(like)
+
+
+def test_a_batch_shares_no_number_until_it_has_to(engine):
+    rows = random_tickets(4000, 14)
+    chosen = widest(rows, np.ones(4000), np.zeros(4000), random_tickets(200, 15), 5, 10)
+    assert len(np.unique(rows[chosen])) == 30
+    few = [[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 7], [7, 8, 9, 10, 11, 12]]
+    picked = widest(few, np.ones(3), np.arange(3.0), [], 5, 3)
+    assert picked[:2] in ([2, 0], [2, 1]) and sorted(picked) == [0, 1, 2]  # 안 겹치는 것이 없으면 겹치는 것도 낸다.
+    assert widest(np.zeros((0, 6)), [], [], [], 5, 3) == []
+
+
+@pytest.mark.parametrize("count", [0, 40, 1500])
+def test_rust_and_numpy_choose_the_same_tickets(count, monkeypatch):
+    if diversity_selector.fast.native is None:
+        pytest.skip("이 컴퓨터에 맞는 빠른 파일이 없다")
+    generator = np.random.default_rng(count)
+    rows, issued = random_tickets(20_000, 16), random_tickets(count, 17)
+    cost, like = generator.random(20_000) + 0.7, generator.random(20_000)
+    quick = widest(rows, cost, like, issued, 8, 10)
+    monkeypatch.setattr(diversity_selector.fast, "native", None)
+    assert widest(rows, cost, like, issued, 8, 10) == quick and len(set(quick)) == 8
 
 
 def test_pool_skips_never_seen_tickets_and_refills_to_the_requested_size():
@@ -60,22 +112,24 @@ def test_pool_skips_never_seen_tickets_and_refills_to_the_requested_size():
 @pytest.fixture
 def predictor(monkeypatch):
     monkeypatch.delenv("LOTTO_GLOBAL_COVER", raising=False)
-    monkeypatch.setattr(ExtremenessPoolPredictor, "SPREAD_CANDIDATES", 600)
-    monkeypatch.setattr("src.core.popularity.load_model", lambda cutoff: None)  # 몰림으로 좁히기는 따로 시험한다.
+    monkeypatch.setattr("src.core.popularity.load_model", lambda cutoff: None)  # 몰림은 따로 시험한다.
     result = ExtremenessPoolPredictor(SimpleNamespace(get_all_numbers=lambda: []), target_K=20000)
-    result._pool_combos = np.unique(random_tickets(20000, 3), axis=0).astype(np.int8)
-    result._pool_quality = np.zeros(len(result._pool_combos), dtype=np.float32)
+    result._pool_combos = np.unique(random_tickets(40000, 3), axis=0).astype(np.int8)
+    result._pool_quality = np.random.default_rng(4).random(len(result._pool_combos)).astype(np.float32)
     return result
 
 
 def test_issued_tickets_steer_the_next_batch_to_uncovered_draws(predictor, monkeypatch):
-    issued = predictor._pool_combos[:600].tolist()
-    chosen = np.array([p["numbers"] for p in predictor.predict(prior_tickets=issued, seed=1)])
-    assert len(np.unique(chosen)) == 30 and not {tuple(t) for t in chosen} & {tuple(t) for t in issued}
+    issued = predictor._pool_combos[::60].tolist()
+    draw = lambda: [tuple(p["numbers"]) for p in predictor.predict(prior_tickets=issued, seed=1)]
+    chosen = draw()
+    assert len({n for t in chosen for n in t}) == 30 and not set(chosen) & {tuple(t) for t in issued}
     monkeypatch.setenv("LOTTO_GLOBAL_COVER", "0")
-    ignored = np.array([p["numbers"] for p in predictor.predict(prior_tickets=issued, seed=1)])
-    limit = np.quantile(shared_win_cost(predictor._pool_combos, issued), 0.3)
-    assert shared_win_cost(chosen, issued).max() <= limit < shared_win_cost(ignored, issued).mean()
+    ignored = draw()
+    assert not set(ignored) & {tuple(t) for t in issued}  # 끄더라도 이미 낸 표를 다시 내지는 않는다.
+    covered = np.unique(np.concatenate([np.concatenate(neighbours(t)) for t in issued]))
+    fresh = [np.mean([(~np.isin(np.concatenate(neighbours(t)), covered)).sum() for t in batch]) for batch in (chosen, ignored)]
+    assert fresh[0] > 1.05 * fresh[1]
 
 
 @pytest.mark.parametrize("count", [0, 600])
@@ -85,32 +139,31 @@ def test_every_seed_draws_another_part_of_the_pool(predictor, count):
     draw = lambda seed: [tuple(p["numbers"]) for p in predictor.predict(prior_tickets=issued, seed=seed)]
     batches = [draw(seed) for seed in range(6)]
     assert all(len({n for t in batch for n in t}) == 30 for batch in batches)
-    assert len({t for batch in batches for t in batch}) >= 25 and draw(3) == batches[3]
+    assert len({t for batch in batches for t in batch}) >= 20 and draw(3) == batches[3]  # 여기서는 후보의 절반씩 뽑아 본다.
 
 
-def test_batch_stays_disjoint_when_the_nearest_candidates_share_a_number(predictor, monkeypatch):
-    """덜 겹치는 후보가 적게 나간 번호 하나에 쏠려도, 모자란 장을 후보 전체에서 채워 5장이 서로 안 겹친다."""
-    monkeypatch.setattr(ExtremenessPoolPredictor, "SPREAD_CANDIDATES", 60)
-    issued = [t for t in random_tickets(4000, 5).tolist() if 45 not in t]
-    nearest = np.argsort(shared_win_cost(predictor._pool_combos, issued), kind="stable")[:60]
-    assert (predictor._pool_combos[nearest] == 45).any(axis=1).all()
-    batch = predictor.predict(prior_tickets=issued, seed=1)
-    chosen = np.array([p["numbers"] for p in batch])
-    assert chosen.shape == (5, 6) and len(np.unique(chosen)) == 30
-    assert not {tuple(t) for t in chosen} & {tuple(t) for t in issued}
-    assert batch[0]["portfolio_probability"]["improvement_vs_previous"] > 0
+def test_the_first_tickets_of_a_draw_are_not_stuck_to_small_numbers(predictor):
+    """이미 낸 표가 없으면 새로 덮는 수가 모두 같다. 그때 번호 순으로 고르면 첫 표가 늘 1, 2, 3 으로 시작한다."""
+    first = np.array([predictor.predict(seed=seed)[0]["numbers"] for seed in range(20)])
+    assert first[:, 0].mean() > 3 and (first[:, 2] <= 5).mean() < 0.3 and len(np.unique(first, axis=0)) > 10
 
 
-def test_filling_takes_the_best_free_ticket_that_is_not_issued():
-    pool = np.array([[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12], [13, 14, 15, 16, 17, 18], [1, 19, 20, 21, 22, 23]])
-    first, best, other = tuple(range(1, 7)), tuple(range(7, 13)), tuple(range(13, 19))
-    quality, cost = np.array([0, 5, 1, 9]), np.zeros(4)
-    assert fill_disjoint([first, (6, 7, 8, 9, 10, 11)], 2, pool, quality, cost) == [first, best]
-    assert fill_disjoint([first], 2, pool, quality, cost, excluded={best}) == [first, other]
-    assert fill_disjoint([first], 5, pool, quality, cost) == [first, best, other]  # 더 없으면 모자란 채로 둔다.
-    issued = [(7, 8, 9, 10, 11, n) for n in range(19, 46)] * 4  # 가장 덜 겹치는 100개가 모두 이미 나갔어도 그다음을 찾는다.
-    many = np.array([*issued, other])
-    assert fill_disjoint([first], 2, many, np.zeros(109), np.arange(109), excluded=set(issued)) == [first, other]
+def test_tickets_close_to_rare_patterns_are_put_off(predictor):
+    ranked = np.sort(predictor._pool_quality)
+    quality = dict(zip(map(tuple, predictor._pool_combos.tolist()), predictor._pool_quality))
+    issued = []
+    for seed in range(12):
+        issued += [tuple(p["numbers"]) for p in predictor.predict(prior_tickets=issued, seed=seed)]
+    places = np.searchsorted(ranked, [quality[t] for t in issued]) / len(ranked)
+    assert len(set(issued)) == 60 and places.mean() > 0.65 and (places < 0.2).mean() < 0.1
+
+
+def test_a_large_request_is_filled_and_an_exhausted_pool_gives_what_is_left(predictor):
+    assert len({tuple(p["numbers"]) for p in predictor.predict(num_sets=250, seed=1)}) == 250
+    predictor._pool_combos, predictor._pool_quality = predictor._pool_combos[:8], predictor._pool_quality[:8]
+    left = predictor.predict(prior_tickets=predictor._pool_combos[:6].tolist(), seed=1)
+    assert sorted(tuple(p["numbers"]) for p in left) == sorted(map(tuple, predictor._pool_combos[6:].tolist()))
+    assert predictor.predict(prior_tickets=predictor._pool_combos.tolist(), seed=1) == []
 
 
 def curve_hits(monkeypatch, winners, combos, score, size):
@@ -142,8 +195,10 @@ def test_pool_cache_is_not_reused_after_the_selection_code_changes(monkeypatch, 
     from src.core import occurrence_patterns
 
     rows = [(i + 1, ",".join(map(str, t)), 45) for i, t in enumerate(random_tickets(400, 1).tolist())]
-    predictor = ExtremenessPoolPredictor(SimpleNamespace(get_all_numbers=lambda: rows), target_K=50,
-                                         cache_dir=str(tmp_path / "cache"))
+    with_bonus = [(r, (*map(int, text.split(",")), bonus)) for r, text, bonus in rows]
+    predictor = ExtremenessPoolPredictor(
+        SimpleNamespace(get_all_numbers=lambda: rows, get_numbers_with_bonus=lambda: with_bonus), target_K=50,
+        cache_dir=str(tmp_path / "cache"))
     monkeypatch.setattr(ExtremenessScorer, "all_combinations", classmethod(lambda cls: random_tickets(3000, 5)))
     source = tmp_path / "rules.py"
     source.write_text("a = 1")

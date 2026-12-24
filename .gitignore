@@ -172,3 +172,10 @@ test_performance_report.json
 filter_performance_report.json
 bayesian_beliefs.json
 fractal_analysis.json
+
+# Rust 로 미리 지은 파일(윈도우용, 리눅스용)은 서버가 그대로 쓰므로 저장소에 둔다
+!src/native/bin/lotto_fast.pyd
+!src/native/bin/lotto_fast.abi3.so
+src/native/target/
+# 사람이 직접 저장한 방송 영상(watch_broadcast.py)
+data/broadcast/

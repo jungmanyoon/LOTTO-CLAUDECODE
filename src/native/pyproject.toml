@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "lotto_fast"
+version = "1.2.0"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.20"]
+
+[tool.maturin]
+module-name = "lotto_fast"
+locked = true
+strip = true

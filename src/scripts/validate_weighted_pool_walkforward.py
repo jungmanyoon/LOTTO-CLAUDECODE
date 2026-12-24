@@ -63,7 +63,7 @@ def _build_weighted_scorer(db, win_train, weight_json):
     재현 정확성을 위해 production 어댑터의 _build_scorer 를 그대로 쓴 뒤
     fit + cov_inv = S@cov_inv@S 를 동일 순서로 적용한다.
     """
-    epp = ExtremenessPoolPredictor(db)
+    epp = ExtremenessPoolPredictor(db, scoring_method='hybrid')
     scorer, weighted = epp._build_scorer(weight_json)
     scorer.fit(win_train)
     if weighted and getattr(scorer, '_feature_scale', None) is not None:
@@ -82,7 +82,7 @@ def run(db, k_list, folds=5, window=150, log=print):
         return None
 
     # 가중치 로드 (build_pool 과 동일 경로)
-    epp = ExtremenessPoolPredictor(db)
+    epp = ExtremenessPoolPredictor(db, scoring_method='hybrid')
     weight_json = epp._load_weight_params()
     if not (weight_json and 'best_params' in weight_json):
         log('[A/B][경고] extremeness_weights.json best_params 없음 -> 가중=무가중(no-op 자명)')

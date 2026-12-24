@@ -118,7 +118,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           # 상태 유지에 필요한 것만: 당첨번호 DB + 예측 결과(작음). 나머지 캐시는 .gitignore.
           git add -f data/lotto_numbers.db data/predictions/
-          for path in data/ml_signal.json configs/extremeness_pool_policy.json configs/extremeness_weights.json configs/popularity_model.json data/stage_rules.json; do
+          for path in data/ml_signal.json configs/extremeness_pool_policy.json configs/extremeness_weights.json configs/popularity_model.json data/stage_rules.json data/rare_patterns.json; do
             if [ -f "$path" ]; then git add -f -- "$path"; fi
           done
           if git diff --cached --quiet; then
@@ -128,8 +128,15 @@ jobs:
             # [2026-12-11] 커밋 충돌 방지 (2/2). 예전에는 rebase 실패를 숨기고(2>/dev/null || true)
             # rebase가 멈춘 상태에서 push해 exit 128로 끝났다. 이제 실패하면 rebase를 되돌리고
             # 최대 3회 다시 시도하며, 그래도 안 되면 원인을 알 수 있는 오류를 남긴다.
+            # 결과만 받는 작업(latest-result)이 같은 회차 번호를 먼저 올렸으면 lotto_numbers.db 가 부딪친다.
+            # 이 작업의 DB 에는 그 번호와 통계가 모두 있으므로 이쪽 것을 쓴다. 다른 파일이 부딪치면 그대로 실패시킨다.
+            pull() {
+              git pull --rebase --autostash && return 0
+              [ "$(git diff --name-only --diff-filter=U)" = "data/lotto_numbers.db" ] || return 1
+              git checkout --theirs -- data/lotto_numbers.db && git add -f data/lotto_numbers.db && GIT_EDITOR=true git rebase --continue
+            }
             for i in 1 2 3; do
-              if git pull --rebase --autostash && git push; then
+              if pull && git push; then
                 echo "push 성공"
                 exit 0
               fi

@@ -16,6 +16,7 @@ def scored(tmp_path, monkeypatch):
     from src.automation.auto_scheduler import AutoScheduler
 
     monkeypatch.setenv("LOTTO_POOL_MODE", "score")
+    monkeypatch.setenv("LOTTO_SCORING_METHOD", "hybrid")  # 후보 수 K 를 다시 고르는 예전 점수 방식
     monkeypatch.setattr(sel, "_project_root", lambda: str(tmp_path))
     db = SimpleNamespace(get_latest_round=lambda: 20, get_last_round=lambda: 20)
     old = {"round": 19, "effective_target_K": 12345}

@@ -283,7 +283,7 @@ def test_reset_state_targets_models_and_spares_optuna():
 # B2-note: 백테스트 K=None -> 정책 effective_target_K 상속(production 정합)
 # ----------------------------------------------------------------------
 @pytest.mark.unit
-def test_backtest_k_none_inherits_policy(db):
+def test_backtest_k_none_inherits_policy(db, monkeypatch):
     """run_pool_selection_backtest(K=None)이 정책 effective_target_K를 상속하는지 확인.
 
     무거운 8.14M 채점을 피하기 위해 ExtremenessPoolPredictor의 _resolve_target_k 경로만
@@ -294,7 +294,8 @@ def test_backtest_k_none_inherits_policy(db):
     pol = sel.load_policy()
     expected_k = int(pol['effective_target_K']) if pol and pol.get('effective_target_K') else 1_500_000
 
-    # backtest가 K=None일 때 쓰는 것과 동일 경로
+    # backtest가 K=None일 때 쓰는 것과 동일 경로 (예전 점수 방식. 기본인 드문 모습 방식은 K 를 쓰지 않는다)
+    monkeypatch.setenv("LOTTO_SCORING_METHOD", "hybrid")
     resolved = ExtremenessPoolPredictor(db).target_K
     assert resolved == expected_k, \
         f"K=None 시 백테스트가 상속할 정책 K({expected_k})와 predictor 해석값({resolved}) 불일치"

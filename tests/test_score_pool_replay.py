@@ -12,6 +12,7 @@ def blind_folds(monkeypatch):
 
     for name in ("EXTREMENESS_TARGET_K", "LOTTO_TARGET_POOL_K"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LOTTO_SCORING_METHOD", "hybrid")
     db = SimpleNamespace(get_numbers_with_bonus=lambda: [(i, [1, 2, 3, 4, 5, 6, 7]) for i in range(1, 11)])
     policy = {"round": 10, "effective_target_K": 987654}
     monkeypatch.setattr(selector, "load_policy", lambda: policy)
@@ -42,9 +43,24 @@ def test_blind_pool_uses_only_policy_available_before_first_holdout(blind_folds,
     assert replay.ExtremenessPoolPredictor(None).target_K == 987654
     result = run()
     assert seen == [(4, expected), (7, expected)]
-    assert result["K"] == expected and result["n"] == 6 and result["folds"] == 2
+    assert result["K"] == 5 and result["n"] == 6 and result["folds"] == 2  # K 는 실제로 남은 후보 수의 평균이다
     assert result["weighted_folds"] == 1  # 가중치를 쓸 수 있었던 구간만 센다
-    assert run(K=123456)["K"] == 123456
+    run(K=123456)
+    assert seen[2:] == [(4, 123456), (7, 123456)]
+
+
+def test_blind_pool_uses_the_way_production_removes_tickets(blind_folds, monkeypatch):
+    replay, run, _, seen = blind_folds
+    monkeypatch.delenv("LOTTO_SCORING_METHOD")
+    methods = []
+    build = replay.ExtremenessPoolPredictor.build_pool
+
+    def spy(self, train_until):
+        methods.append(self.scoring_method)
+        build(self, train_until)
+
+    monkeypatch.setattr(replay.ExtremenessPoolPredictor, "build_pool", spy)
+    assert run()["K"] == 5 and methods == ["rare", "rare"] and seen == [(4, None), (7, None)]
 
 
 def test_blind_pool_rejects_unversioned_external_signal(blind_folds):

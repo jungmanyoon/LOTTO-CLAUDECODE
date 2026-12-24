@@ -164,6 +164,8 @@ class DrawWatcher:
     STATS_RETRY_WINDOW = timedelta(hours=6)
     # 재분석 호출이 실패하면 몇 시간 늦는 예약 실행만 남는다. 그 전에 5분마다 다시 부른다.
     DISPATCH_RETRY_SECONDS = 300.0
+    # 부르기에 성공해도 작업이 실패할 수 있다. 이 간격으로 성공했는지 묻고, 실패했으면 다시 부른다.
+    DISPATCH_CHECK_SECONDS = 1200.0
     DISPATCH_RETRY_WINDOW = timedelta(hours=6)
     # [2026-09-27] 매시 발행(bulk-predict)도 예약이 밀리고 버려져 회차당 발행이 400~800장에서 약 200장으로
     # 줄었다(8/6 실측: 하루 48회 요구 중 13.8회만 실행). HF 서버가 1시간마다 직접 호출해 발행량을 되살린다.
@@ -185,6 +187,8 @@ class DrawWatcher:
         self._thread = None
         self._errors = 0
         self._stats_pending = None  # (round, 처음 실패 시각, 마지막 시도 시각)
+        self._resumed = False
+        self._dispatch_wait = self.DISPATCH_RETRY_SECONDS
         self._dispatch_pending = None  # (당첨번호, 추첨 시각, 처음 실패 시각, 마지막 시도 시각)
         self._state = {
             "enabled": True,
@@ -202,6 +206,15 @@ class DrawWatcher:
         with self._lock:
             return dict(self._state)
 
+    def _saved_draw(self, round_num, draw_date):
+        import sqlite3
+
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT numbers, bonus_number FROM lotto_numbers WHERE round = ?", (round_num,)).fetchone()
+        if not row or not row[1]:
+            return None
+        return {"round": round_num, "numbers": [int(n) for n in row[0].split(",")], "bonus": row[1], "draw_date": str(draw_date)}
+
     # ---- 한 번의 판단 (테스트 가능하도록 분리) ----
     def step(self) -> float:
         """한 번 확인하고 다음 확인까지 기다릴 초를 돌려준다."""
@@ -213,6 +226,14 @@ class DrawWatcher:
         target = last_round + 1
         draw_time = draw_at(target, last_round, last_date)
         start = draw_time + self.START_DELAY
+        if not self._resumed:
+            # 화면을 다시 지으면 할 일이 사라진다. 방금 추첨한 회차면 주간 작업이 성공했는지부터 묻는다.
+            self._resumed = True
+            last_draw = draw_at(last_round, last_round, last_date)
+            if self._dispatch_pending is None and last_draw <= now < last_draw + self.DISPATCH_RETRY_WINDOW:
+                draw = self._saved_draw(last_round, last_date)
+                if draw:
+                    self._dispatch_pending = (draw, last_draw, now, now - timedelta(days=1))
         self._set(last_round=last_round, target_round=target,
                   draw_at=draw_time.isoformat(timespec="minutes"), poll_start_at=start.isoformat(timespec="minutes"))
         self._retry_dispatch(now)
@@ -276,13 +297,15 @@ class DrawWatcher:
             self._dispatch_pending = None
             self._set(dispatch_pending=None)
             return
-        if (now - last_try).total_seconds() < self.DISPATCH_RETRY_SECONDS:
+        if (now - last_try).total_seconds() < self._dispatch_wait:
             return
         result = dispatch_reanalysis(draw, draw_time, skip_if_done=True)
         failed = result.get("status") == "failed"
+        self._dispatch_wait = self.DISPATCH_RETRY_SECONDS if failed else self.DISPATCH_CHECK_SECONDS
         log.log(logging.WARNING if failed else logging.INFO,
                 "[추첨 감시] %s회 재분석 재호출: %s", draw["round"], result)
-        self._dispatch_pending = (draw, draw_time, first_fail, now) if failed else None
+        waiting = failed or result.get("status") in ("dispatched", "already_running")
+        self._dispatch_pending = (draw, draw_time, first_fail, now) if waiting else None
         self._set(dispatch_pending=draw["round"] if failed else None, dispatch_retry=result)
 
     def _retry_statistics(self, now: datetime) -> None:
@@ -333,10 +356,12 @@ class DrawWatcher:
 
         out["dispatch"] = dispatch_reanalysis(draw, draw_time)
         log.info("[추첨 감시] GitHub 재분석 호출: %s", out["dispatch"].get("status"))
-        if out["dispatch"].get("status") == "failed":
-            failed_at = self._clock()
-            self._dispatch_pending = (draw, draw_time, failed_at, failed_at)
-            self._set(dispatch_pending=target)
+        if out["dispatch"].get("status") != "no_token":  # 성공으로 끝났는지 확인할 때까지 들고 있는다.
+            asked_at = self._clock()
+            failed = out["dispatch"].get("status") == "failed"
+            self._dispatch_wait = self.DISPATCH_RETRY_SECONDS if failed else self.DISPATCH_CHECK_SECONDS
+            self._dispatch_pending = (draw, draw_time, asked_at, asked_at)
+            self._set(dispatch_pending=target if failed else None)
 
         stats_ok = ensure_statistics(target)
         out["stats"] = stats_ok

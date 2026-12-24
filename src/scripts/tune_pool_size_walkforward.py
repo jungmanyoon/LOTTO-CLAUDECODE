@@ -81,7 +81,7 @@ def run(db, k_list, folds=8, window=40, num_sets=5, seeds=(42,), log=print):
         holdout = rows[a:b]
 
         # --- 마할라노비스 전수채점 1회 (build_pool의 mahalanobis 분기와 동일) ---
-        epp = ExtremenessPoolPredictor(db)  # 기본 hybrid -> 선택=마할라노비스
+        epp = ExtremenessPoolPredictor(db, scoring_method='hybrid')  # 선택=마할라노비스
         win_train = np.array([nums for (r, nums, _b) in rows if r <= train_until], dtype=np.int16)
         weight_json = epp._load_weight_params()
         scorer, weighted = epp._build_scorer(weight_json)

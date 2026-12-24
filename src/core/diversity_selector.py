@@ -1,10 +1,13 @@
 """
-5장 다양성 선택기 (DiversitySelector) + 빈도 분석
+표 고르기 (widest, DiversitySelector) + 빈도 분석
+
+운영 발행(ExtremenessPoolPredictor.predict)은 widest 로 고른다. 이미 낸 표가 덮지 못한 추첨(번호 4개 이상 같은 것)을
+가장 많이 새로 덮는 표를 한 장씩, 고른 표끼리 번호가 겹치지 않게 고른다. 아래 DiversitySelector 는 2026-12-24 전의
+고르기이고, 되돌린 방식(automatic_thresholds.py)과 지난 실험 도구가 쓴다.
 
 NOTE (모듈 구분): 동명의 `src/utils/diversity_selector.py`(Farthest-Point Sampling, Hamming
 거리 기반)와는 다른 구현이다. 이 `core` 버전은 가중 번호 커버리지를 사용하는 휴리스틱이며,
-일부 과거 실험의 "3개+ 맞추기" 차이만으로 미래 당첨확률 우위를 보장하지 않는다. production 1차 경로
-(ExtremenessPoolPredictor)에서 사용한다. utils 버전은 구 ML-우선 경로(main.py:1521)의
+일부 과거 실험의 "3개+ 맞추기" 차이만으로 미래 당첨확률 우위를 보장하지 않는다. utils 버전은 구 ML-우선 경로(main.py:1521)의
 폴백 보충용으로 잔존한다. 두 모듈은 import 경로가 달라 충돌하지 않는다.
 
 설계 합의 (2026-05-31, Codex gpt-5.5 + Gemini 3.1-pro + Claude):
@@ -31,9 +34,12 @@ NOTE (모듈 구분): 동명의 `src/utils/diversity_selector.py`(Farthest-Point
 """
 import logging
 from itertools import combinations
+from math import comb
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from src.core import fast
 
 
 class FrequencyAnalyzer:
@@ -133,47 +139,75 @@ def combo_triples(combo: Sequence[int]) -> List[int]:
             for i in range(4) for j in range(i + 1, 5) for k in range(j + 1, 6)]
 
 
-# 두 장이 번호 s개를 공유할 때 '둘 다 4개 이상 맞는' 추첨 결과의 수는 s=2부터 36, 369, 1434 이고
-# s=5는 4320 이다(814만 가지 전수 기준). 이를 공유한 2~5개 묶음의 수로 풀어 쓴 계수다.
-SHARED_WIN_COEFFICIENTS = {2: 36, 3: 261, 4: 174}
-SHARED_FIVE_COEFFICIENT = 480
+TOTAL = comb(45, 6)
+_CHOOSE = np.array([[comb(n, k) for k in range(7)] for n in range(46)])
+_GROUPS = [np.array(list(combinations(range(6), size))) for size in (4, 5)]  # 여섯 번호에 든 네 개 묶음 15개와 다섯 개 묶음 6개
 
 
-def shared_win_cost(pool, issued, chunk_size: int = 100_000) -> np.ndarray:
-    """조합마다 '이미 발행한 표와 같은 추첨에서 함께 4개 이상 맞는' 결과의 수를 더한 값.
+def _numbers(places):
+    """pattern_ledger._rank 가 매긴 자리의 조합 (M, 6)"""
+    left, columns = np.asarray(places), []
+    for k in range(6, 0, -1):
+        below = np.searchsorted(_CHOOSE[:, k], left, side="right") - 1
+        left = left - _CHOOSE[below, k]
+        columns.append(below + 1)
+    return np.stack(columns[::-1], axis=1)
 
-    값이 작을수록 발행분이 아직 덮지 못한 추첨 결과를 덮는다. 한 장의 당첨 확률은 모두 같으므로
-    이 값은 당첨 확률이 아니라 발행한 표들이 한 회차에 몰리지 않게 하는 분산 지표다.
+
+def _group_places(tickets):
+    """표마다 그 안의 묶음이 놓인 자리. 네 개 묶음 (15, M) 과 다섯 개 묶음 (6, M)"""
+    return [np.stack([sum(_CHOOSE[tickets[:, column] - 1, k] for k, column in enumerate(columns, 1)) for columns in group])
+            for group in _GROUPS]
+
+
+def _tally(tickets):
+    """tickets 를 묶음마다 센 수. 네 개 묶음 148,995개와 다섯 개 묶음 1,221,759개"""
+    out = [np.zeros(comb(45, size), np.int64) for size in (4, 5)]
+    for start in range(0, len(tickets), 500_000):
+        for table, places in zip(out, _group_places(tickets[start:start + 500_000])):
+            table += np.bincount(places.ravel(), minlength=len(table))
+    return out
+
+
+def widest(rows, cost, like, issued, count: int, keep: int) -> List[int]:
+    """이미 낸 표 issued 가 덮지 못한 추첨을 많이 새로 덮는 count장의 위치.
+
+    표 하나는 번호가 4개 이상 같은 추첨 11,350개를 덮는다. 새로 덮는 수를 cost 로 나눈 값이 큰 keep장 가운데 like 가 가장 큰 것을
+    한 장씩 고른다. 고른 표끼리는 번호가 겹치지 않으며, 그런 표가 더 없을 때만 겹침을 허락한다.
+    당첨되는 장수의 기대는 어떻게 골라도 같다. 목록 안에 4등 이상이 하나라도 있을 가능성이 달라질 뿐이다.
     """
-    issued = np.sort(np.asarray(issued, dtype=np.int64).reshape(-1, 6), axis=1)
-    cost = np.zeros(len(pool), dtype=np.int64)
-    if not len(issued) or not len(pool):
-        return cost
-    tables = {}
-    for size in SHARED_WIN_COEFFICIENTS:
-        place = 46 ** np.arange(size, dtype=np.int64)
-        table = np.zeros(46 ** size, dtype=np.int32)
-        for columns in combinations(range(6), size):
-            np.add.at(table, issued[:, columns] @ place, 1)
-        tables[size] = (place, table)
-    # 5개 묶음은 표가 800MB 를 넘으므로, 4개 묶음이 다섯 번 이상 겹친 조합에서만 찾아본다.
-    five_columns, five_place = list(combinations(range(6), 5)), 46 ** np.arange(5, dtype=np.int64)
-    fives, five_counts = np.unique(
-        np.concatenate([issued[:, columns] @ five_place for columns in five_columns]), return_counts=True)
-    for start in range(0, len(pool), chunk_size):
-        rows = np.sort(np.asarray(pool[start:start + chunk_size], dtype=np.int64), axis=1)
-        for size, weight in SHARED_WIN_COEFFICIENTS.items():
-            place, table = tables[size]
-            shared = np.zeros(len(rows), dtype=np.int64)
-            for columns in combinations(range(6), size):
-                shared += table[rows[:, columns] @ place]
-            cost[start:start + chunk_size] += weight * shared
-        near = np.flatnonzero(shared >= 5)
-        for columns in five_columns:
-            keys = rows[near][:, columns] @ five_place
-            at = np.minimum(np.searchsorted(fives, keys), len(fives) - 1)
-            cost[start + near] += SHARED_FIVE_COEFFICIENT * five_counts[at] * (fives[at] == keys)
-    return cost
+    rows, issued = (np.sort(np.asarray(tickets, np.int64).reshape(-1, 6), axis=1) for tickets in (rows, issued))
+    cost, like = np.asarray(cost, float), np.asarray(like, float)
+    if fast.native:
+        return fast.native.widest(rows.astype(np.int8), cost, like, issued.astype(np.int8), count, keep, fast.THREADS)
+    from src.core.stage_rules import _rank, neighbours
+
+    covered = np.zeros(TOTAL, bool)
+    for ticket in issued:
+        covered[np.concatenate(neighbours(ticket))] = True
+    if covered.sum() * 2 < TOTAL:  # 덮인 쪽과 안 덮인 쪽 가운데 적은 쪽을 센다.
+        tables = [whole - table for whole, table in zip((comb(41, 2), 40), _tally(_numbers(np.flatnonzero(covered))))]
+    else:
+        tables = _tally(_numbers(np.flatnonzero(~covered)))
+    bits, used, chosen = np.bitwise_or.reduce(np.int64(1) << rows, axis=1), 0, []
+    places, own = _group_places(rows), _rank(rows)
+    while len(chosen) < min(count, len(rows)):
+        left = np.flatnonzero(bits & used == 0)
+        if not len(left):
+            left = np.setdiff1d(np.arange(len(rows)), chosen)
+        # j개 같은 추첨은 네 개 묶음을 C(j, 4)번, 다섯 개 묶음을 C(j, 5)번 세므로 한 번이 되게 맞춘다.
+        four, five = (table[place[:, left]].sum(axis=0) for table, place in zip(tables, places))
+        value = (four - 4 * five + 10 * ~covered[own[left]]) / cost[left]
+        best = np.sort(left[np.argsort(-value, kind="stable")[:keep]])
+        pick = int(best[np.argmax(like[best])])
+        fresh = np.concatenate(neighbours(rows[pick]))
+        fresh = fresh[~covered[fresh]]
+        covered[fresh] = True
+        for table, gone in zip(tables, _tally(_numbers(fresh))):
+            table -= gone
+        used |= int(bits[pick])
+        chosen.append(pick)
+    return chosen
 
 
 # 두 장이 번호 0~6개를 공유할 때 '둘 다 3개 이상 맞는' 추첨 결과의 수(814만 가지 전수 기준).
@@ -213,28 +247,6 @@ def least_shared(pool, count: int, generator, prefer=None) -> List[int]:
         if chosen == before:
             break
     return chosen
-
-
-def fill_disjoint(tickets, count: int, pool, quality, cost, excluded=()) -> List[Tuple[int, ...]]:
-    """앞에서부터 서로 안 겹치는 장만 남기고, 모자란 장은 남은 번호로만 된 pool 의 조합으로 채운다.
-
-    이미 발행한 표와 덜 겹치는(cost 가 낮은) 100개를 추려 quality 가 가장 높은 것을 고른다. 없으면 모자란 채로 돌려준다.
-    """
-    kept, used = [], set()
-    for ticket in tickets:
-        if used.isdisjoint(ticket):
-            kept.append(ticket)
-            used.update(ticket)
-    while len(kept) < count:
-        free = np.flatnonzero(~np.isin(pool, sorted(used)).any(axis=1))
-        free = free[[DiversitySelector._canonical_ticket(row) not in excluded for row in pool[free]]]
-        if not len(free):
-            break
-        near = free[np.argsort(cost[free], kind='stable')[:100]]
-        ticket = DiversitySelector._canonical_ticket(pool[near[np.argmax(quality[near])]])
-        kept.append(ticket)
-        used.update(ticket)
-    return kept
 
 
 class DiversitySelector:
@@ -334,7 +346,7 @@ class DiversitySelector:
         else:
             cand_idx = np.arange(n)
 
-        # 풀 전체를 Python 튜플로 복사하지 않는다. 운영 풀은 약 150만 행이지만
+        # 풀 전체를 Python 튜플로 복사하지 않는다. 풀은 수백만 행이지만
         # 실제 탐색은 3만 행이며, 품질 정규화와 샘플 RNG 순서는 기존과 동일하게 유지한다.
         excluded = {self._canonical_ticket(t) for t in (() if excluded_tickets is None else excluded_tickets)}
         seen = set(excluded)
@@ -564,14 +576,13 @@ class DiversitySelector:
 
         return [tuple(sorted(combos[i])) for i in selected_idx]
 
-    def select_prize_portfolio(self, pool, num_tickets: int = 5, reserve=None, **kwargs):
+    def select_prize_portfolio(self, pool, num_tickets: int = 5, **kwargs):
         """Select a fixed-budget batch, accepting a disjoint alternative only if its exact prize chance improves.
 
         The existing weighted selection remains the initial candidate. For up to
         seven requested tickets, a second candidate may enforce no shared numbers.
         Compare actual uniform 6/45 winning-draw counts, not number/triple coverage.
         This bounded comparison does not search every possible portfolio in the pool.
-        When pool cannot supply enough disjoint tickets, reserve (tickets, quality, cost) fills the gap.
         Metadata describes this batch only; previously issued tickets are exclusions.
         """
         from src.core.prize_probability import portfolio_probability
@@ -601,9 +612,6 @@ class DiversitySelector:
                 lambda_novel=self.lambda_novel,
             )
             alternative = strict.select(pool, num_tickets=num_tickets, **kwargs)
-            if reserve is not None and not disjoint(alternative):
-                alternative = fill_disjoint(alternative, num_tickets, *reserve,
-                                            excluded=set(kwargs.get('excluded_tickets') or ()))
             # The base selector may relax constraints when the pool cannot supply
             # enough tickets. Never trade fewer tickets for an apparent improvement.
             if len(alternative) == num_tickets and disjoint(alternative):
@@ -611,6 +619,7 @@ class DiversitySelector:
                 if alternative_summary['winning_draw_count'] > previous['winning_draw_count']:
                     tickets, summary = alternative, alternative_summary
                     selection = "higher_prize_probability_disjoint_candidate"
+                    self.logger.info("[다양성] 서로 안 겹치는 %s장으로 바꿈", num_tickets)
 
         summary.update({
             'scope': 'current_batch',

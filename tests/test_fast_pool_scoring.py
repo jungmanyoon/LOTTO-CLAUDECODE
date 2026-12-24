@@ -118,6 +118,10 @@ def test_counting_bits_without_numpy_2(scorer, monkeypatch):
     bits = Tickets(TICKETS).bits
     expected = scorer.score(TICKETS)
     assert extremeness_scorer._count_bits_by_table(bits).tolist() == [6] * len(TICKETS)
+    table = bits[:60].reshape(20, 3) & bits[:20, None]  # 여러 회차를 한꺼번에 셀 때는 2차원이다.
+    counted = extremeness_scorer._count_bits_by_table(table)
+    assert counted.shape == (20, 3) and counted.tolist() == [[bin(word).count("1") for word in row] for row in table.tolist()]
+    assert extremeness_scorer._count_bits_by_table(table.T).tolist() == counted.T.tolist()
     monkeypatch.setattr(extremeness_scorer, "count_bits", extremeness_scorer._count_bits_by_table)
     assert same_bits(scorer.score(TICKETS), expected)
 

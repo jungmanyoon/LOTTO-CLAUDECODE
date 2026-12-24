@@ -122,12 +122,14 @@ def test_separate_lottery_databases_do_not_share_class_cache(tmp_path):
     assert second.get_all_winning_numbers() == ["2,3,4,5,6,7"]
 
 
-@pytest.mark.parametrize("failure", ["evaluate", "persist"])
+@pytest.mark.parametrize("failure", ["evaluate", "persist", "rare"])
 def test_score_refresh_failure_never_advances_state(monkeypatch, failure, tmp_path):
     from src.automation.auto_scheduler import AutoScheduler
-    from src.core import extremeness_threshold_selector as sel
+    from src.core import extremeness_threshold_selector as sel, rare_patterns
 
     monkeypatch.setenv("LOTTO_POOL_MODE", "score")
+    monkeypatch.setenv("LOTTO_SCORING_METHOD", "rare" if failure == "rare" else "hybrid")
+    monkeypatch.setattr(rare_patterns, "refresh", Mock(side_effect=RuntimeError("no history")))
     monkeypatch.setattr(sel, "_project_root", lambda: str(tmp_path))
     scheduler = AutoScheduler.__new__(AutoScheduler)
     scheduler.db_manager = SimpleNamespace(get_last_round=lambda: 20, get_latest_round=lambda: 20)
@@ -151,6 +153,7 @@ def test_score_refresh_failure_never_advances_state(monkeypatch, failure, tmp_pa
     assert scheduler._pending_update_round == 20
     if failure == "persist":
         sel.save_policy.assert_called_once()
+    assert rare_patterns.refresh.called is (failure == "rare")
 
 
 def test_failed_pattern_cache_save_is_not_success():

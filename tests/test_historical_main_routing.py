@@ -474,8 +474,7 @@ def test_pool_backtest_report_never_keeps_an_old_or_partial_result(isolated_main
     context = isolated_main
     context.mode[0] = mode
     summary = {"rank_hit_rate": 0.1, "rand_pool_hit": 0.1, "rand_all_hit": 0.12, "mean_bm": 1.8, "rand_pool_bm": 1.8,
-               "rand_all_bm": 1.8, "lift_rounds_vs_all": -3, "lift_rounds_vs_pool": 0, "n": 150, "folds": 5,
-               "weighted_folds": 0}
+               "rand_all_bm": 1.8, "lift_rounds_vs_all": -3, "lift_rounds_vs_pool": 0, "n": 150, "folds": 5, "K": 1415184}
     run = Mock(side_effect=result if isinstance(result, Exception) else None,
                return_value=summary if result == "ok" else None)
     module = ModuleType("src.scripts.backtest_extremeness_prediction")
@@ -490,4 +489,4 @@ def test_pool_backtest_report_never_keeps_an_old_or_partial_result(isolated_main
     assert run.called is (mode == "score")
     text = "\n".join(str(call.args[0]) for call in context.env["logging"].info.call_args_list)
     if result == "ok":
-        assert "-3회" in text and "0/5" in text and "우위" not in text and "더 적중" not in text
+        assert "-3회" in text and "1,415,184개" in text and "우위" not in text and "더 적중" not in text

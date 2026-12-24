@@ -97,6 +97,7 @@ jobs:
               echo "pushed=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
+            git rebase --abort 2>/dev/null || true
             echo "push $i회 실패 - 재시도"
             sleep 5
           done

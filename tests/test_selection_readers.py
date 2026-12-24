@@ -52,6 +52,7 @@ def score_reader(tmp_path, monkeypatch):
     from src.scripts import enhanced_dashboard_v2 as dashboard
 
     monkeypatch.setenv("LOTTO_POOL_MODE", "score")
+    monkeypatch.setenv("LOTTO_SCORING_METHOD", "hybrid")  # 후보 수 K 를 다시 고르는 예전 점수 방식
     monkeypatch.setattr(sel, "_project_root", lambda: str(tmp_path))
     monkeypatch.setattr(dashboard, "EnhancedLottoDashboard", lambda: SimpleNamespace(project_root=str(tmp_path)))
 
@@ -103,6 +104,19 @@ def test_two_process_writers_and_reader_use_one_generation(tmp_path, score_reade
     for view in (during, overlap, after):
         assert view["target_K"] == view["lift"]
     assert after["target_K"] == 303
+
+
+def test_the_pool_card_tells_what_is_left_when_the_watch_narrowed_it(tmp_path, score_reader, monkeypatch):
+    from src.scripts import enhanced_dashboard_v2 as dashboard
+
+    _, read = score_reader
+    assert start_writer(tmp_path, "normal", 101).wait(timeout=45) == 0
+    pool = {"round": 21, "kept": 80, "uneven": []}
+    monkeypatch.setattr(dashboard, "_read_pool_summary", lambda root: pool)
+    assert read()["target_K"] == read()["lift"] == 101
+    pool["uneven"] = [[45, 1.28]]
+    view = read()
+    assert view["target_K"] == 80 and view["round"] == 21 and "lift" not in view  # 좁히기 전의 양을 잰 성적은 뺀다.
 
 
 def test_unhashed_policy_keeps_k_but_never_uses_unverified_reports(tmp_path, score_reader):

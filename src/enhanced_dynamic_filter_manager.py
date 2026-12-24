@@ -184,6 +184,7 @@ class EnhancedDynamicFilterManager(DynamicFilterManager):
         self.last_adjustment_round = 0
         self.monitoring_enabled = False
         self.monitoring_thread = None
+        self._stopping = threading.Event()
         
         # 필터별 실시간 통계
         self.real_time_stats = defaultdict(lambda: {
@@ -202,6 +203,7 @@ class EnhancedDynamicFilterManager(DynamicFilterManager):
     def start_monitoring(self):
         """실시간 모니터링 시작"""
         self.monitoring_enabled = True
+        self._stopping.clear()
         self.monitoring_thread = threading.Thread(target=self._monitoring_loop)
         self.monitoring_thread.daemon = True
         self.monitoring_thread.start()
@@ -210,16 +212,15 @@ class EnhancedDynamicFilterManager(DynamicFilterManager):
     def stop_monitoring(self):
         """실시간 모니터링 중지"""
         self.monitoring_enabled = False
+        self._stopping.set()  # 쉬고 있던 감시를 바로 깨워, 끝낼 때마다 5초씩 기다리지 않게 한다.
         if self.monitoring_thread:
             self.monitoring_thread.join(timeout=5)
         logging.info("실시간 모니터링 중지됨")
     
     def _monitoring_loop(self):
         """백그라운드 모니터링 루프"""
-        while self.monitoring_enabled:
+        while self.monitoring_enabled and not self._stopping.wait(10):  # 10초마다 성능 체크
             try:
-                # 10초마다 성능 체크
-                time.sleep(10)
                 self._check_performance_and_adjust()
             except Exception as e:
                 logging.error(f"모니터링 루프 오류: {str(e)}")
