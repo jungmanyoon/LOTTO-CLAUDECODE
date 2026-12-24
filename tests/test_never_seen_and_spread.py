@@ -89,9 +89,11 @@ def test_rust_and_numpy_choose_the_same_tickets(count, monkeypatch):
     generator = np.random.default_rng(count)
     rows, issued = random_tickets(20_000, 16), random_tickets(count, 17)
     cost, like = generator.random(20_000) + 0.7, generator.random(20_000)
+    loose = widest(rows, cost, like, issued, 8, 10, apart=False)
     quick = widest(rows, cost, like, issued, 8, 10)
     monkeypatch.setattr(diversity_selector.fast, "native", None)
     assert widest(rows, cost, like, issued, 8, 10) == quick and len(set(quick)) == 8
+    assert widest(rows, cost, like, issued, 8, 10, apart=False) == loose and len(set(loose)) == 8 and loose[0] == quick[0]
 
 
 def test_pool_skips_never_seen_tickets_and_refills_to_the_requested_size():
@@ -140,6 +142,21 @@ def test_every_seed_draws_another_part_of_the_pool(predictor, count):
     batches = [draw(seed) for seed in range(6)]
     assert all(len({n for t in batch for n in t}) == 30 for batch in batches)
     assert len({t for batch in batches for t in batch}) >= 20 and draw(3) == batches[3]  # 여기서는 후보의 절반씩 뽑아 본다.
+
+
+def test_a_flaw_puts_the_likely_tickets_first(predictor):
+    """버릇 감시가 울린 동안에는 1등이 나올 가능성이 큰 표를 먼저 고르고, 5장끼리 번호가 겹치는 것도 허락한다."""
+    issued, red = predictor._pool_combos[::60].tolist(), np.isin(np.arange(46), range(21, 31))
+    draw = lambda: np.array([[p["numbers"] for p in predictor.predict(prior_tickets=issued, seed=seed)] for seed in range(5)])
+    quiet = draw()
+    assert predictor._lean is None and all(len(np.unique(batch)) == 30 for batch in quiet)
+    predictor._lean = np.where(red, 0.25, -0.07)[1:]
+    ringing = draw()
+    assert red[ringing].sum(axis=2).mean() > red[quiet].sum(axis=2).mean() + 1
+    assert min(len(np.unique(batch)) for batch in ringing) < 30 and all(len({*map(tuple, batch.tolist())}) == 5 for batch in ringing)
+    assert not {tuple(t) for batch in ringing.tolist() for t in batch} & {tuple(t) for t in issued}
+    predictor._lean = None
+    assert np.array_equal(draw(), quiet)
 
 
 def test_the_first_tickets_of_a_draw_are_not_stuck_to_small_numbers(predictor):

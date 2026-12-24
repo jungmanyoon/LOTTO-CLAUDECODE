@@ -1531,7 +1531,7 @@ HTML_TEMPLATE_V2 = """
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>로또 오라클 — 드문 모습 제외 번호 추천</title>
     <!-- [2026-08-06] 검색/공유 시 보이는 설명. 'AI가 당첨번호를 맞힌다'로 읽히지 않게 쓴다. -->
-    <meta name="description" content="역대 1등에서 드물었던 모습의 조합을 걸러내고, 남은 조합에서 최대한 겹치지 않게 뽑은 추천 번호. 실제 구매자 대비 성적을 그대로 공개합니다. 당첨을 보장하지 않습니다.">
+    <meta name="description" content="역대 1등에서 안 나온 모습의 조합을 걸러내고, 남은 조합에서 최대한 겹치지 않게 뽑은 추천 번호. 실제 구매자 대비 성적을 그대로 공개합니다. 당첨을 보장하지 않습니다.">
     <meta property="og:title" content="로또 오라클 — 드문 모습 제외 번호 추천">
     <meta property="og:description" content="역대 1등에서 드물었던 모습의 조합을 걸러내고 남은 조합에서 추천. 실제 구매자 대비 성적 공개. 당첨을 보장하지 않습니다.">
     <meta property="og:type" content="website">
@@ -3049,7 +3049,7 @@ HTML_TEMPLATE_V2 = """
                     '이미 1등이었던 조합도 같은 번호가 다시 나온 적이 없어 뺍니다. 새 회차가 들어오면 모습마다 다시 셉니다. ' :
                     '여러 특징을 합친 점수로 고른 뒤, 1등에서 한 번도 안 나온 모습과 이미 1등이었던 조합 ' + count(pool.never_seen_removed) + '개를 더 뺐습니다. ') +
                 '붉은 줄은 1등에서 한 번도 안 나온 모습입니다.</p>' +
-                (pool.uneven.length ? '<p class="policy-note"><b>요즘 당첨 기록이나 방송에서 센 공이 우연으로 보기 어려울 만큼 한쪽으로 치우쳐, 지우고 남은 후보를 많이 나오는 번호 위주로 더 좁혔습니다.</b> 크게 다른 번호: ' +
+                (pool.uneven.length ? '<p class="policy-note"><b>요즘 당첨 기록이나 방송에서 센 공이 우연으로 보기 어려울 만큼 한쪽으로 치우쳐, 지우고 남은 후보를 많이 나오는 번호 위주로 더 좁혔습니다.</b> 이 동안에는 그런 번호가 든 조합을 먼저 뽑으므로 추천 번호끼리 겹치는 번호가 많습니다. 크게 다른 번호: ' +
                     pool.uneven.map(([number, ratio]) => number + '번 ' + ratio.toFixed(2) + '배').join(' · ') + '</p>' : '') +
                 '<div class="pat-grid">' + pool.patterns.map((p, i) =>
                     '<details class="disc"' + (wide || i === 0 ? ' open' : '') + '><summary>' + escapeHtml(p.label) + '</summary>' +
@@ -3156,7 +3156,7 @@ HTML_TEMPLATE_V2 = """
                 '<p class="policy-note">최근 ' + count(all) + '회에 되돌려 시험한 값입니다. ' + count(data.amount_window) + '회씩 나눠 그 앞 기록만으로 지운 뒤, 그 회차의 실제 1등이 지워졌는지 셌습니다. ' +
                 '고르게는 아무 조합이나 같은 양을 지웠을 때입니다.</p>' +
                 '<p class="policy-note">' + (data.amounts[0].limit ? '모습마다 다른 선을 한꺼번에 조이거나 풀어 본 것입니다. 1/10은 그 모습에서 가장 흔한 값의 10분의 1까지를 드문 값으로 본다는 뜻입니다. ' +
-                    '지워진 1등이 ' + share(data.loss) + '를 넘지 않는 세기 가운데 가장 많이 지우는 것을 새 회차마다 다시 고릅니다. 지우는 비율은 ' + count(all) + '회 동안의 평균이고, 기록이 쌓일수록 안 나온 값이 줄어 지금은 이보다 적게 지웁니다. ' :
+                    '지워진 1등이 ' + share(data.loss) + '를 넉넉히 밑도는 세기 가운데 가장 많이 지우는 것을 새 회차마다 다시 고릅니다. 지우는 비율은 ' + count(all) + '회 동안의 평균이고, 기록이 쌓일수록 안 나온 값이 줄어 지금은 이보다 적게 지웁니다. ' :
                     '새 회차마다 다시 재고, 뚜렷이 나은 양이 나오면 자동으로 바꿉니다. ') + '진한 줄이 지금 쓰는 것입니다.</p>' +
                 '<div class="pat-grid stage-wide"><table class="data-table compact"><thead><tr>' + (data.amounts[0].limit ? '<th>선의 세기</th>' : '') +
                 '<th>지우는 비율</th><th class="wide-only">남는 후보</th><th>지워진 1등</th>' +

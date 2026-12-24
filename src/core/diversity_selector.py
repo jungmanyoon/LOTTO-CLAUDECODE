@@ -169,17 +169,17 @@ def _tally(tickets):
     return out
 
 
-def widest(rows, cost, like, issued, count: int, keep: int) -> List[int]:
+def widest(rows, cost, like, issued, count: int, keep: int, apart: bool = True) -> List[int]:
     """이미 낸 표 issued 가 덮지 못한 추첨을 많이 새로 덮는 count장의 위치.
 
     표 하나는 번호가 4개 이상 같은 추첨 11,350개를 덮는다. 새로 덮는 수를 cost 로 나눈 값이 큰 keep장 가운데 like 가 가장 큰 것을
-    한 장씩 고른다. 고른 표끼리는 번호가 겹치지 않으며, 그런 표가 더 없을 때만 겹침을 허락한다.
+    한 장씩 고른다. 고른 표끼리는 번호가 겹치지 않으며, 그런 표가 더 없을 때만 겹침을 허락한다(apart 가 거짓이면 처음부터 허락한다).
     당첨되는 장수의 기대는 어떻게 골라도 같다. 목록 안에 4등 이상이 하나라도 있을 가능성이 달라질 뿐이다.
     """
     rows, issued = (np.sort(np.asarray(tickets, np.int64).reshape(-1, 6), axis=1) for tickets in (rows, issued))
     cost, like = np.asarray(cost, float), np.asarray(like, float)
     if fast.native:
-        return fast.native.widest(rows.astype(np.int8), cost, like, issued.astype(np.int8), count, keep, fast.THREADS)
+        return fast.native.widest(rows.astype(np.int8), cost, like, issued.astype(np.int8), count, keep, apart, fast.THREADS)
     from src.core.stage_rules import _rank, neighbours
 
     covered = np.zeros(TOTAL, bool)
@@ -192,7 +192,7 @@ def widest(rows, cost, like, issued, count: int, keep: int) -> List[int]:
     bits, used, chosen = np.bitwise_or.reduce(np.int64(1) << rows, axis=1), 0, []
     places, own = _group_places(rows), _rank(rows)
     while len(chosen) < min(count, len(rows)):
-        left = np.flatnonzero(bits & used == 0)
+        left = np.flatnonzero(bits & used == 0) if apart else ()
         if not len(left):
             left = np.setdiff1d(np.arange(len(rows)), chosen)
         # j개 같은 추첨은 네 개 묶음을 C(j, 4)번, 다섯 개 묶음을 C(j, 5)번 세므로 한 번이 되게 맞춘다.

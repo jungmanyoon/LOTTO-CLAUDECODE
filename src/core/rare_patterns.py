@@ -7,7 +7,7 @@
 - 그 모습에서 가장 흔한 값의 2N분의 1보다 드문 값은 늘 지운다.
 - 2N분의 1 ~ N분의 1 은 그 모습의 기록이 정한다. 거기까지 지웠을 때 놓친 1등이 같은 양을 고르게 지웠을 때보다 많으면 지우지 않는다.
 - N분의 1보다 흔한 값은 남긴다.
-세기는 되돌려 시험이 정한다. 최근 750회에서 그 앞 기록만으로 선을 그었을 때, 지워진 실제 1등이 LOSS 를 넘지 않는 세기 가운데
+세기는 되돌려 시험이 정한다. 최근 750회에서 그 앞 기록만으로 선을 그었을 때, 지워진 실제 1등이 LOSS 를 넉넉히 밑도는 세기 가운데
 가장 많이 지우는 것을 쓴다. 지금 뽑히는 것은 NEVER, 곧 1등이 한 번도 나오지 않은 값만 지우는 세기다. 이때 지난 1등은 하나도 지워지지 않는다.
 
 이미 1등이었던 조합은 '지난 1등과 6개 같음'이 0번이라 저절로 빠진다. 견준 방법과 성적은 docs/RARE_PATTERNS.md 에 있다.
@@ -349,8 +349,12 @@ def compare_limits(draws, bonus, folds=FOLDS, window=WINDOW, size=SAMPLE):
 
 
 def choose_limit(rows, total=FOLDS * WINDOW):
-    """지워진 실제 1등이 LOSS 를 넘지 않는 세기 가운데 가장 많이 지우는 것. 없으면 한 번도 안 나온 값만 지운다."""
-    return min((row["limit"] for row in rows if total - row["hits"] <= LOSS * total), default=NEVER)
+    """지워진 실제 1등이 LOSS 보다 우연의 폭(수의 제곱근)만큼 적은 세기 가운데 가장 많이 지우는 것. 없으면 한 번도 안 나온 값만 지운다.
+
+    한도에 간신히 드는 세기는 다음 1등을 한도보다 많이 지우기 쉽다. 950~1254회 305주를 되풀이하니 여유가 없으면 19번(6.2%),
+    있으면 12번(3.9%) 지웠다. 다른 나라 여섯 줄기 5,161주에서는 180번과 167번이었다."""
+    lost = [(row["limit"], total - row["hits"]) for row in rows]
+    return min((limit for limit, n in lost if n + n**0.5 <= LOSS * total), default=NEVER)
 
 
 def load(path=PATH):
@@ -379,8 +383,8 @@ def refresh(db_manager, path=PATH):
     records = sorted((int(r), n) for r, n in db_manager.get_numbers_with_bonus())
     latest, before = records[-1][0], load(path)
     numbers = np.array([n for _, n in records], np.int64)
-    # 같은 회차의 번호를 고쳐 적거나, 지워진 1등의 한도(LOSS)나 견줄 세기를 바꾸면 그 자리에서 다시 고른다.
-    history = hashlib.sha256(numbers.tobytes() + repr((LOSS, LIMITS)).encode()).hexdigest()[:16]
+    # 같은 회차의 번호를 고쳐 적거나, 지워진 1등의 한도(LOSS), 견줄 세기, 고르는 법(choose_limit)을 바꾸면 그 자리에서 다시 고른다.
+    history = hashlib.sha256(numbers.tobytes() + repr((LOSS, LIMITS, "제곱근만큼 여유")).encode()).hexdigest()[:16]
     if before and before.get("history") == history:
         return before
     if [r for r, _ in records] != list(range(1, latest + 1)):

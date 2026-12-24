@@ -291,7 +291,7 @@ let asked = 0; const fetchJson = async () => { asked++; return answer; };
     assert "다시 열어 주세요" in failed and asked == 2 and "불러오는 중" in late
     assert "최근 750회에 되돌려 시험한 값" in amount and "150회씩 나눠" in amount and '<tr class="now"><td>81.6%</td>' in amount and "<tr><td>97.5%</td>" in amount
     assert "<td>603번<br><small>80.4%</small></td><td>612번<br><small>81.6%</small></td>" in amount
-    assert "지워진 1등이 5.0%를 넘지 않는 세기" in strengths and "<td>1/10</td><td>80.0%</td>" in strengths
+    assert "지워진 1등이 5.0%를 넉넉히 밑도는 세기" in strengths and "<td>1/10</td><td>80.0%</td>" in strengths
     assert '<tr class="now"><td>안 나온 값만</td><td>3.3%</td><td class="wide-only">약 788만</td><td>29번<br><small>3.9%</small></td>' in strengths
     assert "750회 동안의 평균" in strengths and "750회 동안의 평균" not in amount
     assert "통과한 단계 1개를 후보에서 뺍니다" in stage and "1,256회 추첨으로 바뀐 것 · 새로 통과: 홀수 개수 5 이상" in stage

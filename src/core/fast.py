@@ -11,7 +11,7 @@ from pathlib import Path
 import platform
 import sys
 
-VERSION = "1.2.0"  # src/native/Cargo.toml 의 version. 계산 규칙을 바꾸면 함께 올리고 파일을 다시 짓는다.
+VERSION = "1.3.0"  # src/native/Cargo.toml 의 version. 계산 규칙을 바꾸면 함께 올리고 파일을 다시 짓는다.
 THREADS = max(1, min(4, os.cpu_count() or 1))
 _FILE = {"win32": "lotto_fast.pyd", "linux": "lotto_fast.abi3.so"}.get(sys.platform)
 

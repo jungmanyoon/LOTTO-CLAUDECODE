@@ -205,7 +205,8 @@ def rows(**hits):
 def test_the_strongest_lines_that_rarely_remove_a_real_winner_are_used():
     assert list(rare.LIMITS) == sorted(rare.LIMITS, reverse=True) and rare.LIMITS[0] == rare.NEVER
     assert rare.choose_limit(rows()) == 500  # 750회에서 30번. 다음 세기는 52번이라 한도 37번을 넘는다.
-    assert rare.choose_limit(rows(at500=713)) == 500 and rare.choose_limit(rows(at500=712)) == rare.NEVER
+    # 한도에 간신히 드는 세기는 고르지 않는다. 31번이면 31 + 5.6 <= 37.5, 32번이면 넘는다.
+    assert rare.choose_limit(rows(at500=719)) == 500 and rare.choose_limit(rows(at500=718)) == rare.NEVER
     assert rare.choose_limit(rows(at10=740)) == 10  # 많이 지우고도 1등을 거의 안 지우는 때가 오면 그 세기로 간다.
     assert rare.choose_limit(rows(at10000=600, at500=600)) == rare.NEVER
 

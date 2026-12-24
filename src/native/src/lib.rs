@@ -142,13 +142,14 @@ mod lotto_fast {
         issued: PyReadonlyArray2<'_, i8>,
         count: usize,
         keep: usize,
+        apart: bool,
         threads: usize,
     ) -> PyResult<Vec<usize>> {
         let (rows, issued) = (tickets(rows.as_array())?, tickets(issued.as_array())?);
         if rows.len() != cost.len() || rows.len() != like.len() || keep == 0 {
             return Err(bad("cost 와 like 는 표마다 하나씩, keep 은 1 이상이어야 합니다"));
         }
-        py.detach(|| with_threads(threads, || wide::widest(&rows, &cost, &like, &issued, count, keep))).map_err(bad)
+        py.detach(|| with_threads(threads, || wide::widest(&rows, &cost, &like, &issued, count, keep, apart))).map_err(bad)
     }
 
     /// 회차마다 2~5등 조합들의 특징을 더한 값 (회차, 4, 특징) int64

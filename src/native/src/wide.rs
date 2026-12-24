@@ -111,12 +111,20 @@ impl Open {
 }
 
 /// 새로 덮는 추첨의 수를 cost 로 나눈 값이 큰 keep 장 가운데 like 가 가장 큰 표를 하나씩 count 번 고른다.
-/// 고른 표끼리는 번호가 겹치지 않는다. 그런 표가 더 없을 때만 겹침을 허락한다. 값이 같으면 앞의 것이다.
-pub fn widest(rows: &[[usize; 6]], cost: &[f64], like: &[f64], issued: &[[usize; 6]], count: usize, keep: usize) -> Vec<usize> {
+/// apart 이면 고른 표끼리는 번호가 겹치지 않는다. 그런 표가 더 없을 때만 겹침을 허락한다. 값이 같으면 앞의 것이다.
+pub fn widest(
+    rows: &[[usize; 6]],
+    cost: &[f64],
+    like: &[f64],
+    issued: &[[usize; 6]],
+    count: usize,
+    keep: usize,
+    apart: bool,
+) -> Vec<usize> {
     let bits: Vec<u64> = rows.iter().map(pack).collect();
     let (mut open, mut used, mut chosen) = (Open::new(issued), 0, Vec::new());
     while chosen.len() < count.min(rows.len()) {
-        let mut left: Vec<usize> = (0..rows.len()).filter(|&i| bits[i] & used == 0).collect();
+        let mut left: Vec<usize> = (0..rows.len()).filter(|&i| apart && bits[i] & used == 0).collect();
         if left.is_empty() {
             left = (0..rows.len()).filter(|i| !chosen.contains(i)).collect();
         }

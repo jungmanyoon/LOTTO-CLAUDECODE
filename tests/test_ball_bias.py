@@ -114,6 +114,17 @@ def test_ringing_narrows_the_usual_pool_toward_the_heavy_numbers(pool_of, monkey
 
 
 @pytest.mark.unit
+def test_two_watches_on_the_same_flaw_count_it_once(pool_of, monkeypatch):
+    """번호 기록과 방송이 같은 흠으로 함께 울리면 무게를 더하지 않는다. 더하면 흠이 두 배로 보인다."""
+    one = pool_of(FLAWED)
+    monkeypatch.setattr("src.core.broadcast_watch.measure", lambda until=None: {"on": True, "value": None, "weights": one._lean})
+    both = pool_of(FLAWED)
+    assert np.allclose(both._lean, one._lean) and np.array_equal(both._pool_combos, one._pool_combos)
+    monkeypatch.setattr("src.core.broadcast_watch.measure", lambda until=None: {"on": True, "value": None, "weights": one._lean * 0})
+    assert np.allclose(pool_of(FLAWED)._lean, one._lean / 2) and pool_of(FAIR)._lean is not None
+
+
+@pytest.mark.unit
 def test_only_known_draws_of_the_present_machine_are_used(pool_of, monkeypatch):
     size = lambda *args, **options: len(pool_of(*args, force=True, **options)._pool_combos)  # noqa: E731
     assert size(np.vstack([FAIR, draws(400, 8, HEAVY)]), until=700) == 1000  # 뒤 회차가 DB 에 있어도 보지 않는다.

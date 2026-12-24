@@ -218,6 +218,21 @@ def test_least_shared_tickets_do_not_overlap_when_they_can_avoid_it():
     assert len(seen) > 10 and len(least_shared(pool[:3], 5, np.random.default_rng(0))) == 3
 
 
+def test_a_bundle_prefers_likely_tickets_while_a_flaw_is_on(predictor, monkeypatch):
+    """버릇 감시가 울린 동안에는 덜 몰리는 것보다 1등이 나올 가능성이 큰 조합을 먼저 추린다. 적어 주는 몰림은 그대로다."""
+    model = numbers_model(**{f"n{n}": 0.002 * n for n in range(1, 46)})
+    monkeypatch.setattr(popularity, "load_model", lambda cutoff: model)
+    red = np.isin(np.arange(46), range(21, 31))
+    draw = lambda: [ticket for seed in range(8) for ticket in predictor.bundle(5, seed=seed)]
+    quiet = draw()
+    predictor._lean, predictor._bundle_pool = np.where(red, 0.25, -0.07)[1:], None
+    ringing = draw()
+    count = lambda tickets: np.mean([red[t["numbers"]].sum() for t in tickets])
+    assert count(ringing) > count(quiet) + 0.5
+    for ticket in ringing:
+        assert ticket["crowding"] == pytest.approx(popularity.crowding([ticket["numbers"]], model)[0], abs=0.001)
+
+
 def test_a_bundle_uses_typical_candidates_that_people_buy_least(predictor, monkeypatch):
     crowded = numbers_model(**{f"n{n}": 0.01 * n for n in range(1, 46)})
     monkeypatch.setattr(popularity, "load_model", lambda cutoff: crowded)
