@@ -43,10 +43,12 @@ class ExtremenessPoolPredictor:
     # KEEP 10 에 COMMON 1 이면 81.7%지만, 전형성이 아래 20%인 표가 1%에서 6%로 는다.
     KEEP, COMMON = 30, 3
     QUIET_POWER, QUIET_START, QUIET_FROM = 0.6, 10, 400
-    # 버릇 감시가 울린 동안에는 1등이 나올 가능성이 조합마다 다르다. 표를 고르는 값에 그 가능성의 LEAN_POWER 제곱을 곱한다.
-    # 1.98배이던 한 장의 1등 가능성이 1제곱 2.13배, 2제곱 2.28배, 3제곱 2.47배가 되고, 200장에 하나라도 4등 이상은 0.5, 2.0, 4.0%p 준다
-    # (심은 흠 여섯 가지의 평균).
-    LEAN_POWER = 2.0
+    # 공이나 추첨기에 흠이 있으면 1등이 나올 가능성이 조합마다 다르다. 표를 고르는 값에 그 가능성의 LEAN_POWER 제곱을 곱한다.
+    # 흠이 있을 가능성(감시의 chance)이 절반보다 작으면 (2 x 가능성)의 제곱만큼 줄이고, LEAN_LEAST 보다 작으면 평소와 똑같이 고른다.
+    # 흠이 없으면 어느 조합이나 1등 가능성이 같아, 잘못 기울여도 1등은 잃지 않는다(docs/BALL_BIAS.md).
+    # 5장끼리 번호가 겹치는 것은 기울임이 LEAN_LOOSE(가능성 20%)를 넘어야 허락한다. 흠이 없어도 스무 주에 한 주는 5%를 넘는데,
+    # 그때부터 허락하면 헛되이 기운 5장에 하나라도 5등 이상일 확률이 11.9%에서 11.1%로 준다.
+    LEAN_LEAST, LEAN_LOOSE, LEAN_POWER = 0.05, 0.16, 4.0
     # 묶음 고르기는 전형성이 위 절반인 후보 가운데 덜 몰리는 이만큼에서 고른다. 5%로 좁히면 서로 안 겹치게 고르기 어려워
     # 하나라도 5등 이상일 확률이 줄어든다(20장 42.5% -> 41.5%). 겹침이 같은 조합끼리는 여전히 덜 몰리는 쪽을 쓴다.
     BUNDLE_SHARE = 0.5
@@ -88,7 +90,8 @@ class ExtremenessPoolPredictor:
         self._train_until = None
         self._bundle_pool = None      # (몰림, 전형성 백분위, 그것을 만든 풀)
         self._made_from = None        # 후보를 만들 때 쓴 재료의 지문. outdated 가 견준다
-        self._lean = None             # 버릇 감시가 울린 동안의 번호별 무게(로그). 조용하면 None
+        self._lean = None             # 흠이 있다면 그 번호별 무게(로그)
+        self._tilt = 0.0              # 그 무게를 쳐주는 정도(0~1). 이번 추첨에 흠이 있을 가능성이 정하고, 조용하면 0
         self._stages = None           # 단계 시험을 통과해 자동으로 빠지는 기준. 단계를 쓰지 않는 방식이면 None
 
     # ------------------------------------------------------------------
@@ -276,11 +279,13 @@ class ExtremenessPoolPredictor:
                                   if r >= ball_bias.FIRST])
         filmed = broadcast_watch.measure(until=train_until)  # 방송에서 센 공의 색. 쌓인 회차가 없으면 조용하다.
         ringing = [found['weights'] for found in (bias, filmed) if found['on']]
-        # 번호마다의 무게(로그). 둘 다 울리면 같은 흠을 따로 어림한 것으로 보고 평균을 쓴다. 더하면 흠이 두 배로 보인다.
-        self._lean = lean = np.mean(ringing, axis=0) if ringing else None
-        uneven = self._uneven_numbers(bias, filmed, lean)
-        identity = json.dumps([history, bonus, weight_json, sources, self._stages,
-                               None if lean is None else np.round(lean, 6).tolist()], sort_keys=True)
+        # 둘 다 울리면 같은 흠을 따로 어림한 것으로 보고 평균을 쓴다. 더하면 흠이 두 배로 보인다.
+        lean = np.mean(ringing, axis=0) if ringing else None
+        self._lean = bias['weights'] if lean is None else lean
+        chance = 1.0 if filmed['on'] else bias['chance']
+        self._tilt = min(2 * chance, 1.0) ** 2 if chance >= self.LEAN_LEAST else 0.0
+        uneven = self._uneven_numbers(bias, filmed)
+        identity = json.dumps([history, bonus, weight_json, sources, self._stages, uneven], sort_keys=True)
         wver = f"{wver}_{hashlib.sha256(identity.encode()).hexdigest()[:20]}"
         # 드문 모습 방식은 개수 대신 선의 세기를 적는다.
         _prefix = f"extremeness_pool_{sel_method}_{train_until}_{self._limit if rare else self.target_K}_w"
@@ -328,16 +333,12 @@ class ExtremenessPoolPredictor:
             pool_idx = np.arange(len(pool))
             if self._stages:
                 pool_idx = pool_idx[~self._stage_blocked(pool)]
-            kept = len(pool_idx)
-            if lean is not None:
-                pool_idx = ball_bias.narrow(pool_idx, -share, pool, lean)
-                self.logger.info(f"[추첨기 버릇] 후보를 {len(pool_idx):,}개로 좁힘")
             self._pool_combos, self._pool_quality = (pool, share) if len(pool_idx) == len(pool) else (pool[pool_idx], share[pool_idx])
             self.target_K = len(pool_idx)
             before = rare_patterns.Lines(win_train[:-1], bonus[:-1], rare_patterns.limit_at(train_until - 1))
             table = rare_patterns.describe(lines, before)
             diag = {
-                'method': 'rare', 'limit': self._limit, 'total': TOTAL_COMBINATIONS, 'keep': len(pool_idx), 'before_narrowing': kept,
+                'method': 'rare', 'limit': self._limit, 'total': TOTAL_COMBINATIONS, 'keep': len(pool_idx),
                 'train_until': int(train_until), 'lines': table,
                 'never_seen_removed': sum(row['total'] for line in table for row in line['rows'] if row['gone'] and not row['wins']),
                 'patterns': self._pattern_table(self._pool_combos, None, None, win_train),
@@ -350,9 +351,6 @@ class ExtremenessPoolPredictor:
             scorer.fit(win_train)
             scores = scorer.score(combos).astype(np.float32)
             pool_idx, blocked = self._select_seen_pool(scores, combos, win_train)
-            if lean is not None:
-                pool_idx = ball_bias.narrow(pool_idx, scores, combos, lean)
-                self.logger.info(f"[추첨기 버릇] 후보를 {len(pool_idx):,}개로 좁힘")
             self._pool_combos = combos[pool_idx]
             self._pool_quality = (-scores[pool_idx]).astype(np.float32)
             diag = self._build_tail_diagnostics(scorer, scores, pool_idx, train_until)
@@ -370,9 +368,6 @@ class ExtremenessPoolPredictor:
             comp = scorer.score_components(combos)
             scores = comp['total']
             pool_idx, blocked = self._select_seen_pool(scores, combos, win_train)
-            if lean is not None:
-                pool_idx = ball_bias.narrow(pool_idx, scores, combos, lean)
-                self.logger.info(f"[추첨기 버릇] 후보를 {len(pool_idx):,}개로 좁힘")
             self._pool_combos = combos[pool_idx]
             self._pool_quality = (-scores[pool_idx]).astype(np.float32)
             # 진단 요약 생성(원본 scores 절대 수정 금지, 전체정렬 금지). 로그 + 캐시 저장.
@@ -424,7 +419,7 @@ class ExtremenessPoolPredictor:
 
     def _log_rare_diagnostics(self, diag):
         """드문 모습으로 지운 결과를 기록에 남긴다."""
-        kept, total, lines = diag['before_narrowing'], diag['total'], diag['lines']
+        kept, total, lines = diag['keep'], diag['total'], diag['lines']
         drawn = [line for line in lines if line['cuts']]
         self.logger.info(f"[드문 모습] {total:,}개 가운데 {total - kept:,}개({1 - kept / total:.1%})를 지우고 {kept:,}개를 남김 "
                          f"({diag['train_until']}회까지의 기록으로 모습 {len(lines)}가지 가운데 {len(drawn)}가지에 저마다의 선을 그음)")
@@ -438,17 +433,21 @@ class ExtremenessPoolPredictor:
                  for line in lines if line['before'] is not None]
         self.logger.info(f"  - {diag['train_until']}회 추첨으로 바뀐 선 {len(moved)}가지" + "".join(f": {' / '.join(moved)}" for _ in moved[:1]))
 
-    def _uneven_numbers(self, bias, filmed, lean):
-        """번호 기록과 방송 영상의 감시값을 로그에 남기고, 울렸으면 나오는 정도가 가장 다른 번호 열 개를 [번호, 배율] 로 돌려준다."""
+    def _uneven_numbers(self, bias, filmed):
+        """번호 기록과 방송 영상의 감시값을 로그에 남기고, 눈에 띄게 기울여 고를 때는 나오는 정도가 가장 다른 번호 열 개를 [번호, 배율] 로 돌려준다."""
         from src.core import broadcast_watch
 
-        self.logger.info(f"[추첨기 버릇] 감시값 {bias['value']:.1f}, 문턱 {bias['limit']:.1f} - {'울림' if bias['on'] else '조용함'}")
+        state = ('울림' if bias['on'] else '기울이는 중' if self._tilt >= self.LEAN_LOOSE
+                 else '흠이 사라졌거나 이번에 쓰지 않는 추첨기의 것' if bias['value'] >= bias['limit'] else '조용함')
+        self.logger.info(f"[추첨기 버릇] 감시값 {bias['value']:.1f}, 문턱 {bias['limit']:.1f} - {state}. "
+                         f"이번 추첨에 흠이 있을 가능성 {bias['chance']:.1%}, 번호를 기울이는 정도 {self._tilt:.0%}")
         if filmed['value'] is not None:
             self.logger.info(broadcast_watch.describe(filmed))
-        if lean is None:
+        if self._tilt < self.LEAN_LOOSE:
             return []
+        lean = self._lean
         uneven = [[int(i) + 1, round(float(np.exp(lean[i])), 2)] for i in np.sort(np.argsort(-np.abs(lean), kind='stable')[:10])]
-        self.logger.warning("[추첨기 버릇] 울림. 지우고 남은 후보를 많이 나오는 번호 위주로 좁힙니다. 크게 다른 번호: " +
+        self.logger.warning("[추첨기 버릇] 많이 나오는 번호가 든 표를 먼저 고릅니다. 크게 다른 번호: " +
                             ", ".join(f"{number}번 {ratio}배" for number, ratio in uneven))
         return uneven
 
@@ -955,7 +954,7 @@ class ExtremenessPoolPredictor:
         부를 때마다 다르며 발행 기록에는 남기지 않는다. 발행 목록은 여러 사람이 함께 보므로 따로 고르게 퍼뜨린다.
         include 의 번호가 모두 든 조합만 고르며, 그런 조합이 count장보다 적으면 빈 목록을 돌려준다.
         """
-        from src.core import popularity
+        from src.core import ball_bias, popularity
         from src.core.diversity_selector import least_shared
 
         if self._bundle_pool is None or self._bundle_pool[2] is not self._pool_combos:
@@ -963,9 +962,8 @@ class ExtremenessPoolPredictor:
             if model is None:
                 raise RuntimeError("몰림 모형이 없어 묶음을 고를 수 없습니다")
             ranked, crowd = np.sort(self._pool_quality), popularity.crowding(self._pool_combos, model)
-            self._bundle_pool = (crowd, np.searchsorted(ranked, self._pool_quality) / len(ranked), self._pool_combos, {},
-                                 crowd / self._likely(self._pool_combos))
-        crowd, typicality, pool, ready, order = self._bundle_pool
+            self._bundle_pool = (crowd, np.searchsorted(ranked, self._pool_quality) / len(ranked), self._pool_combos, {})
+        crowd, typicality, pool, ready = self._bundle_pool
         found = None if include else ready.get(count)  # 번호를 정하지 않으면 늘 같으므로 한 번만 추린다.
         if found is None:
             # 정한 번호부터 찾는다. 전형성으로 반을 먼저 버리면 후보가 있는데도 모자란다고 답하게 된다.
@@ -975,29 +973,26 @@ class ExtremenessPoolPredictor:
             if len(found) < count:
                 return []
             least = 40 * count
+            if self._tilt == 1:  # 흠이 있는 쪽이 더 그럴듯하면 가장 많이 나올 조합에서 고른다.
+                keep = max(ball_bias.KEEP * len(found) // len(pool), least)  # 번호를 정해 넣었으면 같은 비율로 좁힌다.
+                found = found[ball_bias.likely(pool[found], self._pool_quality[found], self._lean, keep)]
             drop = max(min(len(found) // 2, len(found) - least), 0)
             found = found[typicality[found] >= np.partition(typicality[found], drop)[drop]]  # 값이 같은 조합은 함께 넣는다
             size = max(int(len(found) * self.BUNDLE_SHARE), least)
             if size < len(found):
-                found = found[np.argpartition(order[found], size - 1)[:size]]
+                found = found[np.argpartition(crowd[found], size - 1)[:size]]
             if not include:
                 ready[count] = found
         generator = np.random.default_rng(seed)
         few = len(found) <= 5000
         if not few:  # 매번 다른 일부만 보면 빠르고, 여러 방문자가 같은 조합을 받는 일도 줄어든다.
             found = generator.choice(found, 5000, replace=False)
-        quiet = np.argsort(np.argsort(order[found])) / len(found)
+        quiet = np.argsort(np.argsort(crowd[found])) / len(found)
         if few:  # 번호를 정해 넣어 조합이 적으면 무작위를 절반 섞어야 부를 때마다 다른 묶음이 나온다.
             quiet = (quiet + generator.random(len(found))) / 2
         chosen = found[least_shared(pool[found], count, generator, quiet)]
         return [{'numbers': pool[i].tolist(), 'crowding': round(float(crowd[i]), 3),
                  'confidence': round(0.5 + 0.45 * float(typicality[i]), 4)} for i in chosen]
-
-    def _likely(self, rows):
-        """버릇 감시가 울린 동안 조합마다의 1등 가능성을 LEAN_POWER 제곱한 값. 조용하면 모두 1이다."""
-        if self._lean is None:
-            return 1.0
-        return np.exp(self.LEAN_POWER * self._lean[np.asarray(rows, np.int64) - 1].sum(axis=1))
 
     def predict(self, num_sets: int = 5, ml_predictions=None,
                 ml_beta: float = 0.4, seed: int = 42, ml_signal=None,
@@ -1005,7 +1000,7 @@ class ExtremenessPoolPredictor:
         """최종 num_sets개 예측 생성. 반환: [{'numbers','confidence','source'}, ...]
 
         이미 나간 표들이 덮지 못한 추첨을 가장 많이 새로 덮는 표를 고른다(diversity_selector.widest). 한 번에 고른 표끼리는
-        번호가 겹치지 않는다(버릇 감시가 울린 동안은 예외). 7장 이하에서는 이 표들의 정확한 3개+/4개+ 적중 확률을 portfolio_probability 에 넣는다.
+        번호가 겹치지 않는다(흠이 있다고 보고 고를 때는 예외). 7장 이하에서는 이 표들의 정확한 3개+/4개+ 적중 확률을 portfolio_probability 에 넣는다.
         균등 추첨을 가정한 값이며 confidence(전형성)와 다르다.
 
         Args:
@@ -1061,8 +1056,10 @@ class ExtremenessPoolPredictor:
         rank = np.searchsorted(np.sort(quality), quality)
         like = standard(weights[pool.astype(np.int64) - 1].mean(axis=1)) + self.COMMON * standard(rank) if len(pool) else rank
         avoid = sorted(issued) if os.environ.get('LOTTO_GLOBAL_COVER', '1') != '0' else []
-        # 흠이 있는 동안에는 5장끼리 번호가 겹치는 것도 허락한다. 막으면 많이 나오는 번호를 한두 장에만 넣게 된다.
-        chosen = widest(pool, cost / self._likely(pool), like, avoid, num_sets, self.KEEP, apart=self._lean is None)
+        if self._tilt:  # 많이 나올 번호가 든 표를 먼저
+            cost = cost / np.exp(self._tilt * self.LEAN_POWER * self._lean[pool.astype(np.int64) - 1].sum(axis=1))
+        # 5장끼리 겹치는 것을 막으면 많이 나올 번호를 한두 장에만 넣게 된다. 흠이 꽤 그럴듯할 때만 허락한다.
+        chosen = widest(pool, cost, like, avoid, num_sets, self.KEEP, apart=self._tilt < self.LEAN_LOOSE)
         tickets = [tuple(sorted(map(int, pool[i]))) for i in chosen]
         portfolio_summary = None
         if tickets and num_sets <= 7:

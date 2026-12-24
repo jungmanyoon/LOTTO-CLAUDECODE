@@ -2761,6 +2761,7 @@ HTML_TEMPLATE_V2 = """
                 document.getElementById('bundleChance').innerHTML = '<b>한 장이라도 5등 이상일 확률은 ' + (chance * 100).toFixed(1) + '%</b>입니다(아무렇게나 고른 ' + n + '장은 ' +
                     (any * 100).toFixed(1) + '%). ' + (chance > any
                     ? '번호가 덜 겹쳐, 한꺼번에 맞는 대신 맞는 회차가 늘어납니다. 평균 당첨 장수는 같습니다.'
+                    : r.data.uneven ? '공이 한쪽으로 치우쳐 보여 많이 나오는 번호 위주로 골랐기 때문에 서로 겹칩니다. 이 확률은 고르게 뽑힐 때의 값입니다.'
                     : '누른 번호를 모든 장에 넣어 서로 겹치기 때문에 낮아집니다.');
             }, 50);
         }
@@ -3049,7 +3050,7 @@ HTML_TEMPLATE_V2 = """
                     '이미 1등이었던 조합도 같은 번호가 다시 나온 적이 없어 뺍니다. 새 회차가 들어오면 모습마다 다시 셉니다. ' :
                     '여러 특징을 합친 점수로 고른 뒤, 1등에서 한 번도 안 나온 모습과 이미 1등이었던 조합 ' + count(pool.never_seen_removed) + '개를 더 뺐습니다. ') +
                 '붉은 줄은 1등에서 한 번도 안 나온 모습입니다.</p>' +
-                (pool.uneven.length ? '<p class="policy-note"><b>요즘 당첨 기록이나 방송에서 센 공이 우연으로 보기 어려울 만큼 한쪽으로 치우쳐, 지우고 남은 후보를 많이 나오는 번호 위주로 더 좁혔습니다.</b> 이 동안에는 그런 번호가 든 조합을 먼저 뽑으므로 추천 번호끼리 겹치는 번호가 많습니다. 크게 다른 번호: ' +
+                (pool.uneven.length ? '<p class="policy-note"><b>요즘 당첨 기록이나 방송에서 센 공이 한쪽으로 치우쳐 보여, 많이 나오는 번호가 든 표를 먼저 고릅니다.</b> 그래서 추천 번호끼리 겹치는 번호가 많습니다. 크게 다른 번호: ' +
                     pool.uneven.map(([number, ratio]) => number + '번 ' + ratio.toFixed(2) + '배').join(' · ') + '</p>' : '') +
                 '<div class="pat-grid">' + pool.patterns.map((p, i) =>
                     '<details class="disc"' + (wide || i === 0 ? ' open' : '') + '><summary>' + escapeHtml(p.label) + '</summary>' +
@@ -4324,11 +4325,6 @@ def get_extremeness_pool():
                 if entry.get('pool_ratio') is not None:
                     resp['pool_ratio'] = entry.get('pool_ratio')
                 break
-        # 추첨기 버릇 감시가 울려 후보를 더 좁혔으면 실제로 남긴 수를 알린다. 위의 성적은 좁히기 전의 양을 잰 것이라 뺀다.
-        pool = _read_pool_summary(Path(root))
-        if pool and pool['uneven']:
-            resp = {'error': False, 'target_K': pool['kept'], 'total_combinations': TOTAL,
-                    'pool_ratio': pool['kept'] / TOTAL, 'round': pool['round'], 'evidence': resp['evidence']}
         return jsonify(resp)
     except Exception as e:
         logging.error(f"[API] 극단성 풀 지표 조회 실패: {e}")
@@ -4347,7 +4343,7 @@ def _rare_pool_metrics(root, total):
     kept = pool['kept'] if pool else round(row['ratio'] * total)
     metrics = {'error': False, 'target_K': kept, 'total_combinations': total, 'pool_ratio': kept / total,
                'round': pool['round'] if pool else tested['round'], 'limit': limit}
-    if row and not (pool and pool['uneven']):  # 버릇 감시가 울려 더 좁혔으면 아래 성적은 지금 후보의 것이 아니다.
+    if row:
         rounds = tested['rounds']
         metrics.update({
             'coverage': row['hits'] / rounds, 'lift': row['hits'] / row['expected'], 'observed_hits': row['hits'],
@@ -4376,10 +4372,8 @@ def get_why():
     rows = rare_patterns.reasons(numbers, rare_patterns.Lines(history, bonus, rare_patterns.limit_at(latest)))
     won = next((r for r, drawn in zip(rounds, history) if drawn == numbers), None)
     staged = bool(rules) and bool(stage_rules.blocked([numbers], rules, history, bonus)[0])
-    pool = _read_pool_summary(Path(__file__).resolve().parents[2])
     note = (f'{won}회 1등 번호입니다.' if won else '단계 시험을 통과한 기준에 걸립니다.' if staged
             else f"역대 1등에서 {'거의' if rows[0]['wins'] else '한 번도'} 안 나온 모습이 있습니다." if rows[0]['gone']
-            else '다만 요즘 덜 나오는 번호가 들어 있으면 더 좁힌 후보에서는 빠질 수 있습니다.' if pool and pool['uneven']
             else '이 번호의 모습은 모두 역대 1등에서 나온 적이 있습니다.' if min(row['wins'] for row in rows) else '')
     return jsonify({'numbers': numbers, 'round': latest, 'reasons': rows, 'note': note,
                     'kept': not (won or staged or rows[0]['gone'])})
@@ -4475,11 +4469,9 @@ def get_bundle():
         logging.exception("[API] 묶음 고르기 실패")
         return jsonify({'error': f'묶음을 고르지 못했습니다: {exc}'}), 500
     if not tickets:
-        pool = _read_pool_summary(Path(__file__).resolve().parents[2])
-        rare = ' 요즘 덜 나오는 번호는 후보에서 많이 빠져 있습니다.' if pool and pool['uneven'] else ''
-        return jsonify({'error': f'고른 번호가 모두 든 후보가 {count}장보다 적습니다.{rare} 번호를 하나 빼 보세요.'}), 404
+        return jsonify({'error': f'고른 번호가 모두 든 후보가 {count}장보다 적습니다. 번호를 하나 빼 보세요.'}), 404
     # 준비하는 사이 새 회차가 들어올 수 있으므로, 후보를 만든 회차를 기준으로 알린다.
-    return jsonify({'round': predictor._train_until + 1, 'tickets': tickets})
+    return jsonify({'round': predictor._train_until + 1, 'tickets': tickets, 'uneven': predictor._tilt == 1})
 
 
 @app.route('/api/generate-predictions', methods=['POST'])

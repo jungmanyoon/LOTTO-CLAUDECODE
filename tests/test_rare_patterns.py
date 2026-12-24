@@ -363,19 +363,19 @@ def test_passed_stages_are_removed_as_well(make, monkeypatch):
     assert keys(staged._pool_combos) == keys(plain._pool_combos[odd < 4]) and (odd >= 4).any()
 
 
-def test_a_color_flaw_seen_on_the_broadcast_narrows_the_pool(make, monkeypatch, caplog):
+def test_a_color_flaw_seen_on_the_broadcast_turns_the_tickets_not_the_pool(make, monkeypatch, caplog):
     plain = make.new()
     plain.build_pool()
+    assert plain._tilt == 0
     weights = np.repeat([0.0, 0, 0.35, 0, 0], [10, 10, 10, 10, 5])
     filmed = {"on": True, "value": 21.0, "limit": 18.0, "rounds": 6, "weights": weights, "flaw": (2, 1.4, 1.0)}
     asked = []
     monkeypatch.setattr("src.core.broadcast_watch.measure", lambda until=None: asked.append(until) or filmed)
-    monkeypatch.setattr("src.core.ball_bias.KEEP", 1000)
-    narrowed = make.new()
+    leaning = make.new()
     with caplog.at_level(logging.INFO):
-        assert narrowed.build_pool() == 1000 and asked == [700]
-    red = lambda pool: ((pool >= 21) & (pool <= 30)).sum(axis=1).mean()
-    assert keys(narrowed._pool_combos) < keys(plain._pool_combos) and red(narrowed._pool_combos) > red(plain._pool_combos) + 0.7
+        leaning.build_pool()
+    assert asked == [700] and np.array_equal(leaning._pool_combos, plain._pool_combos)  # 후보는 그대로다.
+    assert leaning._tilt == 1 and np.array_equal(leaning._lean, weights)
     assert "빨간 공이 구멍 앞에 평소의 1.4배" in caplog.text and "21번 1.42배" in caplog.text
 
 
@@ -457,8 +457,6 @@ def test_page_numbers_follow_the_pool_and_the_weekly_file(client, monkeypatch):
     pool["limit"] = rare.NEVER
     assert client.get("/api/pattern-lines").get_json()["never"] and client.get("/api/historical-filter-policy").get_json()["removed"]["never"]
     pool["limit"] = 10
-    pool["uneven"] = [[45, 1.28]]
-    assert "observed_hits" not in client.get("/api/extremeness-pool").get_json()  # 좁힌 후보의 성적이 아니다
     monkeypatch.setattr(dash, "_read_pool_summary", lambda root: None)
     assert client.get("/api/pattern-lines").status_code == 503
     assert client.get("/api/extremeness-pool").get_json()["target_K"] == round(0.2 * 8_145_060)

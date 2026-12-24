@@ -135,28 +135,37 @@ def test_issued_tickets_steer_the_next_batch_to_uncovered_draws(predictor, monke
 
 
 @pytest.mark.parametrize("count", [0, 600])
-def test_every_seed_draws_another_part_of_the_pool(predictor, count):
+def test_every_seed_draws_another_part_of_the_pool(predictor, count, monkeypatch):
     """발행이 쌓여도 seed 가 다르면 다른 번호가 나온다. 기록이 따로인 화면 서버와 매시 작업이 같은 번호를 내지 않게 한다."""
     issued = predictor._pool_combos[:count].tolist()
     draw = lambda seed: [tuple(p["numbers"]) for p in predictor.predict(prior_tickets=issued, seed=seed)]
     batches = [draw(seed) for seed in range(6)]
     assert all(len({n for t in batch for n in t}) == 30 for batch in batches)
     assert len({t for batch in batches for t in batch}) >= 20 and draw(3) == batches[3]  # 여기서는 후보의 절반씩 뽑아 본다.
+    monkeypatch.setattr(predictor, "DRAW_LEAST", 2000)  # 운영에서는 후보의 50분의 1만 뽑아 본다.
+    predictor._lean, predictor._tilt = np.where(np.arange(45) < 10, 0.3, 0.0), 1.0  # 흠이 있다고 보고 고를 때도
+    leaned = [draw(seed) for seed in range(6)]
+    assert np.mean([number <= 10 for batch in leaned for t in batch for number in t]) > 0.4
+    assert len({t for batch in leaned for t in batch}) >= 20 and draw(3) == leaned[3]
 
 
 def test_a_flaw_puts_the_likely_tickets_first(predictor):
-    """버릇 감시가 울린 동안에는 1등이 나올 가능성이 큰 표를 먼저 고르고, 5장끼리 번호가 겹치는 것도 허락한다."""
+    """흠이 있을 가능성이 클수록 1등이 나올 가능성이 큰 표를 먼저 고르고, 5장끼리 번호가 겹치는 것도 허락한다."""
     issued, red = predictor._pool_combos[::60].tolist(), np.isin(np.arange(46), range(21, 31))
     draw = lambda: np.array([[p["numbers"] for p in predictor.predict(prior_tickets=issued, seed=seed)] for seed in range(5)])
+    count = lambda batches: red[batches].sum(axis=2).mean()
     quiet = draw()
-    assert predictor._lean is None and all(len(np.unique(batch)) == 30 for batch in quiet)
+    assert predictor._tilt == 0 and all(len(np.unique(batch)) == 30 for batch in quiet)
     predictor._lean = np.where(red, 0.25, -0.07)[1:]
+    assert np.array_equal(draw(), quiet)  # 조용하면 배운 무게가 있어도 쓰지 않는다.
+    predictor._tilt = 0.1
+    slight = draw()
+    assert all(len(np.unique(batch)) == 30 for batch in slight)  # 가능성이 낮을 때는 5장끼리 겹치지 않게 둔다.
+    predictor._tilt = 1.0
     ringing = draw()
-    assert red[ringing].sum(axis=2).mean() > red[quiet].sum(axis=2).mean() + 1
+    assert count(ringing) > count(slight) + 0.5 and count(slight) == 2 > count(quiet)  # 겹치지 않는 5장에 빨간 번호 열 개를 모두 쓴다.
     assert min(len(np.unique(batch)) for batch in ringing) < 30 and all(len({*map(tuple, batch.tolist())}) == 5 for batch in ringing)
     assert not {tuple(t) for batch in ringing.tolist() for t in batch} & {tuple(t) for t in issued}
-    predictor._lean = None
-    assert np.array_equal(draw(), quiet)
 
 
 def test_the_first_tickets_of_a_draw_are_not_stuck_to_small_numbers(predictor):

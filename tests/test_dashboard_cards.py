@@ -95,8 +95,10 @@ def test_a_bundle_is_asked_from_the_server_and_explained():
   const good = pickBundle(5); waiting[6]({ok: true, data: {tickets}}); await good;
   const next = pickBundle(5); waiting[7]({ok: true, data: {tickets, round: 1257}}); await next;
   seen.next = [cardView.bundle, made.bundleNote.innerHTML, cards()];
+  const uneven = pickBundle(5); waiting[8]({ok: true, data: {uneven: true, tickets: tickets.map(t => ({...t, numbers: [1, 2, 3, 4, 5, 6]}))}}); await uneven;
+  seen.uneven = made.bundleChance.innerHTML; closeBundle();
   const gone = pickBundle(5); made.bundleNote.isConnected = false; made.bundleNote.innerHTML = '사라진 칸';
-  waiting[8]({ok: true, data: {tickets}}); await gone; seen.gone = [cardView.bundle, made.bundleNote.innerHTML];
+  waiting[9]({ok: true, data: {tickets}}); await gone; seen.gone = [cardView.bundle, made.bundleNote.innerHTML];
   displayWeekPredictions({all_predictions: issued, winning_numbers: {numbers: [1, 2, 3, 4, 5, 6], bonus: 7}});
   seen.drawn = made.predictionsContent.innerHTML.includes('>묶음 고르기<');
   process.stdout.write(JSON.stringify(seen));
@@ -107,6 +109,7 @@ def test_a_bundle_is_asked_from_the_server_and_explained():
     assert "평균의 84%로 추정" in out["note"] and "복사해 두세요" in out["note"] and out["note"].count("\n") == 4
     assert "11.9%" in out["chance"] and "11.4%" in out["chance"] and "평균 당첨 장수는 같습니다" in out["chance"]
     assert "2.4%" in out["same"] and "겹치기 때문에 낮아집니다" in out["same"] and "늘어납니다" not in out["same"]
+    assert "많이 나오는 번호 위주로" in out["uneven"] and "누른 번호" not in out["uneven"]
     assert out["closed"] == [12, "", "서로 덜 겹치는 순", "bundleToggle"]
     assert out["late"] == [None, "", "섞은 순서"]  # 기다리는 사이 다른 단추를 누르면 늦게 온 묶음은 버린다.
     # 화면을 켜 둔 사이 서버가 다음 회차로 넘어가면 그 번호를 보이지 않고, 앞 묶음도 거둔다.
@@ -551,9 +554,11 @@ def bundle_server(client, monkeypatch):
     """묶음 고르기 API 가 부르는 것들을 가짜로 바꾼다. 무엇을 몇 번 불렀는지 calls 에 남는다."""
     from types import SimpleNamespace
 
-    calls = {"latest": 1255, "arrived": 0, "built": 0, "asked": [], "tickets": [{"numbers": [1, 2, 3, 4, 5, 6]}], "closed": None}
+    calls = {"latest": 1255, "arrived": 0, "built": 0, "asked": [], "tickets": [{"numbers": [1, 2, 3, 4, 5, 6]}], "closed": None, "tilt": 0.0}
 
     class Predictor:
+        _tilt = property(lambda self: calls["tilt"])
+
         def build_pool(self):
             calls["built"] += 1
             calls["latest"] += calls["arrived"]
@@ -583,11 +588,13 @@ def bundle_server(client, monkeypatch):
 def test_bundle_api_reuses_one_pool_per_round(bundle_server):
     client, calls = bundle_server
     reply = client.get("/api/bundle?count=5&include=17,7")
-    assert reply.status_code == 200 and reply.get_json() == {"round": 1256, "tickets": calls["tickets"]}
+    assert reply.status_code == 200 and reply.get_json() == {"round": 1256, "tickets": calls["tickets"], "uneven": False}
     client.get("/api/bundle?count=20")
     assert calls["asked"] == [(5, []), (5, [7, 17]), (20, [])] and calls["built"] == 1  # 처음 한 번은 준비용이다.
     calls["latest"] = 1256  # 새 회차가 들어오면 그 회차의 후보로 다시 만든다.
     assert client.get("/api/bundle?count=10").get_json()["round"] == 1257 and calls["built"] == 2
+    calls["tilt"] = 1.0  # 공에 흠이 있다고 보고 골랐으면 그렇다고 알린다.
+    assert client.get("/api/bundle?count=10").get_json()["uneven"] is True
 
 
 def test_bundle_api_names_the_round_its_pool_was_built_for(bundle_server):
@@ -615,10 +622,7 @@ def test_bundle_api_explains_why_it_cannot_answer(bundle_server, monkeypatch):
     assert waiting.status_code == 409 and waiting.get_json()["preparing"] and calls["built"] == 0
     monkeypatch.setattr(dash._pool_warmer, "ensure", lambda latest: True)
     calls["tickets"] = []
-    empty = [client.get("/api/bundle?count=5&include=1,2,3,4,5").get_json()["error"]]
-    monkeypatch.setattr(dash, "_read_pool_summary", lambda root: {"uneven": [[45, 1.28]]})
-    empty.append(client.get("/api/bundle?count=5&include=1,2,3,4,5").get_json()["error"])
-    assert all("번호를 하나 빼" in text for text in empty) and ["덜 나오는 번호" in text for text in empty] == [False, True]
+    assert "번호를 하나 빼" in client.get("/api/bundle?count=5&include=1,2,3,4,5").get_json()["error"]
     calls["tickets"] = RuntimeError("몰림 모형이 없어 묶음을 고를 수 없습니다")
     failed = client.get("/api/bundle?count=5")
     assert failed.status_code == 500 and "몰림 모형이 없어" in failed.get_json()["error"]
