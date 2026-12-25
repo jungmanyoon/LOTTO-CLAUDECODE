@@ -11,7 +11,7 @@ import statistics
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
-PROJECT_ROOT = r"d:\VisualStudio\04.로또_신버전\250727_CLAUDE CODE_R0"
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, PROJECT_ROOT)
 
 DB_PATH = os.path.join(PROJECT_ROOT, 'data', 'lotto_numbers.db')

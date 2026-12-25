@@ -121,7 +121,7 @@ class LSTMPredictor:
         else:
             self.model = self._build_lstm_model()
     
-    def _build_lstm_model(self) -> Sequential:
+    def _build_lstm_model(self) -> 'Sequential':  # TensorFlow 가 없어도 이 파일을 불러올 수 있게 이름으로만 적는다.
         """LSTM 모델 구축
         
         Returns:

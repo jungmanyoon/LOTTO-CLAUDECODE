@@ -633,46 +633,6 @@ class FilterValidator:
             import traceback
             logging.debug(traceback.format_exc())
 
-    def apply_optimized_settings_to_config(self, optimized_criteria: Dict[str, Any]) -> bool:
-        """최적화된 필터 설정을 config.yaml에 자동 반영
-        
-        Args:
-            optimized_criteria: 최적화된 필터 설정
-            
-        Returns:
-            bool: 성공 여부
-        """
-        import yaml
-        
-        try:
-            # 현재 config.yaml 읽기
-            config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'config.yaml')
-            
-            with open(config_path, 'r', encoding='utf-8') as f:
-                config = yaml.safe_load(f)
-            
-            # 최적화된 설정 반영
-            for filter_name, criteria in optimized_criteria.items():
-                if filter_name in config['filters']['criteria']:
-                    # 기존 설정과 병합
-                    if isinstance(criteria, dict):
-                        config['filters']['criteria'][filter_name].update(criteria)
-                    else:
-                        config['filters']['criteria'][filter_name] = criteria
-                    
-                    logging.info(f"[Config 업데이트] {filter_name}: {criteria}")
-            
-            # config.yaml에 저장
-            with open(config_path, 'w', encoding='utf-8') as f:
-                yaml.dump(config, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
-            
-            logging.info("\n[O] config.yaml에 최적화된 필터 설정이 자동 반영되었습니다.")
-            return True
-            
-        except Exception as e:
-            logging.error(f"Config 파일 업데이트 중 오류: {str(e)}")
-            return False
-
     def _save_to_performance_tracker(self, results: Dict[str, Any]):
         """검증 결과를 PerformanceTracker 데이터베이스에 저장
 

@@ -543,5 +543,5 @@ class TestPerformance:
         simulator.load_historical_data(sample_winning_numbers)
         elapsed = time.time() - start_time
 
-        # 100개 데이터 처리에 1초 미만
-        assert elapsed < 1.0
+        # 지나치게 느려졌는지만 본다. 바쁜 컴퓨터를 생각해 넉넉히 둔다.
+        assert elapsed < 10.0

@@ -9,7 +9,7 @@ import sys
 import json
 import numpy as np
 import pandas as pd
-from typing import List, Dict, Tuple, Optional
+from typing import Any, List, Dict, Tuple, Optional
 from datetime import datetime
 import logging
 from sklearn.model_selection import TimeSeriesSplit

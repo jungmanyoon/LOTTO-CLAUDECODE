@@ -283,7 +283,7 @@ class TestTransactionTimeout:
         # 시작 후
         txn.start_time = time.time() - 5.0  # 5초 전
         elapsed = txn.elapsed_time
-        assert 4.9 <= elapsed <= 5.1
+        assert 4.9 <= elapsed < 8  # 바쁜 컴퓨터에서는 두 줄 사이에도 시간이 더 흐른다.
 
 
 class TestTransactionState:

@@ -1,8 +1,8 @@
 # 로또 번호 예측 시스템
 
-[![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests](https://img.shields.io/badge/tests-70%25%2B%20coverage-green.svg)](tests/)
+[![Tests](https://github.com/jungmanyoon/LOTTO-CLAUDECODE/actions/workflows/tests.yml/badge.svg)](https://github.com/jungmanyoon/LOTTO-CLAUDECODE/actions/workflows/tests.yml)
 
 역대 1등 번호를 모습 124가지로 나눠 세고, **모습마다 선을 따로 그어 1등이 한 번도 안 나온 값이 하나라도 있는 조합을 제거**합니다.
 8,145,060개 중 약 798만 개를 남기고(약 2% 제거), 남은 후보에서 이미 낸 표가 덮지 못한 추첨을 가장 많이 덮는 5장을 서로 겹치지 않게 고릅니다.
@@ -116,7 +116,7 @@ python main.py --once
 python main.py              # 대시보드 http://127.0.0.1:5001 및 새 회차 감지 유지
 
 # 테스트 실행
-python -m pytest tests/     # 커버리지 70% 기준 적용
+python -m pytest tests/ --no-cov     # 커버리지까지 재려면 --no-cov 를 뺀다(목표 70%, 2026-12-25 현재 약 53%)
 
 # 캐시/모델 오류 해결
 python src/scripts/clear_model_cache.py
@@ -179,7 +179,7 @@ python src/scripts/clear_model_cache.py
 
 ## 📋 요구사항
 
-- **Python**: 3.8+ (3.11.9 테스트 완료)
+- **Python**: 3.11 (서버, 매시 작업, 자동 시험이 모두 3.11)
 - **OS**: Windows (권장), Linux/Mac 지원
 - **메모리**: 4GB+ 권장 (8GB+ 최적)
 - **저장공간**: ~2.5GB (모델 캐시 1.7GB + 데이터베이스 500MB)
@@ -289,7 +289,7 @@ python src/scripts/analyze_filters.py            # 필터 효과 분석
 │   ├── scripts/                 # 유틸리티 스크립트
 │   │   └── enhanced_dashboard_v2.py  # 웹 대시보드
 │   └── utils/                   # 유틸리티
-├── tests/                       # 테스트 (70%+ 커버리지)
+├── tests/                       # 테스트
 ├── data/                        # 데이터베이스 파일
 ├── cache/                       # 모델 캐시 (~1.7GB)
 ├── logs/                        # 로그 파일
@@ -342,7 +342,7 @@ python -m pytest -m unit          # 단위 테스트만
 python -m pytest -m integration   # 통합 테스트만
 ```
 
-**테스트 커버리지**: 70%+ (pytest.ini에서 강제)
+**테스트 커버리지**: 약 53% (2026-12-25, 목표 70%). 코드를 올리면 리눅스와 윈도우에서 시험을 모두 돌리고, 52% 아래로 떨어지면 실패로 알립니다.
 
 ## 📚 API 문서
 

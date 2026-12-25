@@ -3090,16 +3090,6 @@ def main():
             from src.core.parallel_filter_manager import ParallelFilterManager
             parallel_filter_manager = ParallelFilterManager(filter_manager)
         
-        # ML 예측기를 필터에 연결 (사용 가능한 경우)
-        if ML_AVAILABLE and 'ensemble_predictor' in locals() and filter_manager is not None:
-            try:
-                ml_filter = filter_manager.filters.get('ml_prediction')
-                if ml_filter:
-                    ml_filter.set_predictor(ensemble_predictor)
-                    logging.info("[ML 필터] 앙상블 예측기가 ML 필터에 연결되었습니다.")
-            except Exception as e:
-                logging.warning(f"ML 필터 연결 실패: {str(e)}")
-        
         # 필터 검증 실행 (신규)
         if not args.skip_validation and not _skip_legacy_filters:
             _v_start = max(1, latest_round - 100)

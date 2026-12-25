@@ -13,7 +13,7 @@ import re
 import pytest
 
 # Set proper paths
-PROJECT_ROOT = r'd:\VisualStudio\04.로또_신버전\250727_CLAUDE CODE_R0'
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def read_source_file(relative_path):
