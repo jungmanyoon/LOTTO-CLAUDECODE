@@ -52,6 +52,7 @@ class ExtremenessPoolPredictor:
     # 묶음 고르기는 전형성이 위 절반인 후보 가운데 덜 몰리는 이만큼에서 고른다. 5%로 좁히면 서로 안 겹치게 고르기 어려워
     # 하나라도 5등 이상일 확률이 줄어든다(20장 42.5% -> 41.5%). 겹침이 같은 조합끼리는 여전히 덜 몰리는 쪽을 쓴다.
     BUNDLE_SHARE = 0.5
+    BUNDLE_LOOK = 20_000  # 묶음을 고를 때 한 번에 견주는 후보 수. 5,000개보다 확률과 몰림이 모두 낫고, 5장에 0.03초 걸린다.
 
     def __init__(self, db_manager, target_K: Optional[int] = None,
                  weights_path: str = "configs/extremeness_weights.json",
@@ -948,11 +949,12 @@ class ExtremenessPoolPredictor:
             out[np.asarray(ticket_indices)[found]] = np.searchsorted(q_sorted, np.asarray(q)[pool_indices]) / max(n, 1)
         return out.tolist()
 
-    def bundle(self, count: int, include=(), seed=None) -> List[Dict]:
+    def bundle(self, count: int, include=(), seed=None, held=()) -> List[Dict]:
         """한 사람이 살 count장: 하나라도 5등 이상일 확률이 가장 높게 서로 덜 겹치고, 같은 조건이면 덜 몰린다.
 
         부를 때마다 다르며 발행 기록에는 남기지 않는다. 발행 목록은 여러 사람이 함께 보므로 따로 고르게 퍼뜨린다.
         include 의 번호가 모두 든 조합만 고르며, 그런 조합이 count장보다 적으면 빈 목록을 돌려준다.
+        held 는 앞에 골라 둔 표다. 다시 내지 않고, 그 표까지 합쳐 확률이 가장 높게 이어 고른다.
         """
         from src.core import ball_bias, popularity
         from src.core.diversity_selector import least_shared
@@ -984,13 +986,17 @@ class ExtremenessPoolPredictor:
             if not include:
                 ready[count] = found
         generator = np.random.default_rng(seed)
-        few = len(found) <= 5000
+        few = len(found) <= self.BUNDLE_LOOK
         if not few:  # 매번 다른 일부만 보면 빠르고, 여러 방문자가 같은 조합을 받는 일도 줄어든다.
-            found = generator.choice(found, 5000, replace=False)
+            found = generator.choice(found, self.BUNDLE_LOOK, replace=False)
+        for ticket in held:
+            found = found[(pool[found] != sorted(ticket)).any(axis=1)]
+        if len(found) < count:
+            return []
         quiet = np.argsort(np.argsort(crowd[found])) / len(found)
         if few:  # 번호를 정해 넣어 조합이 적으면 무작위를 절반 섞어야 부를 때마다 다른 묶음이 나온다.
             quiet = (quiet + generator.random(len(found))) / 2
-        chosen = found[least_shared(pool[found], count, generator, quiet)]
+        chosen = found[least_shared(pool[found], count, generator, quiet, held)]
         return [{'numbers': pool[i].tolist(), 'crowding': round(float(crowd[i]), 3),
                  'confidence': round(0.5 + 0.45 * float(typicality[i]), 4)} for i in chosen]
 

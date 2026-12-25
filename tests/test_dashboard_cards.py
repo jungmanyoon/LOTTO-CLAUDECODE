@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from src.core.diversity_selector import SHARED_PRIZE_DRAWS
+from src.core.prize_probability import portfolio_probability
 from src.scripts import enhanced_dashboard_v2 as dash
 
 PAGE = dash.HTML_TEMPLATE_V2
@@ -99,6 +100,15 @@ def test_a_bundle_is_asked_from_the_server_and_explained():
   seen.uneven = made.bundleChance.innerHTML; closeBundle();
   const gone = pickBundle(5); made.bundleNote.isConnected = false; made.bundleNote.innerHTML = '사라진 칸';
   waiting[9]({ok: true, data: {tickets}}); await gone; seen.gone = [cardView.bundle, made.bundleNote.innerHTML];
+  made.bundleNote.isConnected = true; closeBundle();
+  const again = pickBundle(5); waiting[10]({ok: true, data: {tickets}}); await again; seen.offer = made.bundleNote.innerHTML;
+  const extra = tickets.map(t => ({...t, numbers: t.numbers.map(n => n + 15)})), more = pickBundle(5, true);
+  waiting[11]({ok: true, data: {tickets: extra}}); await more;
+  seen.more = [asked[11], cardView.bundle.map(p => p.numbers), cards(), made.pickCount.textContent, made.bundleChance.innerHTML, made.bundleNote.innerHTML, made.focused];
+  const stuck = pickBundle(5, true); waiting[12]({ok: false, error: '번호를 하나 빼 보세요.'}); await stuck;
+  seen.stuck = [cardView.bundle.length, made.bundleNote.innerHTML, made.bundleChance.innerHTML];
+  cardView.bundle = Array.from({length: 9}, () => tickets).flat(); const last = pickBundle(5, true); waiting[13]({ok: true, data: {tickets}}); await last;
+  seen.full = [cardView.bundle.length, made.bundleNote.innerHTML]; closeBundle();
   displayWeekPredictions({all_predictions: issued, winning_numbers: {numbers: [1, 2, 3, 4, 5, 6], bonus: 7}});
   seen.drawn = made.predictionsContent.innerHTML.includes('>묶음 고르기<');
   process.stdout.write(JSON.stringify(seen));
@@ -116,6 +126,16 @@ def test_a_bundle_is_asked_from_the_server_and_explained():
     assert out["next"][0] is None and "새 회차가 시작됐습니다" in out["next"][1] and out["next"][2] == 12
     assert out["failed"][0] is None and "번호를 하나 빼" in out["failed"][1] and out["moved"] is None
     assert out["gone"] == [None, "사라진 칸"]  # 회차를 바꾸거나 새 예측을 만드느라 칸이 사라졌으면 아무것도 하지 않는다.
+    # 이어 고르면 앞에 고른 표를 서버에 알리고, 그 뒤에 붙여 합친 확률을 적는다.
+    url, bundle, shown, label, chance, note, focused = out["more"]
+    assert "5장 더 고르기" in out["offer"] and "더한" not in out["offer"]
+    assert url == "/api/bundle?count=5&include=&have=" + ",".join("-".join(map(str, t)) for t in bundle[:5])
+    assert len(bundle) == shown == 10 and label == "10장" and focused == "bundleMore"
+    assert f"{portfolio_probability(bundle)['probability'] * 100:.1f}%" in chance and "아무렇게나 고른 10장은 21.4%" in chance
+    assert "10장 모두 복사" in note and "더한 5장만 복사" in note
+    # 이어 고르지 못해도 앞에 고른 표는 남는다. 50장이 차면 더 고르는 단추가 없다.
+    assert out["stuck"][0] == 10 and "번호를 하나 빼" in out["stuck"][1] and "10장 모두 복사" in out["stuck"][1] and "10장은" in out["stuck"][2]
+    assert out["full"][0] == 50 and "5장 더 고르기" not in out["full"][1]
 
 
 @needs_node
@@ -567,8 +587,8 @@ def bundle_server(client, monkeypatch):
         def outdated(self, latest):
             return self._train_until < latest
 
-        def bundle(self, count, include=()):
-            calls["asked"].append((count, list(include)))
+        def bundle(self, count, include=(), held=()):
+            calls["asked"].append((count, list(include), *([held] if held else [])))
             if isinstance(calls["tickets"], Exception):
                 raise calls["tickets"]
             return calls["tickets"]
@@ -595,6 +615,8 @@ def test_bundle_api_reuses_one_pool_per_round(bundle_server):
     assert client.get("/api/bundle?count=10").get_json()["round"] == 1257 and calls["built"] == 2
     calls["tilt"] = 1.0  # 공에 흠이 있다고 보고 골랐으면 그렇다고 알린다.
     assert client.get("/api/bundle?count=10").get_json()["uneven"] is True
+    client.get("/api/bundle?count=5&have=1-2-3-4-5-6,45-7-8-9-10-11")
+    assert calls["asked"][-1] == (5, [], [[1, 2, 3, 4, 5, 6], [45, 7, 8, 9, 10, 11]])
 
 
 def test_bundle_api_names_the_round_its_pool_was_built_for(bundle_server):
@@ -609,7 +631,8 @@ def test_bundle_api_explains_why_it_cannot_answer(bundle_server, monkeypatch):
     from src.core.prediction_guard import SalesClosedError
 
     client, calls = bundle_server
-    for query in ("", "?count=7", "?count=5&include=46", "?count=5&include=1,2,3,4,5,6"):
+    for query in ("", "?count=7", "?count=5&include=46", "?count=5&include=1,2,3,4,5,6", "?count=5&have=1-2-3", "?count=5&have=1-2-3-4-5-5",
+                  "?count=5&have=0-2-3-4-5-6", "?count=5&have=1-2-3-4-5-46", "?count=5&have=x", "?count=5&have=1-2-3-4-5-6-x", "?count=5&have=1-2-3-4-5-" + "9" * 5000, "?count=5&have=" + ",".join(["1-2-3-4-5-6"] * 46)):
         assert client.get("/api/bundle" + query).status_code == 400
     assert calls["asked"] == []
     calls["closed"] = SalesClosedError("마감")

@@ -216,6 +216,31 @@ def test_least_shared_tickets_do_not_overlap_when_they_can_avoid_it():
         if chosen[0] % 6 == 0:  # 1, 7, 13처럼 나누어떨어지는 자리에서 시작하면 끝까지 안 겹치게 고를 수 있다.
             assert len(np.unique(pool[chosen[:2]])) == 12
     assert len(seen) > 10 and len(least_shared(pool[:3], 5, np.random.default_rng(0))) == 3
+    held = [list(range(1, 7)), list(range(7, 13))]  # 가진 표가 있으면 첫 장부터 그 표를 피한다.
+    assert all(pool[least_shared(pool, 4, np.random.default_rng(seed), held=held)].min() > 12 for seed in range(10))
+
+
+def test_a_bundle_goes_on_from_the_tickets_already_picked(predictor, monkeypatch):
+    """앞에 고른 표를 알려 주면 다시 내지 않고, 합친 묶음이 따로 고른 것보다 하나라도 5등 이상일 확률이 높다."""
+    monkeypatch.setattr(popularity, "load_model", lambda cutoff: numbers_model(**{f"n{n}": 0.002 * n for n in range(1, 46)}))
+    numbers = lambda tickets: [t["numbers"] for t in tickets]
+    chance = lambda tickets: portfolio_probability(tickets)["probability"]
+
+    def twice(together, seed):
+        held = []
+        for turn in range(2):
+            held += numbers(predictor.bundle(5, seed=100 * seed + turn, held=held if together else ()))
+        return held
+
+    joined, apart = ([twice(together, seed) for seed in range(3)] for together in (True, False))
+    assert all(len(set(map(tuple, tickets))) == 10 for tickets in joined)
+    assert min(map(chance, joined)) > max(map(chance, apart)) and min(map(chance, joined)) > chance(numbers(predictor.bundle(10, seed=1))) - 0.005
+    assert predictor.bundle(5, seed=1, held=joined[0]) == predictor.bundle(5, seed=1, held=joined[0])
+    # 정한 번호가 든 조합을 다 내고 나면 앞에 낸 표를 되풀이하지 않고 빈 목록을 준다.
+    having = [row for row in predictor._pool_combos.tolist() if {3, 17} <= set(row)]
+    assert predictor.bundle(5, include=[3, 17], held=having[:-4]) == []
+    left = predictor.bundle(5, include=[3, 17], held=[row[::-1] for row in having[:-5]])  # 번호의 차례가 달라도 같은 표다.
+    assert sorted(numbers(left)) == sorted(having[-5:])
 
 
 def test_a_bundle_prefers_likely_tickets_while_a_flaw_is_likely(predictor, monkeypatch):

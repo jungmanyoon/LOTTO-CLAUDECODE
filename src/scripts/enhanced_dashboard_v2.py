@@ -2607,6 +2607,7 @@ HTML_TEMPLATE_V2 = """
         const CARD_PAGE = 12;
         let cardView = { order: [], picked: new Set(), shown: CARD_PAGE, win: null, bundle: null, sorted: '' };
         let bundleAsked = 0;
+        const BUNDLE_MOST = 50;
         let logPending = null;
         function renderLogWhenOpen() {
             const details = document.getElementById('logDetails');
@@ -2729,39 +2730,47 @@ HTML_TEMPLATE_V2 = """
             })(1, 6);
             return wins / 8145060;
         }
-        async function pickBundle(n) {
+        async function pickBundle(n, more) {
             const asked = ++bundleAsked, note = document.getElementById('bundleNote');
+            const held = more && cardView.bundle || [];  // 이어 고를 때는 앞에 고른 표를 서버에 알려 그 표와도 덜 겹치게 한다.
             // 그사이 다른 단추를 눌렀거나, 회차를 바꾸거나 새 예측을 만드느라 이 칸이 사라졌다.
             const late = () => asked !== bundleAsked || !note.isConnected;
             note.innerHTML = '<p>고르는 중...</p>';
-            const r = await fetchJson('/api/bundle?count=' + n + '&include=' + [...cardView.picked].join(','), { timeout: 90000 });
+            const r = await fetchJson('/api/bundle?count=' + n + '&include=' + [...cardView.picked].join(',') +
+                (held.length ? '&have=' + held.map(p => p.numbers.join('-')).join(',') : ''), { timeout: 90000 });
             if (late()) return;
             // 화면을 켜 둔 사이 서버가 다음 회차로 넘어갔으면 그 번호를 이 회차 것처럼 보이지 않는다.
             const moved = r.ok && r.data.round !== Number(currentRound);
-            if (!r.ok || moved) {
+            if (moved || !r.ok && !held.length) {
                 showAllCards();
                 note.innerHTML = '<p>' + escapeHtml(moved ? '새 회차가 시작됐습니다. 화면을 새로고침해 주세요.' : r.error) + '</p>';
                 return;
             }
             // 후보 전체에서 바로 고른 조합이라 카드에 다른 방식이라는 표시를 붙이지 않는다.
-            const bundle = r.data.tickets.map(t => Object.assign({ source: 'ExtremePool' }, t));
+            // 이어 고르지 못했으면 앞에 고른 표를 그대로 두고 까닭만 알린다. 저장되지 않는 표라 지우면 되찾지 못한다.
+            const fresh = r.ok ? r.data.tickets.map(t => Object.assign({ source: 'ExtremePool' }, t)) : [];
+            const bundle = held.concat(fresh), total = bundle.length;
+            if (r.ok) cardView.uneven = r.data.uneven;
             cardView.bundle = bundle;
-            cardView.shown = n;
+            cardView.shown = total;
             renderCards();
-            const lines = bundle.map(p => p.numbers.join(', ')).join('\\n');
-            const crowd = Math.round(bundle.reduce((sum, p) => sum + p.crowding, 0) / n * 100);
-            note.innerHTML = '<p id="bundleChance">확률을 세는 중...</p>' +
+            const copy = (tickets, label) => '<button class="btn" data-numbers="' + escapeHtml(tickets.map(p => p.numbers.join(', ')).join('\\n')) +
+                '" data-label="' + label + '" onclick="copyNumbers(this)">' + label + ' 복사</button>';
+            const crowd = Math.round(bundle.reduce((sum, p) => sum + p.crowding, 0) / total * 100);
+            note.innerHTML = (r.ok ? '' : '<p>' + escapeHtml(r.error) + '</p>') + '<p id="bundleChance">확률을 세는 중...</p>' +
                 '<p><b>1등일 때 함께 당첨되는 게임은 평균의 ' + crowd + '%로 추정</b>합니다. 낮을수록 당첨금을 덜 나눠 갖습니다. 이 묶음은 저장되지 않으니 복사해 두세요.</p>' +
-                '<div class="pick-row"><button class="btn" data-numbers="' + escapeHtml(lines) + '" data-label="' + n + '장" onclick="copyNumbers(this)">' + n + '장 모두 복사</button>' +
+                '<div class="pick-row">' + (total + 5 > BUNDLE_MOST ? '' : '<button class="btn" id="bundleMore" onclick="pickBundle(5, true)">5장 더 고르기</button>') +
+                copy(bundle, total + '장 모두') + (held.length && fresh.length ? copy(fresh, '더한 ' + n + '장만') : '') +
                 '<button class="btn" onclick="closeBundle()">발행 목록 보기</button></div>';
+            if (more) (document.getElementById('bundleMore') || document.getElementById('bundleToggle')).focus({ preventScroll: true });  // 누른 단추를 새로 그렸다.
             // 세는 데 잠깐 걸리므로 고른 번호를 먼저 그린다.
             setTimeout(() => {
                 if (late()) return;
-                const chance = chanceOfAny(bundle.map(p => p.numbers)), any = 1 - Math.pow(1 - ONE_TICKET, n);
-                document.getElementById('bundleChance').innerHTML = '<b>한 장이라도 5등 이상일 확률은 ' + (chance * 100).toFixed(1) + '%</b>입니다(아무렇게나 고른 ' + n + '장은 ' +
+                const chance = chanceOfAny(bundle.map(p => p.numbers)), any = 1 - Math.pow(1 - ONE_TICKET, total);
+                document.getElementById('bundleChance').innerHTML = '<b>한 장이라도 5등 이상일 확률은 ' + (chance * 100).toFixed(1) + '%</b>입니다(아무렇게나 고른 ' + total + '장은 ' +
                     (any * 100).toFixed(1) + '%). ' + (chance > any
                     ? '번호가 덜 겹쳐, 한꺼번에 맞는 대신 맞는 회차가 늘어납니다. 평균 당첨 장수는 같습니다.'
-                    : r.data.uneven ? '공이 한쪽으로 치우쳐 보여 많이 나오는 번호 위주로 골랐기 때문에 서로 겹칩니다. 이 확률은 고르게 뽑힐 때의 값입니다.'
+                    : cardView.uneven ? '공이 한쪽으로 치우쳐 보여 많이 나오는 번호 위주로 골랐기 때문에 서로 겹칩니다. 이 확률은 고르게 뽑힐 때의 값입니다.'
                     : '누른 번호를 모든 장에 넣어 서로 겹치기 때문에 낮아집니다.');
             }, 50);
         }
@@ -4429,12 +4438,16 @@ def get_winning_statistics(round_num=None):
 
 _bundle_predictor = None
 _bundle_lock = threading.Lock()
+BUNDLE_MOST = 50  # 이어 고르는 한 묶음의 한도. 화면의 같은 이름과 맞춘다.
 
 
 @app.route('/api/bundle')
 @limiter.limit("60 per minute")  # 공개 서버에서는 방문자가 모두 같은 주소로 보여 한도를 함께 쓴다. 막혀도 1분이면 풀린다.
 def get_bundle():
-    """묶음 고르기: 후보에서 서로 가장 덜 겹치고, 같은 조건이면 덜 몰리는 조합을 부를 때마다 다르게 골라 준다. 저장하지 않는다."""
+    """묶음 고르기: 후보에서 서로 가장 덜 겹치고, 같은 조건이면 덜 몰리는 조합을 부를 때마다 다르게 골라 준다. 저장하지 않는다.
+
+    have(1-2-3-4-5-6,7-8-...)에 앞에 고른 표를 적으면 그 표와도 덜 겹치게 이어 고른다.
+    """
     global _bundle_predictor
     from src.core.db_manager import DatabaseManager
     from src.core.pool_prediction_factory import get_pool_predictor
@@ -4446,6 +4459,11 @@ def get_bundle():
         return jsonify({'error': '장수나 번호가 올바르지 않습니다.'}), 400
     if len(include) > 5:  # 6개를 정하면 조합이 하나뿐이다. 후보를 훑기 전에 끝낸다.
         return jsonify({'error': '번호는 5개까지 넣을 수 있습니다. 몇 개 빼 보세요.'}), 400
+    held = [[int(n) if n.isdecimal() and len(n) < 3 else 0 for n in ticket.split('-')] for ticket in request.args.get('have', '').split(',') if ticket]
+    if not all(len(ticket) == len(set(ticket)) == 6 and 1 <= min(ticket) and max(ticket) <= 45 for ticket in held):
+        return jsonify({'error': '앞에 고른 번호를 읽지 못했습니다.'}), 400
+    if len(held) + count > BUNDLE_MOST:
+        return jsonify({'error': f'한 묶음은 {BUNDLE_MOST}장까지 고를 수 있습니다.'}), 400
     db = DatabaseManager()
     latest = db.get_last_round()
     try:
@@ -4464,12 +4482,12 @@ def get_bundle():
                 predictor.bundle(count)
                 _bundle_predictor = predictor
             predictor = _bundle_predictor
-        tickets = predictor.bundle(count, sorted(include))
+        tickets = predictor.bundle(count, sorted(include), held=held)
     except Exception as exc:
         logging.exception("[API] 묶음 고르기 실패")
         return jsonify({'error': f'묶음을 고르지 못했습니다: {exc}'}), 500
     if not tickets:
-        return jsonify({'error': f'고른 번호가 모두 든 후보가 {count}장보다 적습니다. 번호를 하나 빼 보세요.'}), 404
+        return jsonify({'error': f'고른 번호가 모두 든 후보가 {count}장보다 적게 남았습니다. 번호를 하나 빼 보세요.'}), 404
     # 준비하는 사이 새 회차가 들어올 수 있으므로, 후보를 만든 회차를 기준으로 알린다.
     return jsonify({'round': predictor._train_until + 1, 'tickets': tickets, 'uneven': predictor._tilt == 1})
 

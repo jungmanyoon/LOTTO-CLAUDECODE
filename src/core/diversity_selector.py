@@ -214,10 +214,11 @@ def widest(rows, cost, like, issued, count: int, keep: int, apart: bool = True) 
 SHARED_PRIZE_DRAWS = np.array([400, 3700, 13900, 31470, 60486, 109770, 194130])
 
 
-def least_shared(pool, count: int, generator, prefer=None) -> List[int]:
+def least_shared(pool, count: int, generator, prefer=None, held=()) -> List[int]:
     """함께 5등 이상이 되는 추첨이 가장 적은 count장의 위치. 첫 장이 무작위라 부를 때마다 다른 묶음이 나온다.
 
     겹치는 정도가 같으면 prefer(0~1)가 작은 조합을 고른다. 다 고른 뒤에는 한 장씩 빼고 더 나은 조합으로 바꿔 끼운다.
+    held 는 이미 가진 표다. 바꾸지 않고, 그 표와도 덜 겹치게 고른다.
     5장과 10장은 더 줄일 수 없는 최소 겹침에 닿고, 20장은 하나라도 5등 이상일 확률이 한계보다 0.05%p 낮다.
     """
     rows = np.asarray(pool, dtype=np.int64)
@@ -228,8 +229,12 @@ def least_shared(pool, count: int, generator, prefer=None) -> List[int]:
         return SHARED_PRIZE_DRAWS[holds @ holds[index]]
 
     cost = generator.random(len(rows)) if prefer is None else np.array(prefer, dtype=float)
-    chosen = [int(generator.integers(len(rows)))]
-    cost += shared(chosen[0])
+    chosen = []
+    for ticket in held:
+        cost += SHARED_PRIZE_DRAWS[holds[:, list(ticket)].sum(axis=1)]
+    if not len(held):
+        chosen.append(int(generator.integers(len(rows))))
+        cost += shared(chosen[0])
     while len(chosen) < min(count, len(rows)):
         left = cost.copy()
         left[chosen] = np.inf
