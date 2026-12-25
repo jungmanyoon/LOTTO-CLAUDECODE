@@ -1,48 +1,51 @@
 name: HF Space 자동 재빌드 (GitHub 변경 반영)
 
-# [무료 24/7 Phase 3-b: 2026-07-04]
-# GitHub main에 코드/설정/예측결과가 올라오면 HF Space를 factory rebuild 해서
-# 최신 코드+데이터를 다시 clone 받게 한다(수동 Factory rebuild 수작업 제거).
-# HF Space Dockerfile이 GitHub public repo를 git clone 하므로, restart(빠른재시작)로는
-# 옛 코드가 재사용된다 -> factory_reboot=True 로 clone을 다시 하게 해야 최신 반영됨.
+# 시험을 통과한 코드만 화면 서버에 반영한다(2026-12-25). 전에는 올리자마자 시험 결과와 상관없이 화면이 바뀌었다.
+# - 코드를 올리면: 자동 시험(Tests)이 끝나 통과했을 때 다시 짓는다.
+# - 6시간마다: 그동안 쌓인 매시 발행을 화면에 반영한다. 가장 새 코드가 시험을 통과하지 못했으면 짓지 않는다.
+# 확인하고 짓는 일은 .github/scripts/rebuild_space.py 가 한다. 당첨번호 반영과 주간 작업도 같은 파일을 쓴다.
 #
-# 필요: GitHub repo Secret 'HF_TOKEN' (HF Write 토큰). 미설정 시 이 잡은 조용히 스킵(무해).
-#
-# [2026-07-10 추가] 6시간마다 자동 재빌드(schedule)도 켠다. bulk 예측 커밋은 [skip ci]라
-# push 재빌드를 안 부르므로, 옛 구조에선 토요일 주간 작업 때만 재빌드 -> 최대 7일간 화면이
-# 안 바뀌는 문제가 있었다. 이제 6시간마다 그동안 GitHub에 쌓인 예측을 화면에 반영한다.
+# 필요: GitHub repo Secret 'HF_TOKEN' (HF Write 토큰). 없으면 짓지 않고 끝난다.
 
 on:
-  push:
-    branches: [main]
+  workflow_run:
+    workflows: [ Tests ]
+    types: [ completed ]
+    branches: [ main ]
   schedule:
-    - cron: '0 */6 * * *'   # 6시간마다 (하루 4회) - 누적 예측을 대시보드에 주기 반영
+    - cron: '0 */6 * * *'   # 6시간마다 (하루 4회)
   workflow_dispatch:
+    inputs:
+      force:
+        description: '시험을 통과하지 못했어도 다시 짓기(급할 때만)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read   # 자동 시험의 결과를 읽는다
 
 concurrency:
   group: hf-sync
-  cancel-in-progress: true   # 연속 push 시 최신 1건만 재빌드(중복 빌드 방지)
+  cancel-in-progress: true   # 연달아 불리면 마지막 것만 짓는다
 
 jobs:
   rebuild:
+    # 남이 보낸 PR 의 시험으로는 짓지 않는다.
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: HF Space factory rebuild 트리거
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: .github/scripts
+
+      - name: 시험을 통과했으면 화면 다시 짓기
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
         run: |
-          if [ -z "$HF_TOKEN" ]; then
-            echo "HF_TOKEN 미설정 - 자동 재빌드 스킵(HF에서 수동 Factory rebuild 필요)."
-            echo "설정법: HF Settings>Access Tokens에서 write 토큰 발급 -> 이 repo Settings>Secrets>Actions에 HF_TOKEN 등록"
-            exit 0
-          fi
           pip install -q "huggingface_hub>=0.20"
-          python - <<'PY'
-          import os
-          from huggingface_hub import HfApi
-          api = HfApi(token=os.environ["HF_TOKEN"])
-          # factory_reboot=True: 캐시 없이 전체 재빌드 -> Dockerfile의 git clone이 다시 돌아 최신 GitHub 반영
-          api.restart_space("jungman-yoon/lotto-dashboard", factory_reboot=True)
-          print("[OK] HF Space factory rebuild 트리거 완료")
-          PY
+          python .github/scripts/rebuild_space.py

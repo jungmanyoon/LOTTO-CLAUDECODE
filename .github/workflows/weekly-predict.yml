@@ -152,10 +152,10 @@ jobs:
         if: success()
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           # 주간/bulk 커밋은 [skip ci]라 hf-sync가 안 돈다. 주간 작업이 끝날 때 한 번
           # 직접 재빌드해서 '이번 회차 결과 + 일주일치 누적 예측'을 화면에 일괄 반영한다.
-          if [ -z "$HF_TOKEN" ]; then echo "HF_TOKEN 미설정 - 재빌드 스킵"; exit 0; fi
+          # 가장 새 코드가 자동 시험을 통과하지 못했으면 짓지 않는다.
           pip install -q "huggingface_hub>=0.20"
-          python -c "from huggingface_hub import HfApi; HfApi(token='${HF_TOKEN}').restart_space('jungman-yoon/lotto-dashboard', factory_reboot=True)" \
-            || echo "HF 재빌드 트리거 실패(무시 - 다음 기회/수동)"
+          python .github/scripts/rebuild_space.py || echo "HF 재빌드 트리거 실패(무시 - 다음 기회/수동)"

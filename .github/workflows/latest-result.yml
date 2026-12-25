@@ -45,6 +45,7 @@ concurrency:
 
 permissions:
   contents: write
+  actions: read   # 화면을 다시 짓기 전에 자동 시험의 결과를 읽는다
 
 jobs:
   fetch-result:
@@ -104,24 +105,14 @@ jobs:
           echo "::error::push 3회 실패 - 백업 런 또는 weekly-predict가 재시도합니다"
           exit 1
 
-      - name: HF 화면 즉시 재빌드
+      - name: HF 화면 즉시 재빌드 (가장 새 코드가 자동 시험을 통과했을 때만)
         if: steps.commit.outputs.pushed == 'true' && github.event.inputs.rebuild_hf != 'false'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -z "$HF_TOKEN" ]; then
-            echo "::warning::HF_TOKEN 미설정 - 화면 재빌드 스킵(21:30 weekly-predict가 재시도)"
-            exit 0
-          fi
           pip install -q "huggingface_hub>=0.20"
-          # 토큰을 셸로 보간하면 프로세스 인자에 노출되고 특수문자로 깨진다. 환경변수로만 읽는다.
-          python - <<'PY'
-          import os
-          from huggingface_hub import HfApi
-          HfApi(token=os.environ["HF_TOKEN"]).restart_space(
-              "jungman-yoon/lotto-dashboard", factory_reboot=True)
-          print("[OK] HF 재빌드 트리거 완료 (화면 반영까지 약 4분)")
-          PY
+          python .github/scripts/rebuild_space.py
 
       - name: 결과 요약
         if: always()
