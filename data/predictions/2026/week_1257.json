@@ -132,6 +132,76 @@
           0
         ]
       }
+    },
+    {
+      "set": 6,
+      "numbers": [
+        9,
+        30,
+        31,
+        36,
+        38,
+        43
+      ],
+      "confidence": 0.9151,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    },
+    {
+      "set": 7,
+      "numbers": [
+        8,
+        26,
+        28,
+        29,
+        40,
+        42
+      ],
+      "confidence": 0.9379,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    },
+    {
+      "set": 8,
+      "numbers": [
+        15,
+        20,
+        22,
+        23,
+        35,
+        41
+      ],
+      "confidence": 0.9297,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    },
+    {
+      "set": 9,
+      "numbers": [
+        13,
+        17,
+        19,
+        34,
+        44,
+        45
+      ],
+      "confidence": 0.7972,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    },
+    {
+      "set": 10,
+      "numbers": [
+        7,
+        10,
+        14,
+        16,
+        32,
+        33
+      ],
+      "confidence": 0.9482,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
     }
   ],
   "result": {
