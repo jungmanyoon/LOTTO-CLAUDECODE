@@ -7052,6 +7052,76 @@
       "confidence": 0.8716,
       "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
       "characteristics": {}
+    },
+    {
+      "set": 496,
+      "numbers": [
+        11,
+        13,
+        14,
+        19,
+        42,
+        45
+      ],
+      "confidence": 0.7339,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    },
+    {
+      "set": 497,
+      "numbers": [
+        6,
+        24,
+        31,
+        35,
+        36,
+        41
+      ],
+      "confidence": 0.7815,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    },
+    {
+      "set": 498,
+      "numbers": [
+        4,
+        8,
+        10,
+        20,
+        22,
+        25
+      ],
+      "confidence": 0.7174,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    },
+    {
+      "set": 499,
+      "numbers": [
+        16,
+        23,
+        26,
+        27,
+        37,
+        43
+      ],
+      "confidence": 0.8625,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    },
+    {
+      "set": 500,
+      "numbers": [
+        1,
+        7,
+        15,
+        18,
+        33,
+        39
+      ],
+      "confidence": 0.8967,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
     }
   ],
   "result": {
