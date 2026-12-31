@@ -1,0 +1,86 @@
+{
+  "round": 1257,
+  "prediction_date": "2027-01-01T00:27:00.280524+09:00",
+  "model_version": "2.0",
+  "predictions": [
+    {
+      "set": 1,
+      "numbers": [
+        5,
+        17,
+        21,
+        22,
+        27,
+        29
+      ],
+      "confidence": 0.6945,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    },
+    {
+      "set": 2,
+      "numbers": [
+        1,
+        13,
+        30,
+        31,
+        33,
+        45
+      ],
+      "confidence": 0.5715,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    },
+    {
+      "set": 3,
+      "numbers": [
+        3,
+        4,
+        18,
+        19,
+        25,
+        43
+      ],
+      "confidence": 0.8503,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    },
+    {
+      "set": 4,
+      "numbers": [
+        2,
+        6,
+        8,
+        20,
+        36,
+        39
+      ],
+      "confidence": 0.9165,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    },
+    {
+      "set": 5,
+      "numbers": [
+        7,
+        24,
+        26,
+        34,
+        35,
+        38
+      ],
+      "confidence": 0.904,
+      "source": "ExtremePool-Diversity(K=7981K, cover=30/45, rare)",
+      "characteristics": {}
+    }
+  ],
+  "result": {
+    "checked": false,
+    "check_date": null,
+    "actual_numbers": null,
+    "bonus_number": null,
+    "matches": [],
+    "best_rank": null,
+    "total_prize": 0
+  }
+}
