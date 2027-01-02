@@ -451,6 +451,25 @@
     23,
     40
    ]
+  },
+  "1257": {
+   "computed_at": "2027-01-02T11:44:19+00:00",
+   "in_pool": true,
+   "pool_fraction": 0.9799252553081255,
+   "pool_mode": "score",
+   "pool_size": 7981550,
+   "round": 1257,
+   "scoring_method": "rare",
+   "target_K": 7981550,
+   "train_until": 1256,
+   "winner": [
+    3,
+    6,
+    15,
+    25,
+    35,
+    42
+   ]
   }
  },
  "version": 1
